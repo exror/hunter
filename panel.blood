@@ -41,6 +41,8 @@ pub struct State {
     job: hunter.inside.Job = hunter.inside.Job {}
     found: Vec<u32> = []
     selected: u64 = 0
+    /// A search that led somewhere, waiting to go in the history.
+    remember: str = ""
     notice: str = ""
 }
 
@@ -200,7 +202,10 @@ fn act(mut s: State, reveal: bool) needs { hunter.shell.Shell32 } {
     if s.selected >= s.best.len() { return }
     let path = s.ix.path(s.best[s.selected])
     let ok = if reveal { hunter.shell.reveal(path) } else { hunter.shell.open(path) }
-    if ok { hide(mut s) } else { s.notice = "Windows couldn't open that item" }
+    if ok {
+        s.remember = s.query.trim().clone()
+        hide(mut s)
+    } else { s.notice = "Windows couldn't open that item" }
 }
 
 /// Tall enough for the results on screen and no more.
@@ -258,7 +263,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 /// Stay in the background and show the panel on Ctrl+Space. Returns 3 when another app owns the shortcut.
-pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, theme: hunter.theme.Theme) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, std.os.Libc } {
+pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, theme: hunter.theme.Theme, move searches: hunter.searches.Searches) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     // Without a watch the regular rescans still pick changes up.
@@ -293,6 +298,10 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
         }
         // Checked at least once a second, because the refresh timer wakes this loop.
         if hunter.quick.asked_to_stop(event) { return 0 }
+        if !s.remember.is_empty() {
+            searches.remember(s.remember)
+            s.remember = ""
+        }
         if !s.copy.is_empty() {
             let path = s.copy.clone()
             let copied = false

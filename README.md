@@ -30,6 +30,8 @@ hunter --start-at-sign-in on        # run in the background after sign-in ("off"
 | Enter or double-click | Open the selected item |
 | Ctrl+Enter | Show it in Explorer |
 | Ctrl+Shift+C | Copy its full path |
+| Ctrl+D | Save this search, or remove it (window only) |
+| Ctrl+H | Show saved and recent searches (window only) |
 | Esc | Hide quick search |
 
 ## Search
@@ -46,6 +48,10 @@ hunter --start-at-sign-in on        # run in the background after sign-in ("off"
 | `path:work` | a word anywhere in the full path |
 | `case:README` | exact capitals, in names only |
 | `ext:jpg;png` | file types |
+| `pic:`, `doc:`, `audio:`, `video:`, `exe:`, `zip:` | kinds of file; `pic:cat` adds a word |
+| `startwith:img`, `endwith:_final.docx` | how the name begins or ends |
+| `ww:main` | a whole word, so `UI_main.png` but not `domain.txt` |
+| `len:>100` | how long the name is |
 | `size:>10mb`, `size:1mb..5mb` | file sizes; `kb` rounds up, as Explorer does |
 | `dm:today`, `dm:7d`, `dm:lastmonth` | when it was last modified, in your local time |
 | `dm:2026-12`, `dm:>=2026-12-24`, `dm:2025..2026` | exact days, months, years and ranges |
@@ -68,7 +74,7 @@ hunter --window "$HOME" "" themes\ember.theme
 - Folders that need administrator rights, such as `C:\Program Files\WindowsApps`, are skipped. Hunter tells you when that happens.
 - Direct NTFS indexing is only a timing command so far, and needs an elevated terminal.
 - `content:` reads plain text, so it doesn't look inside zip, Word or PDF files. It can't be combined with `|` or `!`, and skips files that are only online, because reading them would download them. Name some file types first: reading every file on a drive is slow.
-- No bookmarks.
+- Recent searches are the last 20 you opened a result from. They stay on this computer, in `%LOCALAPPDATA%\bloodtools\Hunter\searches.txt`; clear them under **Searches**.
 - Accents count: `resume` doesn't find `résumé`.
 - Windows on x64 only. The program isn't signed, so Windows may warn before running it.
 

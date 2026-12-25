@@ -1,0 +1,123 @@
+/// Saved and recent searches, kept in a small text file on this computer.
+/// The window and quick search share it, so every change starts by reading it again.
+namespace hunter.searches
+
+const MAX_RECENT: u64 = 20
+const SAVED: str = "saved "
+const RECENT: str = "recent "
+
+pub struct Searches {
+    /// Empty when there is nowhere to keep them; changes then last until Hunter closes.
+    path: str = ""
+    pub saved: Vec<str> = []
+    /// Newest first.
+    pub recent: Vec<str> = []
+}
+
+pub fn path() -> str needs { std.sys.Env } {
+    let .Some(base) = std.sys.Env.var("LOCALAPPDATA") else { return "" }
+    "$base\\bloodtools\\Hunter\\searches.txt"
+}
+
+pub fn load(path: str) -> Searches needs { std.sys.Fs } {
+    let s = Searches { path: path.clone() }
+    s.reload()
+    s
+}
+
+fn read_lines(mut s: Searches, text: str) {
+    s.saved = []
+    s.recent = []
+    for line in text.split("\n") {
+        if line.starts_with(SAVED) { s.saved.push(line[SAVED.len()..line.len()].clone()) }
+        else if line.starts_with(RECENT) { s.recent.push(line[RECENT.len()..line.len()].clone()) }
+    }
+}
+
+fn lines(s: Searches) -> str {
+    let out = ""
+    for text in s.saved { out.push("$SAVED$text\n") }
+    for text in s.recent { out.push("$RECENT$text\n") }
+    out
+}
+
+/// Without a readable file, what is already in memory stays.
+pub fn Searches.reload(mut s: Searches) needs { std.sys.Fs } {
+    if s.path.is_empty() { return }
+    let text: Option<str> = try std.sys.Fs.read_text(s.path)
+    if text is .Some(t) { read_lines(mut s, t) }
+}
+
+fn Searches.store(s: Searches) -> bool needs { std.sys.Fs } {
+    let d: [u8] = s.path
+    let cut = d.len
+    while cut > 0 && d[cut - 1] != 92 { cut = cut - 1 }
+    if cut <= 1 { return false }
+    let _ = try std.sys.Fs.make_dir_all(s.path[0..cut - 1])
+    let text = lines(s)
+    let bytes: [u8] = text
+    (try std.sys.Fs.write_atomic(s.path, bytes)) is .Ok(_)
+}
+
+fn without(list: Vec<str>, text: str) -> Vec<str> {
+    let out = Vec<str>.new()
+    for one in list { if one != text { out.push(one.clone()) } }
+    out
+}
+
+fn put_first(list: Vec<str>, text: str) -> Vec<str> {
+    let out: Vec<str> = [text.clone()]
+    for one in list { if one != text && out.len() < MAX_RECENT { out.push(one.clone()) } }
+    out
+}
+
+/// Note a search that led to a result.
+pub fn Searches.remember(mut s: Searches, text: str) needs { std.sys.Fs } {
+    if text.is_empty() { return }
+    s.reload()
+    s.recent = put_first(s.recent, text)
+    let _ = s.store()
+}
+
+/// Save a search, or take it off the list again. False when it couldn't be written.
+pub fn Searches.toggle(mut s: Searches, text: str) -> bool needs { std.sys.Fs } {
+    s.reload()
+    if s.has(text) { s.saved = without(s.saved, text) } else { s.saved.push(text.clone()) }
+    s.store()
+}
+
+pub fn Searches.forget_recent(mut s: Searches) -> bool needs { std.sys.Fs } {
+    s.reload()
+    s.recent = []
+    s.store()
+}
+
+pub fn Searches.has(s: Searches, text: str) -> bool {
+    for one in s.saved { if one == text { return true } }
+    false
+}
+
+pub fn Searches.len(s: Searches) -> u64 { s.saved.len() + s.recent.len() }
+
+/// Saved searches first, then recent ones.
+pub fn Searches.at(s: Searches, row: u64) -> str {
+    if row < s.saved.len() { s.saved[row].clone() } else { s.recent[row - s.saved.len()].clone() }
+}
+
+test "searches survive being written and read, spaces and quotes included" {
+    let s = Searches { saved: ["ext:txt \"two words\"", " a | b"], recent: ["saved x", "\u{e9}t\u{e9}"] }
+    let back = Searches {}
+    read_lines(mut back, lines(s))
+    assert back.saved == s.saved && back.recent == s.recent
+    assert back.at(1) == " a | b" && back.at(2) == "saved x"
+    read_lines(mut back, "junk\n\nsaved ok\n")
+    assert back.saved == ["ok"] && back.recent.is_empty()
+}
+
+test "a repeated search moves to the top and old ones drop off" {
+    let list = Vec<str>.new()
+    for i in 0..30u64 { list = put_first(list, "q$i") }
+    assert list.len() == MAX_RECENT && list[0] == "q29"
+    list = put_first(list, "q20")
+    assert list.len() == MAX_RECENT && list[0] == "q20" && list[1] == "q29"
+}

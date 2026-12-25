@@ -2,7 +2,10 @@ namespace hunter.window
 
 const ROW: f32 = 30.0
 /// Space taken by the search row, status row and padding.
-const CHROME: f32 = 160.0
+const CHROME: f32 = 200.0
+/// The filter buttons, and the search term each one adds.
+const KIND_NAMES: [str; 8] = ["All", "Folders", "Documents", "Pictures", "Video", "Audio", "Programs", "Archives"]
+const KIND_TERMS: [str; 8] = ["", "folder:", "doc:", "pic:", "video:", "audio:", "exe:", "zip:"]
 /// One wheel notch arrives as 24 points; scroll three rows for it, as most Windows lists do.
 const NOTCH: f32 = 3.0 * ROW / 24.0
 const SIZE_W: f32 = 84.0
@@ -22,7 +25,17 @@ pub enum Msg {
     Tick
     Copy
     Quick
+    Kind { at: u64 }
+    /// Show or hide saved and recent searches.
+    Shelf
+    /// Save the current search, or take it off the list.
+    Save
+    Recall { row: u64 }
+    Forget
 }
+
+/// Something for the main loop to do with the searches file, which `update` can't reach.
+enum Errand { None, Remember, Save, Forget }
 
 pub const TICK: std.time.Duration = std.time.Duration { ns: 1000000000 }
 /// Sorting the whole index takes a while, so a sorted window takes in changes this often.
@@ -54,6 +67,13 @@ pub struct State {
     quick: hunter.quick.Switch = hunter.quick.Switch {}
     /// The quick search button was pressed; the main loop carries it out.
     flip: bool = false
+    searches: hunter.searches.Searches = hunter.searches.Searches {}
+    /// Saved and recent searches are showing in place of the results.
+    shelf: bool = false
+    shelf_at: u64 = 0
+    errand: Errand = Errand.None
+    /// Which filter button is on.
+    kind: u64 = 0
     query: str = ""
     hits: Vec<u32> = []
     /// Set while the search looks inside files; `hits` then grows as they are read.
@@ -75,10 +95,16 @@ pub struct State {
     own: hunter.theme.Theme = hunter.theme.DARK
 }
 
+/// The search as typed, plus the filter button's term.
+fn full_query(s: State) -> str {
+    let typed = s.query.trim()
+    if s.kind == 0 { typed.clone() } else if typed.is_empty() { KIND_TERMS[s.kind].clone() } else { "${KIND_TERMS[s.kind]} $typed" }
+}
+
 /// Rerun the search. An unfinished group or quote keeps the last results on screen.
 fn refresh(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
     try {
-        let ops = hunter.query.read(s.query)?
+        let ops = hunter.query.read(full_query(s))?
         s.hits = hunter.catalog.find(s.ix, ops)
         s.job = hunter.inside.Job {}
         let words = hunter.query.contents(ops)
@@ -156,32 +182,58 @@ fn show_again(mut s: State, kept: str) needs { std.sys.Clock, std.tasks.Tasks } 
     s.first = step(s.selected, s.hits.len(), below)
 }
 
+/// Put a saved or recent search back. It already names its filter, so the buttons go back to All.
+fn recall(mut s: State, row: u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    if row >= s.searches.len() { return }
+    s.query = s.searches.at(row)
+    s.kind = 0
+    s.shelf = false
+    refresh(mut s)
+}
+
+fn act(mut s: State, row: u64, reveal: bool) needs { hunter.shell.Shell32 } {
+    if row >= s.hits.len() { return }
+    let path = s.ix.path(s.hits[row])
+    if if reveal { hunter.shell.reveal(path) } else { hunter.shell.open(path) } {
+        s.errand = .Remember
+    } else {
+        s.notice = if reveal { "Couldn't show that item in Explorer" } else { "Windows couldn't open that item" }
+    }
+}
+
 fn update(mut s: State, move msg: Msg) needs { std.sys.Clock, std.tasks.Tasks, hunter.shell.Shell32 } {
     s.notice = ""
     match move msg {
-        Msg.Open => {
-            if s.selected < s.hits.len() && !hunter.shell.open(s.ix.path(s.hits[s.selected])) {
-                s.notice = "Windows couldn't open that item"
-            }
+        Msg.Open => { if s.shelf { recall(mut s, s.shelf_at) } else { act(mut s, s.selected, false) } },
+        Msg.Reveal => { if !s.shelf { act(mut s, s.selected, true) } },
+        Msg.Kind { at } => {
+            s.kind = at
+            s.shelf = false
+            refresh(mut s)
         },
-        Msg.Reveal => {
-            if s.selected < s.hits.len() && !hunter.shell.reveal(s.ix.path(s.hits[s.selected])) {
-                s.notice = "Couldn't show that item in Explorer"
-            }
+        Msg.Shelf => {
+            s.shelf = !s.shelf
+            s.shelf_at = 0
         },
+        Msg.Save => { s.errand = .Save },
+        Msg.Forget => { s.errand = .Forget },
+        Msg.Recall { row } => recall(mut s, row),
         Msg.Typed { text } => {
+            s.shelf = false
             s.query = text
             refresh(mut s)
         },
         Msg.Move { by, shown } => {
+            if s.shelf {
+                s.shelf_at = step(s.shelf_at, s.searches.len(), by)
+                return
+            }
             s.selected = step(s.selected, s.hits.len(), by)
             s.first = reach(s.first, s.selected, shown)
         },
         Msg.Pick { row, open } => {
             s.selected = row
-            if open && row < s.hits.len() && !hunter.shell.open(s.ix.path(s.hits[row])) {
-                s.notice = "Windows couldn't open that item"
-            }
+            if open { act(mut s, row, false) }
         },
         Msg.Scroll { dy, shown } => {
             let rows = (s.rest + dy) / ROW
@@ -257,6 +309,28 @@ pub fn chrome(t: hunter.theme.Theme) -> ui.tokens.Theme {
     if sum > 384 { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
 }
 
+/// Saved and recent searches, in place of the results.
+fn draw_shelf(s: State, mut v: ui.View<Msg>, shown: u64) {
+    let t = s.theme
+    let plain = v.style(ui.Style { color: ink(t.text) })
+    let quiet = v.style(ui.Style { color: ink(t.muted) })
+    let picked = v.style(ui.Style { bg: ink(t.selection), radius: 5.0, pad: ui.Insets.xy(8.0, 3.0), clip_children: true })
+    let normal = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), radius: 5.0, pad: ui.Insets.xy(8.0, 3.0), clip_children: true })
+    v.col("rows", ui.Box { h: .Fill }) { mut v =>
+        if s.searches.len() == 0 {
+            v.text("none", "Nothing here yet. Save a search with Ctrl+D; searches you open a result from are listed too.", quiet)
+        }
+        let first = s.shelf_at / shown * shown
+        for row in first..std.num.min(first + shown, s.searches.len()) {
+            v.row("s${row - first}", ui.Box { style: if row == s.shelf_at { picked } else { normal }, h: .Fixed { pt: ROW }, gap: 14.0, align: .Center }) { mut v =>
+                v.col("kind", ui.Box { w: .Fixed { pt: 60.0 } }) { mut v => v.text("t", if row < s.searches.saved.len() { "Saved" } else { "Recent" }, quiet) }
+                v.text_box("t", s.searches.at(row), .Fixed { pt: 6000.0 }, .Hug, plain)
+            }
+            v.on_click(Msg.Recall { row })
+        }
+    }
+}
+
 fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     let t = s.theme
     let page = v.style(ui.Style { bg: ink(t.background), color: ink(t.text), pad: ui.Insets.all(12.0) })
@@ -284,6 +358,8 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     // Shift can arrive as a capital letter.
     v.key(.Char { ch: 99 }, ui.Mods { cmd: true, shift: true }, Msg.Copy)
     v.key(.Char { ch: 67 }, ui.Mods { cmd: true, shift: true }, Msg.Copy)
+    v.key(.Char { ch: 100 }, ui.Mods { cmd: true }, Msg.Save)
+    v.key(.Char { ch: 104 }, ui.Mods { cmd: true }, Msg.Shelf)
     v.key(.PageDown, ui.Mods {}, Msg.Move { by: shown.to_i64(), shown })
     v.key(.PageUp, ui.Mods {}, Msg.Move { by: -shown.to_i64(), shown })
 
@@ -293,34 +369,50 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
             v.button_styled("quick", s.quick.label(), chip, Msg.Quick)
             v.button_styled("theme", "Theme", chip, Msg.NextTheme)
         }
-        v.row("heads", ui.Box { gap: 14.0, align: .Center }) { mut v =>
-            v.col("h1", ui.Box { w: .Fixed { pt: name_w + 8.0 } }) { mut v => v.button_styled("b", heading(s, .Name, "Name"), head, Msg.Sort { by: .Name }) }
-            v.col("h2", ui.Box {}) { mut v => v.button_styled("b", heading(s, .Folder, "Folder"), head, Msg.Sort { by: .Folder }) }
-            v.col("h3", ui.Box { w: .Fixed { pt: SIZE_W } }) { mut v => v.button_styled("b", heading(s, .Size, "Size"), head, Msg.Sort { by: .Size }) }
-            v.col("h4", ui.Box { w: .Fixed { pt: TIME_W + 8.0 } }) { mut v => v.button_styled("b", heading(s, .Modified, "Modified"), head, Msg.Sort { by: .Modified }) }
-        }
-        v.col("rows", ui.Box { h: .Fill }) { mut v =>
-            for row in first..last {
-                let id = s.hits[row]
-                let style = if row == s.selected { picked } else { normal }
-                v.row("r${row - first}", ui.Box { style, h: .Fixed { pt: ROW }, gap: 14.0, align: .Center }) { mut v =>
-                    v.col("name", ui.Box { style: cell, w: .Fixed { pt: name_w } }) { mut v => marked(mut v, s.ix.name(id), s.query, plain, hot) }
-                    v.col("folder", ui.Box { style: cell }) { mut v => v.text_box("t", folder_text(s.places, s.ix.folder(id), row == s.selected, folder_w), .Fixed { pt: 6000.0 }, .Hug, quiet) }
-                    v.col("size", ui.Box { w: .Fixed { pt: SIZE_W } }) { mut v => v.text("t", if s.ix.is_dir(id) { "" } else { hunter.order.size_text(s.ix.size(id)) }, quiet) }
-                    v.col("time", ui.Box { w: .Fixed { pt: TIME_W } }) { mut v => v.text("t", hunter.order.local_text(s.ix.modified(id)), quiet) }
-                }
-                v.on_input({ move ev => match ev.kind {
-                    ui.InputKind.Down { button: .Left, clicks } => ui.Reply.Send(Msg.Pick { row, open: clicks == 2 }),
-                    // Only the innermost handler gets the wheel, so rows can't leave it to the list.
-                    ui.InputKind.Wheel { dy, precise, .. } => ui.Reply.Send(Msg.Scroll { dy: if precise { dy } else { dy * NOTCH }, shown }),
-                    _ => ui.Reply.Pass,
-                } })
+        v.row("kinds", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            for at in 0..KIND_NAMES.len {
+                v.button_styled("k$at", KIND_NAMES[at], if at == s.kind { chip } else { head }, Msg.Kind { at })
             }
+            v.spacer("gap", .Fill, .Hug)
+            if s.shelf {
+                if !s.searches.recent.is_empty() { v.button_styled("forget", "Clear recent", head, Msg.Forget) }
+            } else if !full_query(s).is_empty() {
+                v.button_styled("save", if s.searches.has(full_query(s)) { "Saved" } else { "Save search" }, head, Msg.Save)
+            }
+            v.button_styled("shelf", "Searches", if s.shelf { chip } else { head }, Msg.Shelf)
         }
-        v.on_input({ move ev => match ev.kind {
-            ui.InputKind.Wheel { dy, precise, .. } => ui.Reply.Send(Msg.Scroll { dy: if precise { dy } else { dy * NOTCH }, shown }),
-            _ => ui.Reply.Pass,
-        } })
+        if s.shelf {
+            draw_shelf(s, mut v, shown)
+        } else {
+            v.row("heads", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                v.col("h1", ui.Box { w: .Fixed { pt: name_w + 8.0 } }) { mut v => v.button_styled("b", heading(s, .Name, "Name"), head, Msg.Sort { by: .Name }) }
+                v.col("h2", ui.Box {}) { mut v => v.button_styled("b", heading(s, .Folder, "Folder"), head, Msg.Sort { by: .Folder }) }
+                v.col("h3", ui.Box { w: .Fixed { pt: SIZE_W } }) { mut v => v.button_styled("b", heading(s, .Size, "Size"), head, Msg.Sort { by: .Size }) }
+                v.col("h4", ui.Box { w: .Fixed { pt: TIME_W + 8.0 } }) { mut v => v.button_styled("b", heading(s, .Modified, "Modified"), head, Msg.Sort { by: .Modified }) }
+            }
+            v.col("rows", ui.Box { h: .Fill }) { mut v =>
+                for row in first..last {
+                    let id = s.hits[row]
+                    let style = if row == s.selected { picked } else { normal }
+                    v.row("r${row - first}", ui.Box { style, h: .Fixed { pt: ROW }, gap: 14.0, align: .Center }) { mut v =>
+                        v.col("name", ui.Box { style: cell, w: .Fixed { pt: name_w } }) { mut v => marked(mut v, s.ix.name(id), s.query, plain, hot) }
+                        v.col("folder", ui.Box { style: cell }) { mut v => v.text_box("t", folder_text(s.places, s.ix.folder(id), row == s.selected, folder_w), .Fixed { pt: 6000.0 }, .Hug, quiet) }
+                        v.col("size", ui.Box { w: .Fixed { pt: SIZE_W } }) { mut v => v.text("t", if s.ix.is_dir(id) { "" } else { hunter.order.size_text(s.ix.size(id)) }, quiet) }
+                        v.col("time", ui.Box { w: .Fixed { pt: TIME_W } }) { mut v => v.text("t", hunter.order.local_text(s.ix.modified(id)), quiet) }
+                    }
+                    v.on_input({ move ev => match ev.kind {
+                        ui.InputKind.Down { button: .Left, clicks } => ui.Reply.Send(Msg.Pick { row, open: clicks == 2 }),
+                        // Only the innermost handler gets the wheel, so rows can't leave it to the list.
+                        ui.InputKind.Wheel { dy, precise, .. } => ui.Reply.Send(Msg.Scroll { dy: if precise { dy } else { dy * NOTCH }, shown }),
+                        _ => ui.Reply.Pass,
+                    } })
+                }
+            }
+            v.on_input({ move ev => match ev.kind {
+                ui.InputKind.Wheel { dy, precise, .. } => ui.Reply.Send(Msg.Scroll { dy: if precise { dy } else { dy * NOTCH }, shown }),
+                _ => ui.Reply.Pass,
+            } })
+        }
         let status = if !s.notice.is_empty() { s.notice.clone() } else if s.ix.is_waiting() { "Scanning your files for the first time. Results will appear when it's done" } else if s.bad_query { hunter.query.advice(s.query) } else if s.job.active() { s.job.text(s.hits.len()) } else if s.ix.skipped > 0 { "${s.hits.len()} of ${s.ix.len()} items, ${s.ix.gap_text()}" } else { "${s.hits.len()} of ${s.ix.len()} items" }
         v.row("foot", ui.Box { gap: 14.0 }) { mut v =>
             v.text("status", status, quiet)
@@ -330,12 +422,12 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     }
 }
 
-pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme, exe: str) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } {
+pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme, exe: str, move searches: hunter.searches.Searches) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     // Without a watch the regular rescans still pick changes up.
     let _ = hunter.live.attach(mut w, source.root)
-    let s = State { ix, source, places, query: query.clone(), theme, own: theme }
+    let s = State { ix, source, places, query: query.clone(), theme, own: theme, searches }
     refresh(mut s)
     let has_icon = false
     let r = ui.app.Runner.open<u8, Msg>()
@@ -348,8 +440,8 @@ pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move 
         },
         { _id, s, mut v => draw(s, mut v) },
         { mut s, move msg, mut cmds =>
-            // Clicking a row must not stop the user from typing on.
-            if msg is .Pick { .. } { cmds.focus(ui.key("page").child("top").child("query")) }
+            // Clicking must not stop the user from typing on.
+            if msg is .Pick { .. } | .Kind { .. } | .Shelf | .Save | .Recall { .. } | .Forget { cmds.focus(ui.key("page").child("top").child("query")) }
             if msg is .Tick { tick(mut s) } else { update(mut s, move msg) }
         }
     ) {
@@ -357,6 +449,24 @@ pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move 
             hunter.shell.set_icon("Hunter")
             has_icon = true
         }
+        match s.errand {
+            .None => {},
+            .Remember => s.searches.remember(full_query(s)),
+            .Save => {
+                let text = full_query(s)
+                if !text.is_empty() {
+                    let kept = s.searches.toggle(text)
+                    s.notice = if !kept { "Couldn't write the list of searches" } else if s.searches.has(text) { "Search saved. Find it under Searches" } else { "Search removed" }
+                    r.invalidate(0)
+                }
+            },
+            .Forget => {
+                s.notice = if s.searches.forget_recent() { "Recent searches cleared" } else { "Couldn't write the list of searches" }
+                s.shelf_at = 0
+                r.invalidate(0)
+            },
+        }
+        s.errand = .None
         if !s.copy.is_empty() {
             let path = s.copy.clone()
             let copied = false
@@ -417,6 +527,30 @@ test "the selected file is found again in a new index" {
     let hits: Vec<u32> = [ix.add("Same.txt", a, false), ix.add("Same.txt", b, false)]
     assert row_of(ix, hits, "C:\\b\\Same.txt") == 1
     assert row_of(ix, hits, "C:\\c\\Same.txt") == 0
+}
+
+test "filters join the search, and a saved search puts everything back" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    for name in ["cat.jpg", "cat.txt", "dog.jpg"] { let _ = ix.add(name, root, false) }
+    let s = State { ix }
+    provide { std.tasks.PoolTasks, hunter.shell.Shell32, std.sys.Clock.Fixed } {
+        update(mut s, Msg.Typed { text: "cat" })
+        assert s.hits.len() == 2
+        update(mut s, Msg.Kind { at: 3 })
+        assert s.hits.len() == 1 && full_query(s) == "pic: cat"
+        update(mut s, Msg.Typed { text: "cat | dog" })
+        assert s.hits.len() == 2
+        s.searches.saved = ["pic: dog"]
+        s.searches.recent = ["cat"]
+        update(mut s, Msg.Shelf)
+        update(mut s, Msg.Open)
+        assert !s.shelf && s.kind == 0 && s.query == "pic: dog" && s.hits.len() == 1
+        update(mut s, Msg.Shelf)
+        update(mut s, Msg.Move { by: 5, shown: 10 })
+        update(mut s, Msg.Open)
+        assert s.query == "cat" && s.hits.len() == 2
+    }
 }
 
 test "the wheel scrolls whole rows and stops at both ends" {

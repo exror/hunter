@@ -9,6 +9,11 @@ pub enum Op {
     Content { needle: str }
     /// A name ending, from a wildcard such as `*.txt`.
     Ends { tail: str }
+    Starts { head: str }
+    /// A word with no letter or digit touching it.
+    Word { needle: str }
+    /// Characters in the name, both ends included.
+    Length { low: u64, high: u64 }
     /// File extensions, each stored as ".jpg".
     Ext { any: Vec<str> }
     /// File size in bytes, both ends included.
@@ -220,6 +225,37 @@ fn size_op(text: str) -> Option<Op> {
     .Some(Op.Size { low, high })
 }
 
+/// The extensions behind a type word such as `pic`.
+fn type_of(word: str) -> str {
+    if word == "audio" { "aac;aif;aiff;ape;flac;m4a;m4b;mid;midi;mka;mp3;oga;ogg;opus;wav;wma" }
+    else if word == "video" { "3gp;avi;flv;m2ts;m4v;mkv;mov;mp4;mpeg;mpg;mts;ogv;vob;webm;wmv" }
+    else if word == "pic" { "ai;arw;avif;bmp;cr2;cr3;dng;gif;heic;heif;ico;jfif;jpeg;jpg;jxl;nef;png;psd;raw;svg;tga;tif;tiff;webp;xcf" }
+    else if word == "doc" { "csv;doc;docm;docx;epub;md;mobi;odp;ods;odt;pdf;pps;ppsx;ppt;pptm;pptx;rtf;tex;txt;xls;xlsb;xlsm;xlsx;xps" }
+    else if word == "exe" { "appx;bat;cmd;com;exe;msi;msix;ps1;scr;vbs" }
+    else if word == "zip" { "7z;ar;bz2;cab;gz;iso;jar;lz;lz4;lzma;rar;tar;tgz;txz;xz;z;zip;zst" }
+    else { "" }
+}
+
+fn extensions(list: str) -> Vec<str> {
+    let any = Vec<str>.new()
+    for part in list.split(";") { if !part.is_empty() { any.push(".$part") } }
+    any
+}
+
+/// "5", ">5" or "3..8" characters.
+fn length_op(text: str) -> Option<Op> {
+    let d: [u8] = text
+    for b in d {
+        // Digits, and . < = >
+        if !(b >= 48 && b <= 57) && b != 46 && !(b >= 60 && b <= 62) { return .None }
+    }
+    let op = size_op(text) ?? return .None
+    match op {
+        .Size { low, high } => .Some(Op.Length { low, high }),
+        _ => .None,
+    }
+}
+
 /// Emit one search term, reading a leading `ext:`, `size:`, `file:` or `folder:`.
 fn push_term(mut p: Parser, text: str, wild: bool, path: bool, at: u64) fails { Unfinished } {
     if text.starts_with("size:") {
@@ -232,12 +268,39 @@ fn push_term(mut p: Parser, text: str, wild: bool, path: bool, at: u64) fails { 
         p.ops.push(move op)
         return
     }
-    if text.starts_with("ext:") {
-        let any = Vec<str>.new()
-        let list = text[4..text.len()].clone()
-        for part in list.split(";") {
-            if !part.is_empty() { any.push(".$part") }
+    if text.starts_with("len:") {
+        let .Some(op) = length_op(text[4..text.len()]) else { fail Unfinished { at } }
+        p.ops.push(move op)
+        return
+    }
+    if text.starts_with("startwith:") {
+        if text.len() == 10 { fail Unfinished { at } }
+        p.ops.push(Op.Starts { head: text[10..text.len()].clone() })
+        return
+    }
+    if text.starts_with("endwith:") {
+        if text.len() == 8 { fail Unfinished { at } }
+        p.ops.push(Op.Ends { tail: text[8..text.len()].clone() })
+        return
+    }
+    if text.starts_with("ww:") {
+        if text.len() == 3 { fail Unfinished { at } }
+        p.ops.push(Op.Word { needle: text[3..text.len()].clone() })
+        return
+    }
+    if (try std.text.find(text, ":")) is .Ok(cut) {
+        let list = type_of(text[0..cut])
+        if !list.is_empty() {
+            p.ops.push(Op.Ext { any: extensions(list) })
+            if cut + 1 < text.len() {
+                p.ops.push(Op.Text { needle: text[cut + 1..text.len()].clone(), wild, path })
+                p.ops.push(Op.And)
+            }
+            return
         }
+    }
+    if text.starts_with("ext:") {
+        let any = extensions(text[4..text.len()])
         if any.is_empty() { fail Unfinished { at } }
         p.ops.push(Op.Ext { any })
         return
@@ -324,10 +387,11 @@ fn parse_text(src: [u8], mut p: Parser) fails { Unfinished } {
     let literal = at_byte(src, p, 34)
     let size_prefix: [u8] = "size:"
     let date_prefix: [u8] = "dm:"
+    let length_prefix: [u8] = "len:"
     while p.at < src.len {
         let b = src[p.at]
         // `size:>5mb` and `size:<5mb`: here the brackets compare instead of grouping.
-        if (b == 60 || b == 62) && !literal && !quoted && (out.view_of() == size_prefix || out.view_of() == date_prefix) {
+        if (b == 60 || b == 62) && !literal && !quoted && (out.view_of() == size_prefix || out.view_of() == date_prefix || out.view_of() == length_prefix) {
             out.push(b)
             p.at = p.at + 1
             continue
@@ -491,6 +555,14 @@ pub fn required(ops: Vec<Op>) -> Vec<str> {
                 let negated = i + 1 < ops.len() && ops[i + 1] is .Not
                 if !negated && !wild { words.push(hunter.fold.text(needle)) }
             },
+            .Starts { head } => {
+                let negated = i + 1 < ops.len() && ops[i + 1] is .Not
+                if !negated { words.push(head.clone()) }
+            },
+            .Word { needle } => {
+                let negated = i + 1 < ops.len() && ops[i + 1] is .Not
+                if !negated { words.push(needle.clone()) }
+            },
             // Endings are checked properly afterwards; here they only narrow down where to look.
             .Ends { tail } => {
                 let negated = i + 1 < ops.len() && ops[i + 1] is .Not
@@ -536,6 +608,31 @@ pub fn uses_wild_path(ops: Vec<Op>) -> bool {
         if op is .Text { wild: true, path: true, .. } { return true }
     }
     false
+}
+
+/// Letters beyond ASCII count as part of a word. An underscore doesn't: file names use it as a space.
+fn in_word(b: u8) -> bool { b >= 128 || (b >= 48 && b <= 57) || (b >= 97 && b <= 122) || (b >= 65 && b <= 90) }
+
+fn has_word(name: [u8], word: [u8]) -> bool {
+    let from: u64 = 0
+    while from + word.len <= name.len {
+        let at = std.bytes.find(name, from, name.len, word)
+        if at >= name.len { return false }
+        let end = at + word.len
+        if (at == 0 || !in_word(name[at - 1])) && (end == name.len || !in_word(name[end])) { return true }
+        from = at + 1
+    }
+    false
+}
+
+/// Characters as Windows counts them: those outside the common range take two.
+fn length_of(name: [u8]) -> u64 {
+    let count: u64 = 0
+    for b in name {
+        if b < 128 || b >= 192 { count = count + 1 }
+        if b >= 240 { count = count + 1 }
+    }
+    count
 }
 
 const NO: u8 = 0
@@ -599,6 +696,15 @@ pub fn matches_in(ops: Vec<Op>, name: [u8], raw: [u8], path: [u8], inside: [u8],
                 stack.push(if wild { glob(n, raw) } else { contains(raw, n) })
             },
             .Content { .. } => stack.push(!facts.dir),
+            .Starts { head } => {
+                let h: [u8] = head
+                stack.push(name.len >= h.len && name[0..h.len] == h)
+            },
+            .Word { needle } => stack.push(has_word(name, needle)),
+            .Length { low, high } => {
+                let count = length_of(name)
+                stack.push(count >= low && count <= high)
+            },
             .Ends { tail } => {
                 let t: [u8] = tail
                 stack.push(name.len >= t.len && name[name.len - t.len..name.len] == t)
@@ -607,7 +713,8 @@ pub fn matches_in(ops: Vec<Op>, name: [u8], raw: [u8], path: [u8], inside: [u8],
                 let hit = false
                 for ext in any {
                     let e: [u8] = ext
-                    if name.len >= e.len && name[name.len - e.len..name.len] == e { hit = true; break }
+                    // Type words list many endings, so rule most out by their last letter.
+                    if name.len >= e.len && name[name.len - 1] == e[e.len - 1] && name[name.len - e.len..name.len] == e { hit = true; break }
                 }
                 stack.push(hit && !facts.dir)
             },
@@ -664,6 +771,18 @@ test "searches ignore case in every alphabet" {
 }
 
 fn refused(query: str) -> bool { (try parse(query)) is .Err(_) }
+
+test "type words, lengths, starts, ends and whole words" {
+    assert hit("PIC:", "c:\\cat.jpg")? && hit("pic:Cat", "c:\\cat.jpg")? && !hit("pic:dog", "c:\\cat.jpg")?
+    assert !hit("pic:", "c:\\cat.txt")? && !hit_with("pic:", "c:\\cat.jpg", Facts { dir: true })?
+    assert hit("doc: | zip:", "c:\\a.zip")? && hit("!audio:", "c:\\a.zip")?
+    assert hit("len:5", "c:\\a.txt")? && !hit("len:>5", "c:\\a.txt")? && hit("len:<6 a", "c:\\a.txt")? && hit("len:3..5", "c:\\\u{e9}.txt")?
+    assert hit("startwith:Rea", "c:\\readme.md")? && !hit("startwith:ead", "c:\\readme.md")?
+    assert hit("endwith:.MD", "c:\\readme.md")? && !hit("endwith:.m", "c:\\readme.md")?
+    assert hit("ww:main", "c:\\my main.c")? && !hit("ww:main", "c:\\domain.c")? && hit("ww:main", "c:\\domain main.c")?
+    assert !hit("ww:main", "c:\\main\u{e9}.c")? && hit("ww:main", "c:\\ui_main.c")?
+    for text in ["len:", "len:5kb", "len:>", "ww:", "startwith:", "endwith:"] { assert refused(text) }
+}
 
 test "content: terms are collected and must apply to the whole search" {
     assert contents(parse("*.txt content:Plan content:\"Two Words\"")?) == ["plan", "two words"]
