@@ -12,7 +12,7 @@ fn print_matches(root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs,
         let ops = hunter.query.read(query)?
         // The scan skips folders it can't read, so check the starting folder here.
         for part in root.split("|") { let _ = std.sys.Fs.list(part)? }
-        let ix = hunter.scan.folder(root)
+        let ix = hunter.scan.folder(root, hunter.rules.Rules {})
         let out = std.bytes.Bytes.new()
         for id in all_hits(ix, ops) {
             out.push_str(ix.path(id))
@@ -70,7 +70,7 @@ fn export_matches(file: str, root: str, query: str) -> u8 needs { std.sys.Clock,
             return 1
         }
         for part in root.split("|") { let _ = std.sys.Fs.list(part)? }
-        let ix = hunter.scan.folder(root)
+        let ix = hunter.scan.folder(root, hunter.rules.Rules {})
         let hits = all_hits(ix, ops)
         let out = std.bytes.Bytes.new()
         // The mark at the start tells Excel the file is UTF-8.
@@ -139,15 +139,16 @@ fn update_index(root: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs,
         hunter.store.leave_mark(mark)
         return 1
     }
-    let ok = hunter.store.save(path, scan_now(root))
+    let prefs = hunter.settings.open([], [])
+    let ok = hunter.store.save(path, scan_now(root, hunter.rules.of(prefs.now.left_out)))
     let _ = try std.sys.Fs.remove(mark)
     if ok { hunter.store.clean_up() }
     if ok { 0 } else { 1 }
 }
 
-fn scan_now(root: str) -> hunter.index.Index needs { std.sys.Clock, hunter.scan.Files } {
+fn scan_now(root: str, rules: hunter.rules.Rules) -> hunter.index.Index needs { std.sys.Clock, hunter.scan.Files } {
     let began = std.sys.Clock.wall().ns
-    let ix = hunter.scan.folder(root)
+    let ix = hunter.scan.folder(root, rules)
     ix.scanned_at = began
     ix
 }
@@ -184,7 +185,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             queries.push(query.clone())
             at = at + 1
         }
-        let ix = provide { hunter.scan.Files } { hunter.scan.folder(root) }
+        let ix = provide { hunter.scan.Files } { hunter.scan.folder(root, hunter.rules.Rules {}) }
         return provide { std.tasks.PoolTasks } { hunter.catalog.time_searches(ix, queries) }
     }
     if command == "--export" {
@@ -221,11 +222,11 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         // Nothing is printed from here on, and the tray icon opens this window without a terminal.
         if !by_user { let _ = provide { hunter.startup.Console } { hunter.startup.Console.detach() } }
         let exe = std.sys.Process.self_path() ?? ""
-        let sources = provide { hunter.scan.Drives } { hunter.store.follow(prefs.roots(), exe) }
+        let sources = provide { hunter.scan.Drives } { hunter.store.follow(prefs.roots(), prefs.now.left_out, exe) }
         let ix = provide { std.tasks.PoolTasks, hunter.scan.Files } { sources.open() }
         let usual = hunter.places.of_user()
         let searches = hunter.searches.load(hunter.searches.path())
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } { hunter.window.open(move ix, move sources, move usual, move prefs, query, theme, exe, move searches, by_user) }
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } { hunter.window.open(move ix, move sources, move usual, move prefs, query, theme, exe, move searches, by_user) }
     }
     if command == "--update-index" {
         let root = std.sys.Env.arg(1) ?? ""
@@ -255,11 +256,11 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             return 2
         }
         let exe = std.sys.Process.self_path() ?? ""
-        let sources = provide { hunter.scan.Drives } { hunter.store.follow(prefs.roots(), exe) }
+        let sources = provide { hunter.scan.Drives } { hunter.store.follow(prefs.roots(), prefs.now.left_out, exe) }
         let ix = provide { std.tasks.PoolTasks, hunter.scan.Files } { sources.open() }
         let usual = hunter.places.of_user()
         let searches = hunter.searches.load(hunter.searches.path())
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } { hunter.panel.run(move ix, move sources, move usual, move prefs, theme, !named.is_empty(), exe, move searches) }
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.menu.Menus, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } { hunter.panel.run(move ix, move sources, move usual, move prefs, theme, !named.is_empty(), exe, move searches) }
     }
     let .Some(root) = clean_root(command) else {
         complain(BAD_ROOT)

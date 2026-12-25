@@ -8,6 +8,8 @@ const KIND_NAMES: [str; 8] = ["All", "Folders", "Documents", "Pictures", "Video"
 const KIND_TERMS: [str; 8] = ["", "folder:", "doc:", "pic:", "video:", "audio:", "exe:", "zip:"]
 /// One wheel notch arrives as 24 points; scroll three rows for it, as most Windows lists do.
 const NOTCH: f32 = 3.0 * ROW / 24.0
+/// Where the list of results starts, measured from the top of the window's inside.
+const LIST_TOP: f32 = 134.0
 const SIZE_W: f32 = 84.0
 const TIME_W: f32 = 132.0
 
@@ -33,10 +35,20 @@ pub enum Msg {
     Forget
     /// Something on the settings page.
     Page { act: hunter.page.Act }
+    /// The mouse moved onto a row on screen, or off it.
+    Over { place: u64, on: bool }
+    /// Show the menu of the result under the mouse, or else of the selected one. `first` is the top row as drawn:
+    /// drawing moves it when fewer rows are left than fit.
+    Menu { pointed: bool, first: u64, shown: u64 }
+    /// Start renaming the selected result.
+    Rename { first: u64, shown: u64 }
+    NewName { change: ui.FieldChange }
+    GiveName
+    KeepName
 }
 
 /// Something for the main loop to do with the searches file, which `update` can't reach.
-enum Errand { None, Remember, Save, Forget }
+enum Errand { None, Remember, Save, Forget, Menu { pointed: bool }, GiveName { path: str } }
 
 pub const TICK: std.time.Duration = std.time.Duration { ns: 1000000000 }
 /// Sorting the whole index takes a while, so a sorted window takes in changes this often.
@@ -87,6 +99,11 @@ pub struct State {
     selected: u64 = 0
     /// The row at the top of the list.
     first: u64 = 0
+    /// The row under the mouse, counted from the top of the list.
+    over: Option<u64> = .None
+    /// Path of the selected result while it is being renamed in place, and the name typed so far.
+    renaming: str = ""
+    new_name: ui.TextField = ui.TextField {}
     /// Wheel movement smaller than a row, kept for the next event.
     rest: f32 = 0.0
     by: hunter.order.By = hunter.order.By.Found
@@ -152,19 +169,53 @@ fn reach(first: u64, selected: u64, shown: u64) -> u64 {
     if selected < first { selected } else if selected >= first + shown { selected + 1 - shown } else { first }
 }
 
-/// Search the drives and folders chosen now.
+/// Search the drives and folders chosen now, without those left out.
 fn refolder(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives } {
-    let roots = s.prefs.roots()
-    if s.sources.are(roots) { return }
     let kept = selected_path(s)
-    s.ix = s.sources.choose(roots, s.ix)
+    let fewer = s.sources.leave_out(s.prefs.now.left_out, mut s.ix)
+    let roots = s.prefs.roots()
+    let same = s.sources.are(roots)
+    if same && !fewer { return }
+    if !same { s.ix = s.sources.choose(roots, s.ix) }
     show_again(mut s, kept)
+}
+
+/// Bring the results up to date after something happened to the selected item, which was at `path`.
+fn follow_item(mut s: State, path: str) needs { std.sys.Clock, std.tasks.Tasks, hunter.scan.Files } {
+    let row = s.selected
+    let top = s.first
+    hunter.live.refresh(mut s.ix, path, false, s.sources.rules)
+    let wanted = selected_path(s)
+    if s.job.active() {
+        // Reading all those files again would take long, so only take out what is gone.
+        let hits = Vec<u32>.new()
+        for id in s.hits { if s.ix.is_live(id) { hits.push(id) } }
+        s.hits = hits
+    } else {
+        show_again(mut s, wanted)
+    }
+    if selected_path(s) != wanted {
+        // It is gone or no longer fits the search: stay at the same place in the list.
+        s.selected = step(row, s.hits.len(), 0)
+        s.first = step(top, s.hits.len(), 0)
+    }
+}
+
+/// Take over the new name of the selected item, which was at `path`, without moving it in the list.
+fn follow_name(mut s: State, path: str, folder: str, name: str) needs { std.sys.Clock, std.tasks.Tasks, hunter.scan.Files } {
+    let id = s.hits[s.selected]
+    // Windows may have given it another name than asked, when that one was taken. The watcher then finds it.
+    if hunter.scan.look(path) is .Gone && hunter.scan.look("$folder$name") is .There { .. } {
+        if s.ix.child(s.ix.parent(id), name) is .Some(other) { s.ix.remove_tree(other) }
+        s.ix.rename(id, name)
+    }
+    follow_item(mut s, s.ix.path(id))
 }
 
 /// Carry out something from the settings page.
 fn turn(mut s: State, move act: hunter.page.Act, exe: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives, hunter.startup.Registry } {
     let before = s.prefs.roots()
-    if !hunter.page.act(mut s, move act, exe) { return }
+    if hunter.page.act(mut s, move act, exe) == .Nothing { return }
     refolder(mut s)
     let after = s.prefs.roots()
     for root in before { if !after.contains(root) { hunter.store.forget(root) } }
@@ -231,8 +282,50 @@ fn act(mut s: State, row: u64, reveal: bool) needs { hunter.shell.Shell32 } {
 }
 
 fn update(mut s: State, move msg: Msg) needs { std.sys.Clock, std.tasks.Tasks, hunter.shell.Shell32 } {
+    if msg is .Over { place, on } {
+        if on { s.over = .Some(place) } else if s.over == .Some(place) { s.over = .None }
+        return
+    }
     s.notice = ""
+    // Going on with anything else keeps the old name.
+    if !(msg is .NewName { .. } | .GiveName | .Scroll { .. }) { s.renaming = "" }
     match move msg {
+        Msg.Over { .. } => {},
+        Msg.Menu { pointed, first, shown } => {
+            if s.shelf || s.page.open { return }
+            if pointed {
+                let .Some(place) = s.over else { return }
+                if first + place >= s.hits.len() { return }
+                s.selected = first + place
+            }
+            s.first = reach(first, s.selected, shown)
+            if s.selected < s.hits.len() { s.errand = .Menu { pointed } }
+        },
+        Msg.Rename { first, shown } => {
+            if s.shelf || s.page.open || s.selected >= s.hits.len() { return }
+            s.first = reach(first, s.selected, shown)
+            let id = s.hits[s.selected]
+            if s.ix.parent(id) == hunter.index.NO_PARENT {
+                s.notice = "Hunter can't rename a drive or a folder you chose to search"
+                return
+            }
+            let name = s.ix.name(id)
+            s.new_name.set(name)
+            s.new_name.select(0, hunter.menu.stem(name, s.ix.is_dir(id)))
+            s.renaming = s.ix.path(id)
+        },
+        Msg.NewName { change } => {
+            let _ = s.new_name.apply_change(change)
+        },
+        Msg.GiveName => {
+            if s.renaming.is_empty() { return }
+            // With a name Windows can't use, the box stays open to put it right.
+            s.notice = hunter.menu.trouble(s.new_name.value)
+            if !s.notice.is_empty() { return }
+            s.errand = .GiveName { path: s.renaming.clone() }
+            s.renaming = ""
+        },
+        Msg.KeepName => {},
         Msg.Open => { if s.shelf { recall(mut s, s.shelf_at) } else { act(mut s, s.selected, false) } },
         Msg.Reveal => { if !s.shelf { act(mut s, s.selected, true) } },
         Msg.Kind { at } => {
@@ -374,6 +467,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     let picked = v.style(ui.Style { bg: ink(t.selection), radius: 5.0, pad: ui.Insets.xy(8.0, 3.0) })
     let normal = v.style(ui.Style { pad: ui.Insets.xy(8.0, 3.0) })
     let cell = v.style(ui.Style { clip_children: true })
+    let edit = v.style(ui.Style { bg: ink(t.surface), color: ink(t.text), border: ink(t.accent), border_w: 1.0, radius: 4.0 })
     let name_w = std.num.max(v.width() * 0.32, 160.0)
     let folder_w = v.width() - name_w - SIZE_W - TIME_W - 82.0
     let head = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), color: ink(t.muted), hover_color: ink(t.text), radius: 5.0, pad: ui.Insets.xy(8.0, 3.0) })
@@ -384,9 +478,13 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
 
     // On Windows Blood's `cmd` modifier is the Ctrl key.
     v.key(.Char { ch: 44 }, ui.Mods { cmd: true }, Msg.Page { act: hunter.page.Act.Toggle })
+    v.key(.Hotkey { id: hunter.menu.POINTED }, ui.Mods {}, Msg.Menu { pointed: true, first, shown })
+    v.key(.Hotkey { id: hunter.menu.SELECTED }, ui.Mods {}, Msg.Menu { pointed: false, first, shown })
+    v.key(.Hotkey { id: hunter.menu.RENAME }, ui.Mods {}, Msg.Rename { first, shown })
     if s.page.open {
         v.key(.Escape, ui.Mods {}, Msg.Page { act: hunter.page.Act.Toggle })
     } else {
+        v.key(.F { n: 2 }, ui.Mods {}, Msg.Rename { first, shown })
         v.key(.Down, ui.Mods {}, Msg.Move { by: 1, shown })
         v.key(.Up, ui.Mods {}, Msg.Move { by: -1, shown })
         v.key(.Enter, ui.Mods {}, Msg.Open)
@@ -439,13 +537,23 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
                     let id = s.hits[row]
                     let style = if row == s.selected { picked } else { normal }
                     v.row("r${row - first}", ui.Box { style, h: .Fixed { pt: ROW }, gap: 14.0, align: .Center }) { mut v =>
-                        v.col("name", ui.Box { style: cell, w: .Fixed { pt: name_w } }) { mut v => marked(mut v, s.ix.name(id), s.query, plain, hot) }
+                        v.col("name", ui.Box { style: cell, w: .Fixed { pt: name_w } }) { mut v =>
+                            if row == s.selected && !s.renaming.is_empty() {
+                                v.text_field("rename", "New name", s.new_name, ui.FieldSpec { h: .Fixed { pt: ROW - 6.0 }, style: edit }, { move change => Msg.NewName { change } })
+                                v.on_key(.Enter, ui.Mods {}, Msg.GiveName)
+                                v.on_key(.Escape, ui.Mods {}, Msg.KeepName)
+                            } else {
+                                marked(mut v, s.ix.name(id), s.query, plain, hot)
+                            }
+                        }
                         v.col("folder", ui.Box { style: cell }) { mut v => v.text_box("t", folder_text(s.places, s.ix.folder(id), row == s.selected, folder_w), .Fixed { pt: 6000.0 }, .Hug, quiet) }
                         v.col("size", ui.Box { w: .Fixed { pt: SIZE_W } }) { mut v => v.text("t", if s.ix.is_dir(id) { "" } else { hunter.order.size_text(s.ix.size(id)) }, quiet) }
                         v.col("time", ui.Box { w: .Fixed { pt: TIME_W } }) { mut v => v.text("t", hunter.order.local_text(s.ix.modified(id)), quiet) }
                     }
                     v.on_input({ move ev => match ev.kind {
                         ui.InputKind.Down { button: .Left, clicks } => ui.Reply.Send(Msg.Pick { row, open: clicks == 2 }),
+                        ui.InputKind.Move => if s.over == .Some(row - first) { ui.Reply.Pass } else { ui.Reply.Send(Msg.Over { place: row - first, on: true }) },
+                        ui.InputKind.Leave => ui.Reply.Send(Msg.Over { place: row - first, on: false }),
                         // Only the innermost handler gets the wheel, so rows can't leave it to the list.
                         ui.InputKind.Wheel { dy, precise, .. } => ui.Reply.Send(Msg.Scroll { dy: if precise { dy } else { dy * NOTCH }, shown }),
                         _ => ui.Reply.Pass,
@@ -467,7 +575,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
 }
 
 /// `by_user` when Hunter was simply opened, which also sets up its background app.
-pub fn open(move ix: hunter.index.Index, move sources: hunter.store.Sources, move usual: hunter.places.Places, move prefs: hunter.settings.Store, query: str, theme: hunter.theme.Theme, exe: str, move searches: hunter.searches.Searches, by_user: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Drives, hunter.page.Picker, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } {
+pub fn open(move ix: hunter.index.Index, move sources: hunter.store.Sources, move usual: hunter.places.Places, move prefs: hunter.settings.Store, query: str, theme: hunter.theme.Theme, exe: str, move searches: hunter.searches.Searches, by_user: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     let s = State { ix, sources, usual, prefs, query: query.clone(), theme, searches }
@@ -478,6 +586,7 @@ pub fn open(move ix: hunter.index.Index, move sources: hunter.store.Sources, mov
     refresh(mut s)
     if by_user { s.notice = s.quick.begin(exe, std.perf.now_ns()) }
     let has_icon = false
+    let menu_for = ""
     let r = ui.app.Runner.open<u8, Msg>()
     defer r.close()
     while r.next(
@@ -496,7 +605,15 @@ pub fn open(move ix: hunter.index.Index, move sources: hunter.store.Sources, mov
                     turn(mut s, move act, exe)
                     if !s.page.open { cmds.focus(ui.key("page").child("top").child("query")) }
                 },
-                other => update(mut s, move other),
+                other => {
+                    let editing = !s.renaming.is_empty()
+                    update(mut s, move other)
+                    if !editing && !s.renaming.is_empty() {
+                        cmds.focus(ui.key("page").child("rows").child("r${s.selected - s.first}").child("name").child("rename"))
+                    } else if editing && s.renaming.is_empty() {
+                        cmds.focus(ui.key("page").child("top").child("query"))
+                    }
+                },
             }
         }
     ) {
@@ -510,10 +627,48 @@ pub fn open(move ix: hunter.index.Index, move sources: hunter.store.Sources, mov
         if !has_icon && r.is_open(0) {
             hunter.shell.set_icon("Hunter")
             hunter.shell.mark_main()
+            hunter.menu.attach("Hunter")
             has_icon = true
         }
-        match s.errand {
+        let errand = std.mem.replace(mut s.errand, Errand.None)
+        match move errand {
             .None => {},
+            .Menu { pointed } if menu_for.is_empty() => {
+                // Draw the selection first, so it's clear which item the menu is about.
+                s.errand = .Menu { pointed }
+                menu_for = selected_path(s)
+                r.invalidate(0)
+                r.wake_now()
+            },
+            .Menu { pointed } => {
+                let path = std.mem.replace(mut menu_for, "")
+                // The list changed in between: better no menu than one for something else.
+                if selected_path(s) != path { continue }
+                // Below the selected row, about where its name starts.
+                let at: Option<(f32, f32)> = if pointed { .None } else { .Some((60.0, LIST_TOP + (s.selected - s.first + 1).to_f32() * ROW)) }
+                match hunter.menu.show("Hunter", path, at, s.ix.parent(s.hits[s.selected]) != hunter.index.NO_PARENT) {
+                    .Nothing => {},
+                    .Done => follow_item(mut s, path),
+                    .Reveal => act(mut s, s.selected, true),
+                    .CopyPath => { s.copy = path },
+                    .Gone => {
+                        follow_item(mut s, path)
+                        s.notice = "That item isn't there any more"
+                    },
+                }
+                r.invalidate(0)
+            },
+            .GiveName { path } => {
+                let name = s.new_name.value.clone()
+                let cut = path.len()
+                let d: [u8] = path
+                while cut > 0 && d[cut - 1] != 92 { cut = cut - 1 }
+                if name != path[cut..path.len()] && hunter.menu.rename("Hunter", path, name) {
+                    follow_name(mut s, path, path[0..cut], name)
+                    s.notice = "Renamed to $name"
+                }
+                r.invalidate(0)
+            },
             .Remember => { if s.prefs.now.remember { s.searches.remember(full_query(s)) } },
             .Save => {
                 let text = full_query(s)
@@ -529,7 +684,6 @@ pub fn open(move ix: hunter.index.Index, move sources: hunter.store.Sources, mov
                 r.invalidate(0)
             },
         }
-        s.errand = .None
         if !s.copy.is_empty() {
             let path = s.copy.clone()
             let copied = false
@@ -634,6 +788,42 @@ test "selection stays inside the list" {
     assert step(0, 5, -1) == 0
     assert step(3, 5, 20) == 4
     assert step(2, 0, 1) == 0
+}
+
+test "a rename starts with the name selected, refuses bad names and gives way to anything else" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    let _ = ix.add("fox.txt", root, false)
+    let s = State { ix }
+    provide { std.tasks.PoolTasks, hunter.shell.Shell32, std.sys.Clock.Fixed } {
+        update(mut s, Msg.Typed { text: "" })
+        // The folder being searched keeps its name.
+        update(mut s, Msg.Rename { first: 0, shown: 5 })
+        assert s.renaming.is_empty() && !s.notice.is_empty()
+        // The state may still think of a later top row than the one on screen.
+        s.first = 7
+        update(mut s, Msg.Over { place: 1, on: true })
+        update(mut s, Msg.Menu { pointed: true, first: 0, shown: 5 })
+        assert s.selected == 1 && s.first == 0 && s.errand is .Menu { .. }
+        s.first = 7
+        update(mut s, Msg.Rename { first: 0, shown: 5 })
+        assert s.first == 0
+        assert s.renaming == "C:\\fox.txt" && s.new_name.selected() == "fox"
+        s.new_name.set("a?b")
+        update(mut s, Msg.GiveName)
+        assert !s.renaming.is_empty() && !(s.errand is .GiveName { .. })
+        s.new_name.set("owl.txt")
+        update(mut s, Msg.GiveName)
+        assert s.renaming.is_empty() && s.errand is .GiveName { .. }
+        update(mut s, Msg.Rename { first: 0, shown: 5 })
+        update(mut s, Msg.Move { by: -1, shown: 5 })
+        assert s.renaming.is_empty()
+        // Next to the results, a right click has nothing to show.
+        s.errand = .None
+        update(mut s, Msg.Over { place: 1, on: false })
+        update(mut s, Msg.Menu { pointed: true, first: 0, shown: 5 })
+        assert s.errand is .None
+    }
 }
 
 test "typing searches, and an open quote keeps the last results" {

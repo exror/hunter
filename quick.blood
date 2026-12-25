@@ -38,10 +38,14 @@ pub fn claim() -> u64 needs { Events, std.tasks.Tasks } {
 /// Take back what `announce` said, because the shortcut is changing.
 pub fn withdraw(event: u64) needs { Events } { if event != 0 { let _ = Events.close(event) } }
 
-/// Announce that the shortcut works. 0 on failure.
+/// Announce that the shortcut works. 0 when that isn't possible yet: an older copy on its way out may still hold
+/// the event, and taking it over would mean obeying its request to stop.
 pub fn announce() -> u64 needs { Events } {
     let .Some(name) = hunter.shell.wide(HOTKEY) else { return 0 }
-    Events.create(0, 1, 0, name)
+    let event = Events.create(0, 1, 0, name)
+    if event == 0 || Events.last_error() != ALREADY_EXISTS { return event }
+    let _ = Events.close(event)
+    0
 }
 
 /// Note that this process is scanning `root`, until it ends. False when another one already is.

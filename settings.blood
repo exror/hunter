@@ -25,6 +25,8 @@ pub struct Settings {
     skipped: Vec<str> = []
     /// Folders searched besides the drives, such as network shares.
     folders: Vec<str> = []
+    /// Folders not to search: a name, for every folder called that, or the full path of one.
+    left_out: Vec<str> = []
     names: Vec<Name> = []
     /// Show every path in full, without any short names.
     full_paths: bool = false
@@ -43,6 +45,7 @@ fn print(s: Settings) -> str {
     let out = "theme = ${s.theme}\n"
     for one in s.skipped { out.push("skip drive = $one\n") }
     for one in s.folders { out.push("folder = $one\n") }
+    for one in s.left_out { out.push("leave out = $one\n") }
     for one in s.names { out.push("name = ${one.folder} > ${one.label}\n") }
     out.push("full paths = ${yes(s.full_paths)}\n")
     out.push("usual names = ${yes(s.usual_names)}\n")
@@ -63,6 +66,7 @@ fn parse(text: str) -> Settings {
         if key == "theme" { s.theme = value.clone() }
         else if key == "skip drive" { s.skipped.push(value.clone()) }
         else if key == "folder" { s.folders.push(value.clone()) }
+        else if key == "leave out" { s.left_out.push(value.clone()) }
         else if key == "name" {
             let at = std.text.find(value, ">") ?? continue
             let folder = value[0..at].trim()
@@ -147,6 +151,23 @@ pub fn Settings.add_folder(mut s: Settings, text: str, drives: Vec<str>) fails {
     s.folders.push(folder)
 }
 
+/// Leave out every folder with some name, or one folder by its full path.
+pub fn Settings.leave_out(mut s: Settings, text: str) fails { Refused } {
+    let row = text.trim().replace("\"", "").replace("/", "\\")
+    if row.is_empty() { fail Refused { why: "Type a folder's name, such as node_modules, or a whole folder, such as D:\\Backups" } }
+    let kept = if row.contains("\\") || row.contains(":") {
+        let folder = clean_folder(row)?
+        if folder.ends_with("\\") { fail Refused { why: "To leave out a whole drive, switch it off above" } }
+        folder
+    } else {
+        for bad in ["|", "<", ">"] { if row.contains(bad) { fail Refused { why: "A folder's name can't contain $bad" } } }
+        if row.replace("*", "").replace("?", "").trim().is_empty() { fail Refused { why: "That would leave out every folder" } }
+        row.clone()
+    }
+    if holds(s.left_out, kept) { fail Refused { why: "$kept is already left out" } }
+    s.left_out.push(kept)
+}
+
 /// Turn one built-in drive off or on.
 pub fn Settings.flip_drive(mut s: Settings, drive: str) {
     if holds(s.skipped, drive) { s.skipped.retain({ one => !same(one, drive) }) } else { s.skipped.push(drive.clone()) }
@@ -216,7 +237,7 @@ fn why(text: str) -> str { try { let _ = clean_folder(text)?; "" } catch { Refus
 test "settings survive being written and read, and junk lines are skipped" {
     let s = Settings {
         theme: "My = theme", skipped: ["E:\\"], folders: ["\\\\nas\\my music", "D:\\Work"], full_paths: true, usual_names: false, remember: false, shortcut: 2
-        names: [Name { folder: "C:\\my stuff", label: "my stuff > all" }]
+        names: [Name { folder: "C:\\my stuff", label: "my stuff > all" }], left_out: ["node_modules", "D:\\Old = new"]
     }
     assert parse(print(s)) == s
     assert parse("junk\n = \nshortcut = Ctrl+Q\nname = C:\\x\nfolder =\n") == Settings {}
@@ -228,6 +249,16 @@ test "folders are tidied, and unusable ones say why" {
     assert clean_folder("\\\\nas\\music\\")? == "\\\\nas\\music"
     assert clean_folder("//nas/music/live")? == "\\\\nas\\music\\live"
     for bad in ["", "\\\\nas", "Work", "D:\\a\\..\\b", "D:\\a*", "\\\\?\\C:\\"] { assert !why(bad).is_empty() }
+}
+
+test "folders are left out by name or path, but never all of them" {
+    let s = Settings {}
+    for text in ["node_modules", " .git ", "build-*", "D:/Backups/", "\\\\nas\\media\\old"] { s.leave_out(text)? }
+    assert s.left_out == ["node_modules", ".git", "build-*", "D:\\Backups", "\\\\nas\\media\\old"]
+    for bad in ["", "*", "?*", "D:\\", "NODE_MODULES", "a|b", "D:\\a*"] {
+        let refused = try { s.leave_out(bad)?; false } catch { Refused { .. } => true }
+        assert refused
+    }
 }
 
 test "each file is searched once, however folders overlap" {

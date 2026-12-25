@@ -32,10 +32,14 @@ pub enum Msg {
     Window
     SignIn
     Quit
+    /// The mouse moved onto a row, or off it.
+    Over { row: u64, on: bool }
+    /// Show the menu of the result under the mouse, or else of the selected one.
+    Menu { pointed: bool }
 }
 
 /// Something for the main loop to do that `update` can't reach.
-enum Errand { None, Window, SignIn, Quit }
+enum Errand { None, Window, SignIn, Quit, Menu { pointed: bool } }
 
 pub struct State {
     ix: hunter.index.Index
@@ -60,6 +64,7 @@ pub struct State {
     job: hunter.inside.Job = hunter.inside.Job {}
     found: Vec<u32> = []
     selected: u64 = 0
+    over: Option<u64> = .None
     /// A search that led somewhere, waiting to go in the history.
     remember: str = ""
     errand: Errand = Errand.None
@@ -166,10 +171,12 @@ fn follow_prefs(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, st
     if !s.prefs.changed() { return }
     s.places = hunter.places.chosen(s.usual, s.prefs.now)
     if !s.fixed_theme && hunter.theme.load(s.prefs.now.theme, s.prefs.themes()) is .Some(t) { s.theme = t }
-    let roots = s.prefs.roots()
-    if s.sources.are(roots) { return }
     let kept = selected_path(s)
-    s.ix = s.sources.choose(roots, s.ix)
+    let fewer = s.sources.leave_out(s.prefs.now.left_out, mut s.ix)
+    let roots = s.prefs.roots()
+    let same = s.sources.are(roots)
+    if same && !fewer { return }
+    if !same { s.ix = s.sources.choose(roots, s.ix) }
     show_again(mut s, kept)
 }
 
@@ -200,8 +207,20 @@ fn show_again(mut s: State, kept: str) needs { std.sys.Clock, std.tasks.Tasks } 
 }
 
 fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.tasks.Tasks, hunter.shell.Shell32 } {
+    if msg is .Over { row, on } {
+        if on { s.over = .Some(row) } else if s.over == .Some(row) { s.over = .None }
+        return
+    }
     s.notice = ""
     match move msg {
+        Msg.Over { .. } => {},
+        Msg.Menu { pointed } => {
+            if pointed {
+                let .Some(row) = s.over else { return }
+                s.selected = row
+            }
+            if s.selected < s.best.len() { s.errand = .Menu { pointed } }
+        },
         Msg.Toggle => {
             if s.visible { hide(mut s) } else {
                 s.visible = true
@@ -264,6 +283,8 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.Hotkey { id: TRAY_WINDOW }, ui.Mods {}, Msg.Window)
     v.key(.Hotkey { id: TRAY_SIGN_IN }, ui.Mods {}, Msg.SignIn)
     v.key(.Hotkey { id: TRAY_QUIT }, ui.Mods {}, Msg.Quit)
+    v.key(.Hotkey { id: hunter.menu.POINTED }, ui.Mods {}, Msg.Menu { pointed: true })
+    v.key(.Hotkey { id: hunter.menu.SELECTED }, ui.Mods {}, Msg.Menu { pointed: false })
     v.key(.Escape, ui.Mods {}, Msg.Hide)
     v.key(.Down, ui.Mods {}, Msg.Move { by: 1 })
     v.key(.Up, ui.Mods {}, Msg.Move { by: -1 })
@@ -285,6 +306,8 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 }
                 v.on_input({ move ev => match ev.kind {
                     ui.InputKind.Down { button: .Left, clicks } => ui.Reply.Send(Msg.Pick { row, open: clicks == 2 }),
+                    ui.InputKind.Move => if s.over == .Some(row) { ui.Reply.Pass } else { ui.Reply.Send(Msg.Over { row, on: true }) },
+                    ui.InputKind.Leave => ui.Reply.Send(Msg.Over { row, on: false }),
                     _ => ui.Reply.Pass,
                 } })
             }
@@ -302,7 +325,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 /// Stay by the clock and show the panel when its shortcut is pressed. Ends at once when another copy is already there.
-pub fn run(move ix: hunter.index.Index, move sources: hunter.store.Sources, move usual: hunter.places.Places, move prefs: hunter.settings.Store, theme: hunter.theme.Theme, fixed_theme: bool, exe: str, move searches: hunter.searches.Searches) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Drives, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } {
+pub fn run(move ix: hunter.index.Index, move sources: hunter.store.Sources, move usual: hunter.places.Places, move prefs: hunter.settings.Store, theme: hunter.theme.Theme, fixed_theme: bool, exe: str, move searches: hunter.searches.Searches) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Drives, hunter.menu.Menus, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     let s = State { ix, sources, usual, prefs, theme, fixed_theme }
@@ -314,6 +337,7 @@ pub fn run(move ix: hunter.index.Index, move sources: hunter.store.Sources, move
     let r = ui.app.Runner.open<u8, Msg>()
     defer r.close()
     r.set_quit_policy(.Explicit)
+    let menu_for = ""
     let registered = false
     // Which shortcut that is.
     let bound: u64 = 0
@@ -340,6 +364,7 @@ pub fn run(move ix: hunter.index.Index, move sources: hunter.store.Sources, move
         if claim == 0 && r.is_open(0) {
             claim = hunter.quick.claim()
             if claim == 0 { return 0 }
+            hunter.menu.attach(TITLE)
             bound = s.prefs.now.shortcut
             hunter.tray.show(TITLE, false, keys)
         }
@@ -354,16 +379,46 @@ pub fn run(move ix: hunter.index.Index, move sources: hunter.store.Sources, move
         }
         if claim != 0 && !registered && std.perf.now_ns() >= next_try {
             let _ = r.with_window(0, { mut sh => registered = sh.register_hotkey(HOTKEY, VK_SPACE, hunter.settings.keys_of(bound)) })
-            if registered {
-                event = hunter.quick.announce()
-                hunter.tray.show(TITLE, true, keys)
-            }
+            if registered { hunter.tray.show(TITLE, true, keys) }
             next_try = std.perf.now_ns() + RETRY_NS
         }
+        if registered && event == 0 { event = hunter.quick.announce() }
         // Checked at least once a second, because the refresh timer wakes this loop.
         if hunter.quick.asked_to_stop(claim) || hunter.quick.asked_to_stop(event) { return 0 }
-        match s.errand {
+        let errand = std.mem.replace(mut s.errand, Errand.None)
+        match move errand {
             .None => {},
+            .Menu { pointed } if menu_for.is_empty() => {
+                // Draw the selection first, so it's clear which item the menu is about.
+                s.errand = .Menu { pointed }
+                menu_for = selected_path(s)
+                r.invalidate(0)
+                r.wake_now()
+            },
+            .Menu { pointed } => {
+                let path = std.mem.replace(mut menu_for, "")
+                // The list changed in between: better no menu than one for something else.
+                if selected_path(s) != path { continue }
+                // Below the selected row, about where its name starts.
+                let at: Option<(f32, f32)> = if pointed { .None } else { .Some((40.0, FRAME - 38.0 + (s.selected + 1).to_f32() * (ROW + ROW_GAP))) }
+                match hunter.menu.show(TITLE, path, at, false) {
+                    .Nothing => {},
+                    .Reveal => act(mut s, true),
+                    .CopyPath => { s.copy = path },
+                    .Done => {
+                        let row = s.selected
+                        hunter.live.refresh(mut s.ix, path, false, s.sources.rules)
+                        show_again(mut s, path)
+                        if selected_path(s) != path { s.selected = hunter.window.step(row, s.best.len(), 0) }
+                    },
+                    .Gone => {
+                        hunter.live.refresh(mut s.ix, path, false, s.sources.rules)
+                        show_again(mut s, "")
+                        s.notice = "That item isn't there any more"
+                    },
+                }
+                r.invalidate(0)
+            },
             .Window => {
                 if !hunter.shell.show_main() && std.perf.now_ns() >= next_open {
                     next_open = std.perf.now_ns() + OPENING_NS
@@ -376,7 +431,6 @@ pub fn run(move ix: hunter.index.Index, move sources: hunter.store.Sources, move
             },
             .Quit => return 0,
         }
-        s.errand = .None
         if !s.remember.is_empty() {
             if s.prefs.now.remember { searches.remember(s.remember) }
             s.remember = ""

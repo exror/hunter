@@ -176,13 +176,13 @@ pub fn look(path: str) -> Look needs { Files } {
 }
 
 /// Index one folder tree, or several separated by `|`, which no Windows path can contain.
-/// Folders that can't be read are listed, stay empty and are counted in `skipped`.
-pub fn folder(root: str) -> hunter.index.Index needs { Files } {
+/// Folders that can't be read are listed, stay empty and are counted in `skipped`. Those `rules` leave out aren't listed.
+pub fn folder(root: str, rules: hunter.rules.Rules) -> hunter.index.Index needs { Files } {
     let ix = hunter.index.Index.new()
     for part in root.split("|") {
         if part.is_empty() { continue }
         let top = ix.add(part, hunter.index.NO_PARENT, true)
-        fill(mut ix, top)
+        fill(mut ix, top, rules)
     }
     ix
 }
@@ -219,7 +219,8 @@ pub fn fixed_drives() -> Vec<str> needs { Drives } {
 }
 
 /// Add everything below a folder that is already in the index.
-pub fn fill(mut ix: hunter.index.Index, top: u32) needs { Files } {
+pub fn fill(mut ix: hunter.index.Index, top: u32, rules: hunter.rules.Rules) needs { Files } {
+    let picky = !rules.is_empty()
     let pending = Vec<u32>.new()
     pending.push(top)
     let data = blank()
@@ -246,10 +247,15 @@ pub fn fill(mut ix: hunter.index.Index, top: u32) needs { Files } {
             let dots = data.name[0] == 46 && (len == 1 || (len == 2 && data.name[1] == 46))
             if !dots {
                 let is_dir = (data.attributes & ATTR_DIRECTORY) != 0
-                let id = ix.add(std.utf16.utf16_to_utf8_lossy(data.name[0..len]), dir, is_dir)
-                let size: u64 = if is_dir { 0 } else { (data.size_high.to_u64() << 32) | data.size_low.to_u64() }
-                ix.set_facts(id, size, unix_ns(data.written[0], data.written[1]))
-                if enters(data.attributes, data.tag) { pending.push(id) } else if is_dir { ix.mark_unlisted(id) }
+                let name = std.utf16.utf16_to_utf8_lossy(data.name[0..len])
+                if picky && is_dir && rules.leaves_out(ix, dir, hunter.fold.text(name)) {
+                    ix.mark_unlisted(dir)
+                } else {
+                    let id = ix.add(name, dir, is_dir)
+                    let size: u64 = if is_dir { 0 } else { (data.size_high.to_u64() << 32) | data.size_low.to_u64() }
+                    ix.set_facts(id, size, unix_ns(data.written[0], data.written[1]))
+                    if enters(data.attributes, data.tag) { pending.push(id) } else if is_dir { ix.mark_unlisted(id) }
+                }
             }
             if Files.find_next(handle, mut data) == 0 {
                 if Files.last_error() != NO_MORE_FILES {

@@ -2,8 +2,8 @@ namespace hunter.live
 
 /// Bring one path in the index up to date with the disk. An event only says where to look; the disk decides.
 /// `created` means a folder may be new or replaced, so its contents are read again: Windows reports a folder
-/// that was moved in, but not the files that came with it.
-pub fn refresh(mut ix: hunter.index.Index, path: str, created: bool) needs { hunter.scan.Files } {
+/// that was moved in, but not the files that came with it. Folders that `rules` leave out stay out.
+pub fn refresh(mut ix: hunter.index.Index, path: str, created: bool, rules: hunter.rules.Rules) needs { hunter.scan.Files } {
     let low = hunter.fold.text(path)
     let here = ""
     let at: u32 = hunter.index.NO_PARENT
@@ -27,6 +27,8 @@ pub fn refresh(mut ix: hunter.index.Index, path: str, created: bool) needs { hun
         let last = i + 1 == parts.len()
         here.push("\\")
         here.push(parts[i])
+        // It has something in it, so it is a folder. Checked first: programs can change thousands of files in there.
+        if !last && !rules.is_empty() && rules.leaves_out(ix, at, hunter.fold.text(parts[i])) { return }
         let known = ix.child(at, parts[i])
         if !last && known is .Some(id) {
             at = id
@@ -40,15 +42,20 @@ pub fn refresh(mut ix: hunter.index.Index, path: str, created: bool) needs { hun
                 return
             },
             .There { found } => {
-                put(mut ix, at, known, parts[i], found, created && last)
+                put(mut ix, at, known, parts[i], found, created && last, rules)
                 return
             },
         }
     }
 }
 
-fn put(mut ix: hunter.index.Index, parent: u32, known: Option<u32>, asked: str, found: hunter.scan.Found, reread: bool) needs { hunter.scan.Files } {
+fn put(mut ix: hunter.index.Index, parent: u32, known: Option<u32>, asked: str, found: hunter.scan.Found, reread: bool, rules: hunter.rules.Rules) needs { hunter.scan.Files } {
     let entry = known
+    if found.dir && rules.leaves_out(ix, parent, hunter.fold.text(found.name)) {
+        if entry is .Some(id) { ix.remove_tree(id) }
+        ix.mark_unlisted(parent)
+        return
+    }
     if found.name != asked {
         // Renamed only in upper or lower case: the old spelling is no longer there.
         if entry is .Some(id) { ix.remove_tree(id) }
@@ -63,7 +70,7 @@ fn put(mut ix: hunter.index.Index, parent: u32, known: Option<u32>, asked: str, 
     }
     let id = ix.add(found.name, parent, found.dir)
     ix.set_facts(id, found.size, found.modified)
-    if found.enters { hunter.scan.fill(mut ix, id) } else if found.dir { ix.mark_unlisted(id) }
+    if found.enters { hunter.scan.fill(mut ix, id, rules) } else if found.dir { ix.mark_unlisted(id) }
 }
 
 struct Change { path: str, created: bool, when: i64 }
@@ -106,7 +113,7 @@ pub fn Tracker.pump(mut t: Tracker, mut w: watch.Watch, mut ix: hunter.index.Ind
     let start = std.perf.now_ns()
     while t.at < t.queue.len() && std.perf.now_ns() - start < SLICE_NS {
         let path = t.queue[t.at].path.clone()
-        refresh(mut ix, path, t.queue[t.at].created)
+        refresh(mut ix, path, t.queue[t.at].created, sources.rules)
         t.at = t.at + 1
     }
     if t.at == t.queue.len() {
@@ -179,7 +186,8 @@ fn compare(root: str, seconds: u64) -> u8 needs { hunter.scan.Files, std.os.Libc
     defer watch.Watch.close(move w)
     // Listen before scanning, so nothing can change unseen in between.
     if !attach(mut w, root) { return 4 }
-    let ix = hunter.scan.folder(root)
+    let all = hunter.rules.Rules {}
+    let ix = hunter.scan.folder(root, all)
     std.sys.Stdio.write_out("following ${ix.len()} items\n")?
     let until = std.perf.now_ns() + seconds * 1000000000
     let batch: Vec<watch.Event> = []
@@ -195,15 +203,15 @@ fn compare(root: str, seconds: u64) -> u8 needs { hunter.scan.Files, std.os.Libc
         if dropped > 0 {
             // Some changes were never reported, so only a new scan can be trusted. The app does this in the background.
             overflows = overflows + dropped
-            ix = hunter.scan.folder(root)
+            ix = hunter.scan.folder(root, all)
         }
-        for e in batch { refresh(mut ix, e.path, e.kind is .Create) }
+        for e in batch { refresh(mut ix, e.path, e.kind is .Create, all) }
         if !batch.is_empty() { busy = busy + (std.perf.now_ns() - start) }
         events = events + batch.len()
         batch.clear()
     }
     let mine = live_paths(ix)
-    let real = live_paths(hunter.scan.folder(root))
+    let real = live_paths(hunter.scan.folder(root, all))
     std.sys.Stdio.write_out("$events changes in ${busy / 1000000} ms, $overflows overflows; followed ${mine.len()}, on disk ${real.len()}\n")?
     let wrong: u64 = 0
     let a: u64 = 0

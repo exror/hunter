@@ -101,6 +101,26 @@ pub fn Index.copy_root(ix: Index, root: str, mut out: Index) {
     }
 }
 
+/// Give an entry another name. Its id, its place and what is in it stay the same.
+pub fn Index.rename(mut ix: Index, id: u32, name: str) {
+    let i = id.to_u64()
+    let from = ix.starts[i]
+    let to = ix.starts[i + 1]
+    let raw: [u8] = name
+    let lower = hunter.fold.text(name)
+    ix.names = spliced(ix.names.view_of(), from, to, raw)
+    ix.folded = spliced(ix.folded.view_of(), from, to, lower)
+    for at in (i + 1)..ix.starts.len() { ix.starts[at] = ix.starts[at] - to + from + raw.len }
+}
+
+fn spliced(all: [u8], from: u64, to: u64, part: [u8]) -> Vec<u8> {
+    let out = Vec<u8>.with_capacity(all.len - (to - from) + part.len)
+    out.push_bytes(all[0..from])
+    out.push_bytes(part)
+    out.push_bytes(all[to..all.len])
+    out
+}
+
 /// Remember that nothing can be said about what a folder holds.
 pub fn Index.mark_unlisted(mut ix: Index, id: u32) { ix.unlisted[id.to_u64()] = true }
 
@@ -224,6 +244,19 @@ test "paths follow parent links" {
     assert ix.path(file) == "C:\\Docs\\March Report.txt"
     assert ix.folder(file) == "C:\\Docs"
     assert ix.folder(root) == ""
+}
+
+test "a renamed folder keeps its place and contents" {
+    let ix = Index.new()
+    let root = ix.add("C:\\", NO_PARENT, true)
+    let docs = ix.add("Docs", root, true)
+    let file = ix.add("Plan.txt", docs, false)
+    let last = ix.add("z", root, false)
+    for name in ["Much Longer Name", "D", "\u{c9}T\u{c9}"] {
+        ix.rename(docs, name)
+        assert ix.path(file) == "C:\\$name\\Plan.txt" && ix.name(last) == "z" && ix.name(root) == "C:\\"
+    }
+    assert ix.search(["\u{e9}t\u{e9}"]) == [docs]
 }
 
 test "roots can be joined and taken apart again" {

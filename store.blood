@@ -136,6 +136,9 @@ pub struct Source {
 pub struct Sources {
     items: Vec<Source> = []
     exe: str = ""
+    /// Folders to leave out, as chosen and ready for use.
+    left_out: Vec<str> = []
+    rules: hunter.rules.Rules = hunter.rules.Rules {}
     /// When the scan behind the last index from `poll` began.
     arrived: i64 = 0
 }
@@ -169,8 +172,8 @@ fn source_of(root: str) -> Source needs { std.sys.Env, std.sys.Fs, hunter.scan.D
     Source { root: root.clone(), path, remote, stamp: if path.is_empty() { 0 } else { stamp_of(path) }, unwatched: !remote }
 }
 
-pub fn follow(roots: Vec<str>, exe: str) -> Sources needs { std.sys.Env, std.sys.Fs, hunter.scan.Drives } {
-    let s = Sources { exe: exe.clone() }
+pub fn follow(roots: Vec<str>, left_out: Vec<str>, exe: str) -> Sources needs { std.sys.Env, std.sys.Fs, hunter.scan.Drives } {
+    let s = Sources { exe: exe.clone(), left_out: left_out.clone(), rules: hunter.rules.of(left_out) }
     for root in roots { s.items.push(source_of(root)) }
     s
 }
@@ -192,13 +195,28 @@ pub fn Sources.open(mut s: Sources) -> hunter.index.Index needs { std.sys.Fs, st
             s.items[at].took(ix)
             out.append(ix)
         } else if s.items[at].path.is_empty() {
-            let ix = hunter.scan.folder(s.items[at].root)
+            let ix = hunter.scan.folder(s.items[at].root, s.rules)
             s.items[at].took(ix)
             out.append(ix)
         }
         at = at + 1
     }
+    // They may have been scanned before a folder was left out.
+    s.rules.prune(mut out)
     out
+}
+
+/// Leave other folders out from now on. True when that changed what `ix` holds.
+pub fn Sources.leave_out(mut s: Sources, list: Vec<str>, mut ix: hunter.index.Index) -> bool {
+    if s.left_out == list { return false }
+    // What comes back in has to be read first; what goes out can go at once.
+    let returning = false
+    for one in s.left_out { if !list.contains(one) { returning = true } }
+    if returning { for i in 0..s.items.len() { s.items[i].next_scan_ns = 0 } }
+    s.left_out = list.clone()
+    s.rules = hunter.rules.of(list)
+    s.rules.prune(mut ix)
+    true
 }
 
 fn Source.ask(mut s: Source, exe: str) needs { std.sys.Clock, hunter.shell.Shell32 } {
@@ -215,18 +233,20 @@ fn Source.ask(mut s: Source, exe: str) needs { std.sys.Clock, hunter.shell.Shell
     let _ = hunter.shell.run_hidden(exe, "--update-index ${hunter.shell.quoted(s.root)}${if share { " --shared" } else { "" }}")
 }
 
-/// An index from a later scan than the one in use, if one has been saved.
-fn Source.newer(mut s: Source) -> Option<hunter.index.Index> needs { std.sys.Fs } {
+/// An index from a later scan than the one in use, if one has been saved, without the folders `rules` leave out.
+fn Source.newer(mut s: Source, rules: hunter.rules.Rules) -> Option<hunter.index.Index> needs { std.sys.Fs } {
     if s.path.is_empty() { return .None }
     s.missing = stamp_of(missing_mark(s.path)) != 0
     let stamp = stamp_of(s.path)
     if stamp == 0 || stamp == s.stamp { return .None }
     s.stamp = stamp
-    let newer = load(s.path, s.root)
+    let loaded = load(s.path, s.root)
+    let newer = match move loaded { .Some(ix) => ix, .None => return .None }
     // A slow, older scan can finish after a newer one.
-    let began = match newer { .Some(ix) => ix.scanned_at, .None => return .None }
+    let began = newer.scanned_at
     if s.ready && began <= s.scanned_at { return .None }
-    if newer is .Some(ix) { s.took(ix) }
+    rules.prune(mut newer)
+    s.took(newer)
     s.asked_at = 0
     if s.remote {
         // It answered just now, so it can be watched without risking a long wait.
@@ -235,14 +255,14 @@ fn Source.newer(mut s: Source) -> Option<hunter.index.Index> needs { std.sys.Fs 
         // Changes between the start of that scan and the start of watching may be missing from both.
         s.rescan_soon()
     }
-    newer
+    .Some(newer)
 }
 
 /// Start the rescans that are due. When one has finished, returns a copy of `ix` with that drive's files replaced.
 pub fn Sources.poll(mut s: Sources, ix: hunter.index.Index) -> Option<hunter.index.Index> needs { std.sys.Clock, std.sys.Fs, hunter.shell.Shell32 } {
     for i in 0..s.items.len() { s.items[i].ask(s.exe) }
     for i in 0..s.items.len() {
-        match s.items[i].newer() {
+        match s.items[i].newer(s.rules) {
             .Some(newer) => {
                 s.arrived = newer.scanned_at
                 return .Some(s.joined(ix, i, newer))
@@ -291,6 +311,7 @@ pub fn Sources.choose(mut s: Sources, roots: Vec<str>, ix: hunter.index.Index) -
         items.push(move one)
     }
     s.items = items
+    s.rules.prune(mut out)
     out.skipped = s.skipped()
     out
 }

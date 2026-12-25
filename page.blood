@@ -17,7 +17,14 @@ pub fn browse(title: str) -> Option<str> needs { Picker, hunter.shell.Desktop } 
 
 /// Which box on the page a chosen folder goes in.
 @derive(Copy, Eq)
-pub enum Box { None, Search, Name }
+pub enum Box { None, Search, LeaveOut, Name }
+
+/// What a choice changed besides the page itself.
+@derive(Copy, Eq)
+pub enum Change { Nothing, Folders, LeftOut }
+
+/// Folders people often don't want to see, offered as buttons.
+const USUAL: [str; 5] = ["node_modules", ".git", "__pycache__", "$$Recycle.Bin", "C:\\Windows"]
 
 pub enum Act {
     /// Show or hide the page.
@@ -36,6 +43,11 @@ pub enum Act {
     Folder { text: str }
     AddFolder
     DropFolder { at: u64 }
+    OutText { text: str }
+    AddOut
+    /// Leave out one of the usual folders.
+    OutUsual { at: u64 }
+    DropOut { at: u64 }
     NameFolder { text: str }
     NameLabel { text: str }
     AddName
@@ -59,6 +71,7 @@ pub struct Page {
     hex: str = ""
     title: str = ""
     folder: str = ""
+    out: str = ""
     name_folder: str = ""
     name_label: str = ""
     starts: bool = false
@@ -97,12 +110,24 @@ pub fn chose(mut s: hunter.window.State, into: Box, folder: str) {
     match into {
         .None => {},
         .Search => { s.page.folder = folder.clone() },
+        .LeaveOut => { s.page.out = folder.clone() },
         .Name => { s.page.name_folder = folder.clone() },
     }
 }
 
-/// Carry out a choice on the page. True when it changed which folders are searched.
-pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> bool needs { std.sys.Fs, hunter.startup.Registry } {
+fn leave_out(mut s: hunter.window.State, text: str) -> Change needs { std.sys.Fs } {
+    try { s.prefs.now.leave_out(text)? } catch {
+        hunter.settings.Refused { why } => {
+            s.notice = why
+            return .Nothing
+        },
+    }
+    keep(mut s)
+    .LeftOut
+}
+
+/// Carry out a choice on the page.
+pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> Change needs { std.sys.Fs, hunter.startup.Registry } {
     s.notice = ""
     match move what {
         Act.Toggle => {
@@ -119,7 +144,7 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> bool needs {
         Act.Theme { name } => {
             let .Some(t) = hunter.theme.load(name, s.prefs.themes()) else {
                 s.notice = "Couldn't read that theme"
-                return false
+                return .Nothing
             }
             s.theme = t
             s.prefs.now.theme = name
@@ -142,7 +167,7 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> bool needs {
             let trouble = hunter.theme.save(s.theme, name, s.prefs.themes())
             if !trouble.is_empty() {
                 s.notice = trouble
-                return false
+                return .Nothing
             }
             s.notice = "Saved $name"
             s.prefs.now.theme = name
@@ -154,7 +179,7 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> bool needs {
             let name = s.prefs.now.theme.clone()
             if !hunter.theme.remove(name, s.prefs.themes()) {
                 s.notice = "Couldn't delete that theme"
-                return false
+                return .Nothing
             }
             s.notice = "Deleted $name"
             s.theme = hunter.theme.DARK
@@ -171,7 +196,7 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> bool needs {
             let drive = s.prefs.drives[at].clone()
             s.prefs.now.flip_drive(drive)
             keep(mut s)
-            return true
+            return .Folders
         },
         Act.Folder { text } => { s.page.folder = text },
         Act.AddFolder => {
@@ -180,18 +205,32 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> bool needs {
             try { s.prefs.now.add_folder(text, drives)? } catch {
                 hunter.settings.Refused { why } => {
                     s.notice = why
-                    return false
+                    return .Nothing
                 },
             }
             s.page.folder = ""
             s.notice = "Added. Its files show up in searches as soon as Hunter has read it"
             keep(mut s)
-            return true
+            return .Folders
         },
         Act.DropFolder { at } => {
             let _ = try s.prefs.now.folders.remove(at)
             keep(mut s)
-            return true
+            return .Folders
+        },
+        Act.OutText { text } => { s.page.out = text },
+        Act.AddOut => {
+            let text = s.page.out.clone()
+            let change = leave_out(mut s, text)
+            if change == .LeftOut { s.page.out = "" }
+            return change
+        },
+        Act.OutUsual { at } => return leave_out(mut s, USUAL[at]),
+        Act.DropOut { at } => {
+            let _ = try s.prefs.now.left_out.remove(at)
+            s.notice = "Its files show up again as soon as Hunter has read your drives once more"
+            keep(mut s)
+            return .LeftOut
         },
         Act.NameFolder { text } => { s.page.name_folder = text },
         Act.NameLabel { text } => { s.page.name_label = text },
@@ -201,7 +240,7 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> bool needs {
             try { s.prefs.now.add_name(folder, label)? } catch {
                 hunter.settings.Refused { why } => {
                     s.notice = why
-                    return false
+                    return .Nothing
                 },
             }
             s.page.name_folder = ""
@@ -242,7 +281,7 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> bool needs {
             s.page.starts = hunter.startup.is_on()
         },
     }
-    false
+    .Nothing
 }
 
 /// Styles used all over the page.
@@ -439,6 +478,26 @@ fn draw_folders(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look:
     }
 }
 
+fn draw_left_out(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: Look) {
+    v.text("note", "Everything in them stays out of searches too. A name counts wherever a folder is called that; * stands for any text.", look.quiet)
+    for at in 0..s.prefs.now.left_out.len() {
+        let one = s.prefs.now.left_out[at].clone()
+        listed(mut v, look, "o$at", one, if one.contains("\\") { "Only this folder" } else { "Every folder with this name" }, Act.DropOut { at })
+    }
+    v.row("add-out", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        v.field("out", "A name such as node_modules, or a folder such as D:\\Backups", s.page.out, ui.FieldSpec { style: look.field }, { move text => say(Act.OutText { text }) })
+        v.on_key(.Enter, ui.Mods {}, say(Act.AddOut))
+        v.button_styled("browse", "Browse...", look.button, say(Act.Browse { into: .LeaveOut }))
+        v.button_styled("add", "Add", look.button, say(Act.AddOut))
+    }
+    v.row("usual-out", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        v.text("label", "Often left out", look.quiet)
+        for at in 0..USUAL.len {
+            if !hunter.settings.holds(s.prefs.now.left_out, USUAL[at]) { v.button_styled("u$at", USUAL[at], look.button, say(Act.OutUsual { at })) }
+        }
+    }
+}
+
 fn draw_names(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: Look) {
     switch(mut v, look, "full", "Show full paths", "Every result shows its whole path, without short names", s.prefs.now.full_paths, Act.FullPaths)
     if s.prefs.now.full_paths { return }
@@ -500,6 +559,10 @@ pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
             v.col("where", ui.Box { gap: 12.0 }) { mut v =>
                 v.text("title", "Folders to search", look.title)
                 draw_folders(s, mut v, look)
+            }
+            v.col("out", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("title", "Folders to leave out", look.title)
+                draw_left_out(s, mut v, look)
             }
             v.col("names", ui.Box { gap: 12.0 }) { mut v =>
                 v.text("title", "How folders are shown", look.title)
@@ -564,13 +627,15 @@ test "changing folders says so, and a refused one explains itself" {
     provide { std.sys.MemFs, hunter.startup.Registry } {
         let s = state()
         let _ = act(mut s, Act.Folder { text: "\\\\nas" }, "")
-        assert !act(mut s, Act.AddFolder, "") && s.notice.contains("share")
+        assert act(mut s, Act.AddFolder, "") == .Nothing && s.notice.contains("share")
         let _ = act(mut s, Act.Folder { text: "\\\\nas\\music" }, "")
-        assert act(mut s, Act.AddFolder, "") && s.page.folder.is_empty()
-        assert act(mut s, Act.Drive { at: 1 }, "")
+        assert act(mut s, Act.AddFolder, "") == .Folders && s.page.folder.is_empty()
+        assert act(mut s, Act.Drive { at: 1 }, "") == .Folders
+        assert act(mut s, Act.OutUsual { at: 0 }, "") == .LeftOut && act(mut s, Act.OutUsual { at: 0 }, "") == .Nothing
         assert s.prefs.roots() == ["C:\\", "\\\\nas\\music"]
         // What another process will read.
         assert hunter.settings.parse(std.sys.Fs.read_text(s.prefs.file())?) == s.prefs.now
-        assert act(mut s, Act.DropFolder { at: 0 }, "") && s.prefs.roots() == ["C:\\"]
+        assert act(mut s, Act.DropOut { at: 0 }, "") == .LeftOut && s.prefs.now.left_out.is_empty()
+        assert act(mut s, Act.DropFolder { at: 0 }, "") == .Folders && s.prefs.roots() == ["C:\\"]
     }
 }

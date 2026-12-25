@@ -24,6 +24,7 @@ Click the gear in the search window, or press **Ctrl+,**. Changes reach quick se
 
 - **Theme:** start from one of eleven themes, change any color, and save the result under a name of your own.
 - **Folders to search:** switch drives off, and add folders or network shares such as `\\server\share`.
+- **Folders to leave out:** hide every folder with some name, such as `node_modules` or `build-*`, or a single folder such as `D:\Backups`, with everything in it.
 - **How folders are shown:** show full paths, or give folders your own names, so `C:\my stuff\photos` reads `my stuff\photos`. Names only change what you see: opening, copying and searching use the real path.
 - **Quick search:** turn the background app off altogether, choose other keys than Ctrl+Space, and choose whether Hunter starts when you sign in.
 - **History:** stop remembering recent searches.
@@ -52,6 +53,8 @@ hunter --start-at-sign-in off       # don't start when you sign in ("on" to star
 | Enter or double-click | Open the selected item |
 | Ctrl+Enter | Show it in Explorer |
 | Ctrl+Shift+C | Copy its full path |
+| Right-click, menu key or Shift+F10 | Windows' own menu for it: Open with, Copy, Delete, Properties and so on |
+| F2 | Rename it in place (window only) |
 | Ctrl+D | Save this search, or remove it (window only) |
 | Ctrl+H | Show saved and recent searches (window only) |
 | Ctrl+, | Open or close Settings (window only) |
@@ -100,6 +103,8 @@ Pick and edit themes in Settings. Each theme you save is a small text file in `%
 - Drive letters mapped to a network share work, but only in the account that mapped them. A `\\server\share` path is safer.
 - `dupe:` and `sizedupe:` compare names and sizes, not contents, so check files before deleting any. `dupe: sizedupe:` finds files that have a namesake and a file of equal size, which may be two different files.
 - `empty:` leaves out folders Hunter couldn't read and links to other folders, because it doesn't know what they hold.
+- Folders you leave out in Settings are left out of the window and quick search. A search from a terminal covers everything in the folder you name.
+- You can only select one result at a time.
 - Accents count: `resume` doesn't find `résumé`.
 - Windows on x64 only. The program isn't signed, so Windows may warn before running it.
 
