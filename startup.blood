@@ -5,9 +5,15 @@ const REG_SZ: u32 = 1
 const NOT_FOUND: i32 = 2
 const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 const NAME: str = "Hunter"
+const OWN_KEY: str = "Software\\bloodtools\\Hunter"
+/// Present once Hunter has set up its background app or the user turned it off, so it never switches itself on again.
+const CHOICE: str = "BackgroundChosen"
+/// RRF_RT_REG_SZ
+const TEXT_ONLY: u32 = 2
 
 pub extern service Registry {
     fn set_value(root: u64, key: hunter.shell.WideText, name: hunter.shell.WideText, kind: u32, data: hunter.shell.WideText, bytes: u32) -> i32 = "RegSetKeyValueW";
+    fn get_value(root: u64, key: hunter.shell.WideText, name: hunter.shell.WideText, flags: u32, kind: u64, mut data: hunter.shell.WideText, mut bytes: u32) -> i32 = "RegGetValueW";
     fn delete_value(root: u64, key: hunter.shell.WideText, name: hunter.shell.WideText) -> i32 = "RegDeleteKeyValueW";
 }
 
@@ -29,16 +35,43 @@ pub fn yield_to_others() needs { Priority } {
 
 fn command_line(exe: str) -> str { "\"$exe\" --sign-in" }
 
-/// Start Hunter's background process whenever this user signs in.
-pub fn enable(exe: str) -> bool needs { Registry } {
-    let line = command_line(exe)
-    let .Some(key) = hunter.shell.wide(RUN_KEY) else { return false }
-    let .Some(name) = hunter.shell.wide(NAME) else { return false }
-    let .Some(data) = hunter.shell.wide(line) else { return false }
+fn put(key_name: str, value_name: str, text: str) -> bool needs { Registry } {
+    let .Some(key) = hunter.shell.wide(key_name) else { return false }
+    let .Some(name) = hunter.shell.wide(value_name) else { return false }
+    let .Some(data) = hunter.shell.wide(text) else { return false }
     // The byte count includes the terminator.
-    let bytes = ((std.utf16.utf8_to_utf16(line).len() + 1) * 2).to_u32()
+    let bytes = ((std.utf16.utf8_to_utf16(text).len() + 1) * 2).to_u32()
     Registry.set_value(CURRENT_USER, key, name, REG_SZ, data, bytes) == 0
 }
+
+fn read(key_name: str, value_name: str) -> Option<str> needs { Registry } {
+    let .Some(key) = hunter.shell.wide(key_name) else { return .None }
+    let .Some(name) = hunter.shell.wide(value_name) else { return .None }
+    let .Some(data) = hunter.shell.wide("") else { return .None }
+    let bytes: u32 = 4096
+    if Registry.get_value(CURRENT_USER, key, name, TEXT_ONLY, 0, mut data, mut bytes) != 0 { return .None }
+    let len: u64 = 0
+    while len < data.units.len && data.units[len] != 0 { len = len + 1 }
+    .Some(std.utf16.utf16_to_utf8_lossy(data.units[0..len]))
+}
+
+/// Start Hunter's background process whenever this user signs in.
+pub fn enable(exe: str) -> bool needs { Registry } { put(RUN_KEY, NAME, command_line(exe)) }
+
+/// Whether some copy of Hunter starts at sign-in.
+pub fn is_on() -> bool needs { Registry } { read(RUN_KEY, NAME) is .Some(_) }
+
+/// Whether this copy is the one that starts at sign-in.
+pub fn starts(exe: str) -> bool needs { Registry } {
+    match read(RUN_KEY, NAME) {
+        .Some(line) => hunter.fold.text(line) == hunter.fold.text(command_line(exe)),
+        .None => false,
+    }
+}
+
+pub fn has_chosen() -> bool needs { Registry } { read(OWN_KEY, CHOICE) is .Some(_) }
+
+pub fn remember_choice() needs { Registry } { let _ = put(OWN_KEY, CHOICE, "yes") }
 
 /// Stop starting at sign-in. Already off counts as success.
 pub fn disable() -> bool needs { Registry } {

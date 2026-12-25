@@ -1,12 +1,16 @@
-/// Whether quick search is running, and a way to stop it, shared between Hunter's processes.
-/// The background process holds a named Windows event for as long as Ctrl+Space works.
+/// Whether Hunter's background app is running, and a way to stop it, shared between Hunter's processes.
+/// It holds one named Windows event while it runs, and a second one for as long as Ctrl+Space works.
 namespace hunter.quick
 
-const NAME: str = "Local\\bloodtools.Hunter.QuickSearch"
+const APP: str = "Local\\bloodtools.Hunter.Background"
+const HOTKEY: str = "Local\\bloodtools.Hunter.QuickSearch"
 /// EVENT_MODIFY_STATE and SYNCHRONIZE.
 const ACCESS: u32 = 0x0010_0002
+const ALREADY_EXISTS: u32 = 183
 /// Opening the saved index can take a few seconds on a busy computer.
 const PATIENCE_NS: u64 = 15000000000
+/// How long the background app may take to get Ctrl+Space before another app is blamed.
+const HOTKEY_NS: u64 = 3000000000
 
 pub extern service Events {
     fn create(security: u64, manual_reset: i32, set: i32, name: hunter.shell.WideText) -> u64 = "CreateEventW";
@@ -14,80 +18,142 @@ pub extern service Events {
     fn signal(event: u64) -> i32 = "SetEvent";
     fn wait(event: u64, ms: u32) -> u32 = "WaitForSingleObject";
     fn close(event: u64) -> i32 = "CloseHandle";
+    fn last_error() -> u32 = "GetLastError";
 }
 
-/// Announce that Ctrl+Space works. Windows withdraws it when this process ends. 0 on failure.
+/// Become the background app. Windows withdraws the claim when this process ends. 0 when another copy keeps running.
+pub fn claim() -> u64 needs { Events, std.tasks.Tasks } {
+    let .Some(name) = hunter.shell.wide(APP) else { return 0 }
+    // A copy that was just told to stop needs a moment to finish.
+    for _ in 0..50u64 {
+        let event = Events.create(0, 1, 0, name)
+        if event == 0 { return 0 }
+        if Events.last_error() != ALREADY_EXISTS { return event }
+        let _ = Events.close(event)
+        let _ = try std.tasks.sleep(std.time.Duration { ns: 100000000 })
+    }
+    0
+}
+
+/// Announce that Ctrl+Space works. 0 on failure.
 pub fn announce() -> u64 needs { Events } {
-    let .Some(name) = hunter.shell.wide(NAME) else { return 0 }
+    let .Some(name) = hunter.shell.wide(HOTKEY) else { return 0 }
     Events.create(0, 1, 0, name)
 }
 
-/// Whether someone switched quick search off.
+/// Note that this process is scanning `root`, until it ends. False when another one already is.
+pub fn is_only_scan(root: str) -> bool needs { Events } {
+    let key = std.hash.fnv1a(std.text.ascii_lower_str(root))
+    let .Some(name) = hunter.shell.wide("Local\\bloodtools.Hunter.Scan-$key") else { return true }
+    Events.create(0, 1, 0, name) == 0 || Events.last_error() != ALREADY_EXISTS
+}
+
+/// Whether someone switched the background app off.
 pub fn asked_to_stop(event: u64) -> bool needs { Events } { event != 0 && Events.wait(event, 0) == 0 }
 
-pub fn is_running() -> bool needs { Events } {
-    let .Some(name) = hunter.shell.wide(NAME) else { return false }
+fn exists(event_name: str) -> bool needs { Events } {
+    let .Some(name) = hunter.shell.wide(event_name) else { return false }
     let event = Events.open(ACCESS, 0, name)
     if event == 0 { return false }
     let _ = Events.close(event)
     true
 }
 
+/// Versions before 0.0.12 only hold the second event.
+fn is_running() -> bool needs { Events } { exists(APP) || exists(HOTKEY) }
+
 fn stop() needs { Events } {
-    let .Some(name) = hunter.shell.wide(NAME) else { return }
-    let event = Events.open(ACCESS, 0, name)
-    if event == 0 { return }
-    let _ = Events.signal(event)
-    let _ = Events.close(event)
+    for text in [APP, HOTKEY] {
+        let .Some(name) = hunter.shell.wide(text) else { continue }
+        let event = Events.open(ACCESS, 0, name)
+        if event == 0 { continue }
+        let _ = Events.signal(event)
+        let _ = Events.close(event)
+    }
 }
+
+/// Windows runs a program opened inside a zip from a temporary copy, which won't last until the next sign-in.
+fn is_temporary(exe: str) -> bool { hunter.fold.text(exe).contains("\\appdata\\local\\temp\\") }
 
 /// The window's on/off switch. `on` is what is true now, not what was asked for.
 pub struct Switch {
     pub on: bool = false
     pub pending: bool = false
+    /// Running, but another app owns Ctrl+Space.
+    blocked: bool = false
     target: bool = false
+    /// Hunter started this by itself and the user has seen it before, so success needs no message.
+    quiet: bool = false
     asked_ns: u64 = 0
 }
 
-/// Flip quick search, now and at sign-in. Returns what to tell the user.
-pub fn Switch.flip(mut w: Switch, exe: str, now: u64) -> str needs { Events, hunter.shell.Shell32, hunter.startup.Registry } {
-    if w.pending { return "" }
-    w.target = !w.on
-    if w.target {
-        // Windows runs a program opened inside a zip from a temporary copy, which won't last until the next sign-in.
-        if hunter.fold.text(exe).contains("\\appdata\\local\\temp\\") { return "Extract Hunter from the zip first, then turn on quick search" }
-        if !hunter.shell.run_hidden(exe, "--sign-in") { return "Couldn't start quick search" }
-    } else {
-        stop()
-        if !hunter.startup.disable() {
-            w.pending = true
-            w.asked_ns = now
-            return "Quick search is off, but Windows may start it again when you sign in"
-        }
-    }
+fn Switch.ask(mut w: Switch, target: bool, now: u64) {
+    w.target = target
     w.pending = true
     w.asked_ns = now
+}
+
+/// The user opened Hunter. Make sure this copy's background app runs, unless they turned it off before.
+/// Returns what to tell them.
+pub fn Switch.begin(mut w: Switch, exe: str, now: u64) -> str needs { Events, hunter.shell.Shell32, hunter.startup.Registry } {
+    let first = !hunter.startup.has_chosen()
+    if !first && !hunter.startup.is_on() { return "" }
+    let running = is_running()
+    if running && hunter.startup.starts(exe) { return "" }
+    if is_temporary(exe) { return if first { "Extract Hunter from the zip to keep it by the clock and search with Ctrl+Space" } else { "" } }
+    // Another copy, such as the version before this one, makes way.
+    if running { stop() }
+    if !hunter.shell.run_hidden(exe, "--sign-in") { return "Couldn't start Hunter in the background" }
+    w.quiet = !first
+    w.ask(true, now)
     ""
+}
+
+/// Switch the background app on or off, now and at sign-in. Returns what to tell the user.
+pub fn Switch.flip(mut w: Switch, exe: str, now: u64) -> str needs { Events, hunter.shell.Shell32, hunter.startup.Registry } {
+    if w.pending { return "" }
+    w.quiet = false
+    if !w.on {
+        if is_temporary(exe) { return "Extract Hunter from the zip first, then turn on quick search" }
+        if !hunter.shell.run_hidden(exe, "--sign-in") { return "Couldn't start quick search" }
+        w.ask(true, now)
+        return ""
+    }
+    stop()
+    w.ask(false, now)
+    hunter.startup.remember_choice()
+    if hunter.startup.disable() { "" } else { "Quick search is off, but Windows may start it again when you sign in" }
 }
 
 /// Notice what really happened. `None` when nothing changed.
 pub fn Switch.check(mut w: Switch, exe: str, now: u64) -> Option<str> needs { Events, hunter.startup.Registry } {
-    let was = w.on
+    let was_on = w.on
+    let was_blocked = w.blocked
     w.on = is_running()
-    if w.pending && w.on == w.target {
+    w.blocked = w.on && !exists(HOTKEY)
+    let waited = now - w.asked_ns
+    if w.pending && w.on == w.target && (!w.blocked || waited > HOTKEY_NS) {
         w.pending = false
-        if !w.on { return .Some("Quick search is off") }
-        // Only after it works: another app may own Ctrl+Space.
-        return .Some(if hunter.startup.enable(exe) { "Press Ctrl+Space anywhere. Quick search also starts when you sign in" }
-            else { "Press Ctrl+Space anywhere. Hunter couldn't set it to start when you sign in" })
+        if !w.on { return .Some("Hunter no longer runs in the background") }
+        let kept = hunter.startup.enable(exe)
+        hunter.startup.remember_choice()
+        if w.blocked { return .Some("Hunter is by the clock, but another app is using Ctrl+Space") }
+        if w.quiet { return .Some("") }
+        return .Some(if kept { "Press Ctrl+Space anywhere. Hunter stays by the clock and starts when you sign in" }
+            else { "Press Ctrl+Space anywhere. Hunter couldn't set itself to start when you sign in" })
     }
-    if w.pending && now - w.asked_ns > PATIENCE_NS {
+    if w.pending && waited > PATIENCE_NS {
         w.pending = false
-        return .Some(if w.target { "Couldn't turn on quick search. Another app may be using Ctrl+Space" } else { "Couldn't turn off quick search" })
+        return .Some(if w.target { "Couldn't start Hunter in the background" } else { "Couldn't turn off quick search" })
     }
-    if was != w.on { .Some("") } else { .None }
+    if was_on != w.on || was_blocked != w.blocked { .Some("") } else { .None }
 }
 
 pub fn Switch.label(w: Switch) -> str {
-    if w.pending { "Quick search: ..." } else if w.on { "Quick search: on" } else { "Quick search: off" }
+    if w.pending { "Quick search: ..." } else if w.blocked { "Ctrl+Space is taken" } else if w.on { "Quick search: on" } else { "Quick search: off" }
+}
+
+test "only copies in the temporary folder are refused" {
+    assert is_temporary("C:\\Users\\Me\\AppData\\Local\\Temp\\hunter.zip\\hunter.exe")
+    assert !is_temporary("C:\\Users\\Me\\AppData\\Local\\Hunter\\hunter.exe")
 }

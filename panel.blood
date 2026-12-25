@@ -1,6 +1,14 @@
 namespace hunter.panel
 
 const HOTKEY: u32 = 1
+/// Choices in the tray menu arrive as hotkeys. The same numbers as in native/tray.c.
+const TRAY_WINDOW: u32 = 2
+const TRAY_SIGN_IN: u32 = 3
+const TRAY_QUIT: u32 = 4
+/// A window that was just started needs this long to appear. Until then a second click, as in a double-click, is ignored.
+const OPENING_NS: u64 = 5000000000
+/// How often to ask for Ctrl+Space again while another app, or an older Hunter on its way out, holds it.
+const RETRY_NS: u64 = 1000000000
 const VK_SPACE: u32 = 0x20
 const SHOWN: u64 = 7
 const WIDTH: f32 = 720.0
@@ -21,7 +29,13 @@ pub enum Msg {
     Reveal
     Tick
     Copy
+    Window
+    SignIn
+    Quit
 }
+
+/// Something for the main loop to do that `update` can't reach.
+enum Errand { None, Window, SignIn, Quit }
 
 pub struct State {
     ix: hunter.index.Index
@@ -43,6 +57,7 @@ pub struct State {
     selected: u64 = 0
     /// A search that led somewhere, waiting to go in the history.
     remember: str = ""
+    errand: Errand = Errand.None
     notice: str = ""
 }
 
@@ -193,6 +208,9 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.C
         },
         Msg.Tick => {},
         Msg.Copy => { s.copy = selected_path(s) },
+        Msg.Window => { s.errand = .Window },
+        Msg.SignIn => { s.errand = .SignIn },
+        Msg.Quit => { s.errand = .Quit },
         Msg.Open => act(mut s, false),
         Msg.Reveal => act(mut s, true),
     }
@@ -225,6 +243,9 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let normal = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), radius: 9.0, pad: ui.Insets.xy(12.0, 6.0), clip_children: true })
 
     v.key(.Hotkey { id: HOTKEY }, ui.Mods {}, Msg.Toggle)
+    v.key(.Hotkey { id: TRAY_WINDOW }, ui.Mods {}, Msg.Window)
+    v.key(.Hotkey { id: TRAY_SIGN_IN }, ui.Mods {}, Msg.SignIn)
+    v.key(.Hotkey { id: TRAY_QUIT }, ui.Mods {}, Msg.Quit)
     v.key(.Escape, ui.Mods {}, Msg.Hide)
     v.key(.Down, ui.Mods {}, Msg.Move { by: 1 })
     v.key(.Up, ui.Mods {}, Msg.Move { by: -1 })
@@ -262,12 +283,13 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-/// Stay in the background and show the panel on Ctrl+Space. Returns 3 when another app owns the shortcut.
-pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, theme: hunter.theme.Theme, move searches: hunter.searches.Searches) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, std.os.Libc } {
+/// Stay by the clock and show the panel on Ctrl+Space. Ends at once when another copy is already there.
+pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, theme: hunter.theme.Theme, exe: str, move searches: hunter.searches.Searches) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     // Without a watch the regular rescans still pick changes up.
     let _ = hunter.live.attach(mut w, source.root)
+    source.watching_since = std.sys.Clock.wall().ns
     let s = State { ix, source, places, theme }
     let (screen_w, screen_h) = hunter.shell.screen()
     let origin = ui.app.Point.new((screen_w - WIDTH) / 2.0, screen_h * 0.2)
@@ -276,7 +298,11 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
     defer r.close()
     r.set_quit_policy(.Explicit)
     let registered = false
+    let next_try: u64 = 0
+    let next_open: u64 = 0
+    let claim: u64 = 0
     let event: u64 = 0
+    defer hunter.tray.remove()
     while r.next(
         mut s,
         { s, mut sh =>
@@ -290,14 +316,37 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
         { _id, s, mut v => draw(s, mut v) },
         { mut s, move msg, mut cmds => if msg is .Tick { tick(mut s) } else { update(mut s, move msg, mut cmds) } }
     ) {
-        if !registered && r.is_open(0) {
+        if claim == 0 && r.is_open(0) {
+            claim = hunter.quick.claim()
+            if claim == 0 { return 0 }
+            hunter.tray.show(TITLE, false)
+        }
+        if claim != 0 && !registered && std.perf.now_ns() >= next_try {
             // On Windows Blood's `cmd` modifier is the Ctrl key.
             let _ = r.with_window(0, { mut sh => registered = sh.register_hotkey(HOTKEY, VK_SPACE, ui.Mods { cmd: true }) })
-            if !registered { return 3 }
-            event = hunter.quick.announce()
+            if registered {
+                event = hunter.quick.announce()
+                hunter.tray.show(TITLE, true)
+            }
+            next_try = std.perf.now_ns() + RETRY_NS
         }
         // Checked at least once a second, because the refresh timer wakes this loop.
-        if hunter.quick.asked_to_stop(event) { return 0 }
+        if hunter.quick.asked_to_stop(claim) || hunter.quick.asked_to_stop(event) { return 0 }
+        match s.errand {
+            .None => {},
+            .Window => {
+                if !hunter.shell.show_main() && std.perf.now_ns() >= next_open {
+                    next_open = std.perf.now_ns() + OPENING_NS
+                    let _ = hunter.shell.execute(exe, if s.source.root.is_empty() { "" } else { "--window ${hunter.shell.quoted(s.source.root)}" })
+                }
+            },
+            .SignIn => {
+                let _ = if hunter.startup.is_on() { hunter.startup.disable() } else { hunter.startup.enable(exe) }
+                hunter.startup.remember_choice()
+            },
+            .Quit => return 0,
+        }
+        s.errand = .None
         if !s.remember.is_empty() {
             searches.remember(s.remember)
             s.remember = ""

@@ -1,6 +1,6 @@
 namespace hunter
 
-const USAGE: str = "usage:\n  hunter                                   open the search window\n  hunter FOLDER QUERY                      print matching paths\n  hunter --export FILE FOLDER QUERY        save matches as a CSV file\n  hunter --window [FOLDER] [QUERY] [THEME] open the search window\n  hunter --background [FOLDER] [THEME]     wait for Ctrl+Space\n  hunter --start-at-sign-in on|off         run in the background after sign-in\n  hunter --read-volume [DRIVE]             time an NTFS read (elevated)\n  hunter --bench                           time a million-entry search\n  hunter --time FOLDER QUERY...            time searches over real files\n  hunter --follow FOLDER                   follow changes for 12 s, then check against a new scan\nTHEME is light, dark, dracula or a theme file.\n"
+const USAGE: str = "usage:\n  hunter                                   open the search window\n  hunter FOLDER QUERY                      print matching paths\n  hunter --export FILE FOLDER QUERY        save matches as a CSV file\n  hunter --window [FOLDER] [QUERY] [THEME] open the search window\n  hunter --background [FOLDER] [THEME]     stay by the clock and wait for Ctrl+Space\n  hunter --start-at-sign-in on|off         run in the background after sign-in\n  hunter --read-volume [DRIVE]             time an NTFS read (elevated)\n  hunter --bench                           time a million-entry search\n  hunter --time FOLDER QUERY...            time searches over real files\n  hunter --follow FOLDER                   follow changes for 12 s, then check against a new scan\nTHEME is light, dark, dracula or a theme file.\n"
 
 fn complain(text: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_err_bytes(text)
@@ -166,9 +166,8 @@ fn set_startup(choice: str) -> u8 needs { std.sys.Process, std.sys.Stdio, hunter
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     // Double-clicked: open the window, and let go of the console Windows made for it.
-    if std.sys.Env.arg(0) is .None {
-        let _ = provide { hunter.startup.Console } { hunter.startup.Console.detach() }
-    }
+    let by_user = std.sys.Env.arg(0) is .None
+    if by_user { let _ = provide { hunter.startup.Console } { hunter.startup.Console.detach() } }
     let command = std.sys.Env.arg(0) ?? "--window"
     if command == "--bench" {
         return provide { std.tasks.PoolTasks } { hunter.catalog.bench() }
@@ -215,15 +214,19 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             complain("hunter: unknown theme or invalid theme file\n")
             return 2
         }
+        // Nothing is printed from here on, and the tray icon opens this window without a terminal.
+        if !by_user { let _ = provide { hunter.startup.Console } { hunter.startup.Console.detach() } }
         let source = hunter.store.follow(root)
         let ix = provide { hunter.scan.Files, hunter.shell.Shell32 } { open_index(root) }
         let places = hunter.places.of_user()
         let exe = std.sys.Process.self_path() ?? ""
         let searches = hunter.searches.load(hunter.searches.path())
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } { hunter.window.open(move ix, move source, move places, query, theme, exe, move searches) }
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } { hunter.window.open(move ix, move source, move places, query, theme, exe, move searches, by_user) }
     }
     if command == "--update-index" {
         let root = std.sys.Env.arg(1) ?? ""
+        let only = provide { hunter.quick.Events } { hunter.quick.is_only_scan(root) }
+        if !only && std.sys.Env.arg(2) == .Some("--shared") { return 0 }
         provide { hunter.startup.Priority } { hunter.startup.yield_to_others() }
         let full = provide { hunter.scan.Rights } { hunter.scan.read_protected() }
         if !full { complain("hunter: no administrator rights, so protected folders will be skipped\n") }
@@ -250,9 +253,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         let ix = provide { hunter.scan.Files, hunter.shell.Shell32 } { open_index(root) }
         let places = hunter.places.of_user()
         let searches = hunter.searches.load(hunter.searches.path())
-        let code = provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, std.os.Libc } { hunter.panel.run(move ix, move source, move places, theme, move searches) }
-        if code == 3 { complain("hunter: another app already uses Ctrl+Space\n") }
-        return code
+        let exe = std.sys.Process.self_path() ?? ""
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } { hunter.panel.run(move ix, move source, move places, theme, exe, move searches) }
     }
     let .Some(root) = clean_root(command) else {
         complain(BAD_ROOT)

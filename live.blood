@@ -63,7 +63,7 @@ fn put(mut ix: hunter.index.Index, parent: u32, known: Option<u32>, asked: str, 
     }
     let id = ix.add(found.name, parent, found.dir)
     ix.set_facts(id, found.size, found.modified)
-    if found.enters { hunter.scan.fill(mut ix, id) }
+    if found.enters { hunter.scan.fill(mut ix, id) } else if found.dir { ix.mark_unlisted(id) }
 }
 
 struct Change { path: str, created: bool, when: i64 }

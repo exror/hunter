@@ -3,6 +3,8 @@ namespace hunter.query
 /// One step of a compiled query, in postfix order.
 pub enum Op {
     Text { needle: str, wild: bool, path: bool }
+    /// Exact containing folder, with a trailing backslash.
+    Parent { folder: str }
     /// Text compared with exact capitals.
     Case { needle: str, wild: bool }
     /// Text inside the file. The index can't answer that, so any file passes here and `hunter.inside` decides.
@@ -19,6 +21,12 @@ pub enum Op {
     /// File size in bytes, both ends included.
     Size { low: u64, high: u64 }
     Kind { dir: bool }
+    /// A folder known to hold nothing.
+    Empty
+    /// Another file, or for a folder another folder, has the same name.
+    SameName
+    /// Another file has the same size.
+    SameSize
     /// Modified time in nanoseconds since 1970, both ends included.
     Modified { low: i64, high: i64 }
     /// A regular expression, matched anywhere in the name.
@@ -32,7 +40,7 @@ pub struct Unfinished { at: u64 }
 
 /// What a query can ask about an entry besides its name.
 @derive(Copy)
-pub struct Facts { size: u64 = 0, dir: bool = false, modified: i64 = 0 }
+pub struct Facts { size: u64 = 0, dir: bool = false, modified: i64 = 0, empty: bool = false, same_name: bool = false, same_size: bool = false }
 
 struct Parser { at: u64 = 0, ops: Vec<Op> = [], today: i64 = -1 }
 
@@ -256,7 +264,17 @@ fn length_op(text: str) -> Option<Op> {
     }
 }
 
-/// Emit one search term, reading a leading `ext:`, `size:`, `file:` or `folder:`.
+/// A term that takes no value, and its length. Text right after it is a search word of its own.
+fn flag_in(text: str) -> Option<(Op, u64)> {
+    if text.starts_with("folder:") { .Some((Op.Kind { dir: true }, 7)) }
+    else if text.starts_with("file:") { .Some((Op.Kind { dir: false }, 5)) }
+    else if text.starts_with("empty:") { .Some((Op.Empty, 6)) }
+    else if text.starts_with("dupe:") { .Some((Op.SameName, 5)) }
+    else if text.starts_with("sizedupe:") { .Some((Op.SameSize, 9)) }
+    else { .None }
+}
+
+/// Emit one search term, reading a leading `ext:`, `size:`, `file:` and so on.
 fn push_term(mut p: Parser, text: str, wild: bool, path: bool, at: u64) fails { Unfinished } {
     if text.starts_with("size:") {
         let .Some(op) = size_op(text[5..text.len()]) else { fail Unfinished { at } }
@@ -305,10 +323,9 @@ fn push_term(mut p: Parser, text: str, wild: bool, path: bool, at: u64) fails { 
         p.ops.push(Op.Ext { any })
         return
     }
-    let dir = text.starts_with("folder:")
-    if dir || text.starts_with("file:") {
-        p.ops.push(Op.Kind { dir })
-        let from: u64 = if dir { 7 } else { 5 }
+    if flag_in(text) is .Some(flag) {
+        let (op, from) = move flag
+        p.ops.push(move op)
         if from < text.len() {
             p.ops.push(Op.Text { needle: text[from..text.len()].clone(), wild, path })
             p.ops.push(Op.And)
@@ -434,6 +451,13 @@ fn parse_text(src: [u8], mut p: Parser) fails { Unfinished } {
     if !literal && text.starts_with("path:") {
         if text.len() == 5 { fail Unfinished { at: open } }
         p.ops.push(Op.Text { needle: text[5..text.len()].clone(), wild, path: true })
+        return
+    }
+    if !literal && text.starts_with("parent:") {
+        if text.len() == 7 || wild { fail Unfinished { at: open } }
+        let folder = text[7..text.len()].clone()
+        if !folder.ends_with("\\") { folder.push("\\") }
+        p.ops.push(Op.Parent { folder })
         return
     }
     if literal {
@@ -581,7 +605,7 @@ pub fn required(ops: Vec<Op>) -> Vec<str> {
 /// Whether any term has to be matched against the full path.
 pub fn uses_path(ops: Vec<Op>) -> bool {
     for op in ops {
-        if op is .Text { path: true, .. } { return true }
+        if op is .Text { path: true, .. } | .Parent { .. } { return true }
     }
     false
 }
@@ -598,6 +622,30 @@ pub fn uses_size(ops: Vec<Op>) -> bool {
 pub fn uses_date(ops: Vec<Op>) -> bool {
     for op in ops {
         if op is .Modified { .. } { return true }
+    }
+    false
+}
+
+/// Whether any term asks for empty folders.
+pub fn uses_empty(ops: Vec<Op>) -> bool {
+    for op in ops {
+        if op is .Empty { return true }
+    }
+    false
+}
+
+/// Whether any term asks for repeated names.
+pub fn uses_same_name(ops: Vec<Op>) -> bool {
+    for op in ops {
+        if op is .SameName { return true }
+    }
+    false
+}
+
+/// Whether any term asks for repeated sizes.
+pub fn uses_same_size(ops: Vec<Op>) -> bool {
+    for op in ops {
+        if op is .SameSize { return true }
     }
     false
 }
@@ -660,6 +708,10 @@ pub fn settle(ops: Vec<Op>, folder: [u8], mut inside: Vec<u8>) {
                 else if cut < n.len && folder.len >= cut && folder[folder.len - cut..folder.len] == n[0..cut] { BY_NAME }
                 else { NO }
             },
+            .Parent { folder: wanted } => {
+                let n: [u8] = wanted
+                if folder == n { YES } else { NO }
+            },
             _ => NO,
         })
     }
@@ -688,6 +740,14 @@ pub fn matches_in(ops: Vec<Op>, name: [u8], raw: [u8], path: [u8], inside: [u8],
                     if wild { glob(n, path) } else { contains(path, n) }
                 } else {
                     if wild { glob(n, name) } else { contains(name, n) }
+                }
+                stack.push(hit)
+            },
+            .Parent { folder } => {
+                let n: [u8] = folder
+                let hit = if step < inside.len { inside[step] == YES } else {
+                    let end = if path.len != 0 && path[path.len - 1] == 92 { path.len - 1 } else { path.len }
+                    end > n.len && path[0..n.len] == n && after_slash(path[0..end]) == n.len
                 }
                 stack.push(hit)
             },
@@ -720,6 +780,9 @@ pub fn matches_in(ops: Vec<Op>, name: [u8], raw: [u8], path: [u8], inside: [u8],
             },
             .Size { low, high } => stack.push(!facts.dir && facts.size >= low && facts.size <= high),
             .Kind { dir } => stack.push(facts.dir == dir),
+            .Empty => stack.push(facts.empty),
+            .SameName => stack.push(facts.same_name),
+            .SameSize => stack.push(facts.same_size),
             // 0 means the date is unknown.
             .Modified { low, high } => stack.push(facts.modified != 0 && facts.modified >= low && facts.modified <= high),
             .Regex { matcher } => stack.push(regex.is_match_bytes(matcher, name)),
@@ -771,6 +834,16 @@ test "searches ignore case in every alphabet" {
 }
 
 fn refused(query: str) -> bool { (try parse(query)) is .Err(_) }
+
+test "parent matches the exact containing path, not descendants or the drive itself" {
+    assert hit("parent:C:", "c:\\top.txt")? && hit("parent:c:\\", "c:\\top.txt")?
+    assert !hit("parent:C:", "c:\\")? && !hit("parent:C:", "c:\\work\\top.txt")?
+    let text = "PARENT:\"C:\\My Work\\\" ext:txt"
+    assert hit(text, "c:\\my work\\plan.txt")?
+    assert !hit(text, "c:\\my work\\sub\\plan.txt")? && !hit(text, "c:\\my workspace\\plan.txt")?
+    assert hit("parent:\"\\\\SERVER\\share\\\u{c9}\"", "\\\\server\\share\\\u{e9}\\plan.txt")?
+    for bad in ["parent:", "parent:\"\"", "parent:C:\\Wo*"] { assert refused(bad) }
+}
 
 test "type words, lengths, starts, ends and whole words" {
     assert hit("PIC:", "c:\\cat.jpg")? && hit("pic:Cat", "c:\\cat.jpg")? && !hit("pic:dog", "c:\\cat.jpg")?

@@ -422,13 +422,16 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     }
 }
 
-pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme, exe: str, move searches: hunter.searches.Searches) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } {
+/// `by_user` when Hunter was simply opened, which also sets up its background app.
+pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme, exe: str, move searches: hunter.searches.Searches, by_user: bool) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     // Without a watch the regular rescans still pick changes up.
     let _ = hunter.live.attach(mut w, source.root)
+    source.watching_since = std.sys.Clock.wall().ns
     let s = State { ix, source, places, query: query.clone(), theme, own: theme, searches }
     refresh(mut s)
+    if by_user { s.notice = s.quick.begin(exe, std.perf.now_ns()) }
     let has_icon = false
     let r = ui.app.Runner.open<u8, Msg>()
     defer r.close()
@@ -447,6 +450,7 @@ pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move 
     ) {
         if !has_icon && r.is_open(0) {
             hunter.shell.set_icon("Hunter")
+            hunter.shell.mark_main()
             has_icon = true
         }
         match s.errand {

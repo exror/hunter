@@ -4,6 +4,7 @@ const INVALID_HANDLE: u64 = 0xffff_ffff_ffff_ffff
 /// The folder was deleted during the scan, so nothing is missing.
 const FILE_NOT_FOUND: u32 = 2
 const PATH_NOT_FOUND: u32 = 3
+const NO_MORE_FILES: u32 = 18
 const INFO_BASIC: i32 = 1
 const LARGE_FETCH: u32 = 2
 const ATTR_DIRECTORY: u32 = 0x10
@@ -219,12 +220,16 @@ pub fn fill(mut ix: hunter.index.Index, top: u32) needs { Files } {
         let dir = pending.pop() ?? break
         if !set_pattern(mut pattern, ix.path(dir)) {
             ix.skipped = ix.skipped + 1
+            ix.mark_unlisted(dir)
             continue
         }
         let handle = Files.find_first(pattern, INFO_BASIC, mut data, 0, 0, LARGE_FETCH)
         if handle == INVALID_HANDLE {
             let code = Files.last_error()
-            if code != FILE_NOT_FOUND && code != PATH_NOT_FOUND { ix.skipped = ix.skipped + 1 }
+            // An empty drive has no entries at all, not even the usual dots.
+            if code == FILE_NOT_FOUND { continue }
+            ix.mark_unlisted(dir)
+            if code != PATH_NOT_FOUND { ix.skipped = ix.skipped + 1 }
             continue
         }
         while true {
@@ -236,9 +241,15 @@ pub fn fill(mut ix: hunter.index.Index, top: u32) needs { Files } {
                 let id = ix.add(std.utf16.utf16_to_utf8_lossy(data.name[0..len]), dir, is_dir)
                 let size: u64 = if is_dir { 0 } else { (data.size_high.to_u64() << 32) | data.size_low.to_u64() }
                 ix.set_facts(id, size, unix_ns(data.written[0], data.written[1]))
-                if enters(data.attributes, data.tag) { pending.push(id) }
+                if enters(data.attributes, data.tag) { pending.push(id) } else if is_dir { ix.mark_unlisted(id) }
             }
-            if Files.find_next(handle, mut data) == 0 { break }
+            if Files.find_next(handle, mut data) == 0 {
+                if Files.last_error() != NO_MORE_FILES {
+                    ix.skipped = ix.skipped + 1
+                    ix.mark_unlisted(dir)
+                }
+                break
+            }
         }
         let _ = Files.find_close(handle)
     }

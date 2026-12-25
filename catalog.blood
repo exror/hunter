@@ -29,7 +29,8 @@ pub fn find(ix: hunter.index.Index, ops: Vec<hunter.query.Op>) -> Vec<u32> needs
         at = at + CHUNK
     }
     let word = rarest(ix, hunter.query.required(ops))
-    let parts = std.tasks.par_map_dynamic(starts.view_of(), 1, { from => find_chunk(ix, ops, word, from) })
+    let marks = hunter.marks.of(ix, ops)
+    let parts = std.tasks.par_map_dynamic(starts.view_of(), 1, { from => find_chunk(ix, ops, marks, word, from) })
     let total: u64 = 0
     for part in parts { total = total + part.len() }
     let hits = Vec<u32>.with_capacity(total)
@@ -87,10 +88,10 @@ fn Checker.of(ops: Vec<hunter.query.Op>) -> Checker {
     }
 }
 
-fn Checker.passes(mut c: Checker, ix: hunter.index.Index, ops: Vec<hunter.query.Op>, id: u32) -> bool {
+fn Checker.passes(mut c: Checker, ix: hunter.index.Index, ops: Vec<hunter.query.Op>, marks: hunter.marks.Marks, id: u32) -> bool {
     if !ix.is_live(id) { return false }
     let name = ix.folded_name(id)
-    let facts = hunter.query.Facts { size: if c.sized { ix.size(id) } else { 0 }, dir: ix.is_dir(id), modified: if c.dated { ix.modified(id) } else { 0 } }
+    let facts = marks.onto(hunter.query.Facts { size: if c.sized { ix.size(id) } else { 0 }, dir: ix.is_dir(id), modified: if c.dated { ix.modified(id) } else { 0 } }, id)
     let parent = ix.parent(id)
     // A root's name is its whole path.
     if !c.on_path || parent == hunter.index.NO_PARENT {
@@ -113,22 +114,22 @@ fn Checker.passes(mut c: Checker, ix: hunter.index.Index, ops: Vec<hunter.query.
     hunter.query.matches_in(ops, name, ix.raw_name(id), c.path.view_of(), c.inside.view_of(), facts, mut c.stack)
 }
 
-fn find_chunk(ix: hunter.index.Index, ops: Vec<hunter.query.Op>, word: Option<str>, from: u64) -> Vec<u32> {
+fn find_chunk(ix: hunter.index.Index, ops: Vec<hunter.query.Op>, marks: hunter.marks.Marks, word: Option<str>, from: u64) -> Vec<u32> {
     let hits = Vec<u32>.new()
     let last = std.num.min(from + CHUNK, ix.len())
     if word is .Some(rare) {
-        sweep(ix, ops, rare, from, last, mut hits)
+        sweep(ix, ops, marks, rare, from, last, mut hits)
         return hits
     }
     let check = Checker.of(ops)
     for i in from..last {
-        if check.passes(ix, ops, i.to_u32()) { hits.push(i.to_u32()) }
+        if check.passes(ix, ops, marks, i.to_u32()) { hits.push(i.to_u32()) }
     }
     hits
 }
 
 /// Search the joined name buffer for a word all matches contain, and test only the entries it lands in.
-fn sweep(ix: hunter.index.Index, ops: Vec<hunter.query.Op>, word: str, from: u64, last: u64, mut hits: Vec<u32>) {
+fn sweep(ix: hunter.index.Index, ops: Vec<hunter.query.Op>, marks: hunter.marks.Marks, word: str, from: u64, last: u64, mut hits: Vec<u32>) {
     let names = ix.folded.view_of()
     let needle: [u8] = word
     let check = Checker.of(ops)
@@ -145,7 +146,7 @@ fn sweep(ix: hunter.index.Index, ops: Vec<hunter.query.Op>, word: str, from: u64
             at = hit + 1
             continue
         }
-        if check.passes(ix, ops, i.to_u32()) { hits.push(i.to_u32()) }
+        if check.passes(ix, ops, marks, i.to_u32()) { hits.push(i.to_u32()) }
         at = next
     }
 }
@@ -191,11 +192,12 @@ fn bench_nested() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoErr
 fn find_plainly(ix: hunter.index.Index, ops: Vec<hunter.query.Op>) -> Vec<u32> {
     let hits = Vec<u32>.new()
     let stack = Vec<bool>.new()
+    let marks = hunter.marks.plainly(ix, ops)
     for i in 0..ix.len() {
         let id = i.to_u32()
         if !ix.is_live(id) { continue }
         let path = hunter.fold.text(ix.path(id))
-        let facts = hunter.query.Facts { size: ix.size(id), dir: ix.is_dir(id), modified: ix.modified(id) }
+        let facts = marks.onto(hunter.query.Facts { size: ix.size(id), dir: ix.is_dir(id), modified: ix.modified(id) }, id)
         if hunter.query.matches(ops, ix.folded_name(id), ix.raw_name(id), path, facts, mut stack) { hits.push(id) }
     }
     hits
@@ -288,6 +290,67 @@ test "a child listed before its parent gets the right path" {
     }
 }
 
+test "exact parent results agree with a plain search, including scoped roots" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:\\", hunter.index.NO_PARENT, true)
+    let a = ix.add("My Work", root, true)
+    let b = ix.add("My Workspace", root, true)
+    let direct = ix.add("plan.txt", a, false)
+    let nested = ix.add("Nested", a, true)
+    let _ = ix.add("plan.txt", nested, false)
+    let _ = ix.add("plan.txt", b, false)
+    let scoped = ix.add("D:\\My Work", hunter.index.NO_PARENT, true)
+    let other = ix.add("plan.txt", scoped, false)
+    let cases: Vec<(str, Vec<u32>)> = [
+        ("parent:\"C:\\My Work\"", [direct, nested]),
+        ("parent:\"C:\\My Work\\\" plan", [direct]),
+        ("parent:\"C:\\My Work\" | parent:\"D:\\My Work\" ext:txt", [direct, other]),
+        ("parent:C:\\ | parent:D:", [a, b, scoped]),
+        ("parent:\"C:\\My Work\" !folder:", [direct]),
+    ]
+    for (text, want) in cases {
+        let ops = hunter.query.parse(text)?
+        provide { std.tasks.PoolTasks } {
+            assert find(ix, ops) == want
+            assert find_plainly(ix, ops) == want
+        }
+    }
+}
+
+test "empty folders and repeats look past the other terms and combine with them" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:\\", hunter.index.NO_PARENT, true)
+    let a = ix.add("a", root, true)
+    let b = ix.add("b", root, true)
+    let void = ix.add("void", a, true)
+    let one = ix.add("Plan.txt", a, false)
+    let two = ix.add("plan.TXT", b, false)
+    let big = ix.add("big.bin", b, false)
+    ix.set_facts(one, 10, 0)
+    ix.set_facts(two, 20, 0)
+    ix.set_facts(big, 10, 0)
+    let cases: Vec<(str, Vec<u32>)> = [
+        ("empty:", [void]),
+        ("empty:voi", [void]),
+        ("empty:other", []),
+        ("folder: !empty:", [root, a, b]),
+        ("dupe:", [one, two]),
+        // The other copy counts even where the rest of the search leaves it out.
+        ("parent:C:\\a dupe:", [one]),
+        ("sizedupe:", [one, big]),
+        ("dupe: sizedupe:", [one]),
+        ("file: !dupe:", [big]),
+        ("empty: | dupe:plan", [void, one, two]),
+    ]
+    for (text, want) in cases {
+        let ops = hunter.query.parse(text)?
+        provide { std.tasks.PoolTasks } {
+            assert find(ix, ops) == want
+            assert find_plainly(ix, ops) == want
+        }
+    }
+}
+
 test "folder searches see every item's real path, in any order" {
     let ix = hunter.index.Index.new()
     let root = ix.add("C:\\", hunter.index.NO_PARENT, true)
@@ -319,7 +382,7 @@ test "a word split across two neighbouring names is not a match" {
     ix.remove(gone)
     // Call the sweep directly: a sample this small may choose the per-name check instead.
     let swept = Vec<u32>.new()
-    sweep(ix, hunter.query.parse("abc")?, "abc", 0, ix.len(), mut swept)
+    sweep(ix, hunter.query.parse("abc")?, hunter.marks.Marks {}, "abc", 0, ix.len(), mut swept)
     assert swept == [real]
     provide { std.tasks.PoolTasks } {
         assert find(ix, hunter.query.parse("abc")?) == [real]
@@ -337,7 +400,7 @@ test "sweeping and checking every name agree" {
         let plain = Vec<u32>.new()
         let from: u64 = 0
         while from < ix.len() {
-            for id in find_chunk(ix, ops, .None, from) { plain.push(id) }
+            for id in find_chunk(ix, ops, hunter.marks.Marks {}, .None, from) { plain.push(id) }
             from = from + CHUNK
         }
         provide { std.tasks.PoolTasks } { assert find(ix, ops) == plain }

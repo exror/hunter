@@ -1,0 +1,210 @@
+namespace hunter.marks
+
+/// Answers about an entry that depend on other entries, one per id. A list stays empty unless the search asks for it.
+pub struct Marks { empty: Vec<bool> = [], same_name: Vec<bool> = [], same_size: Vec<bool> = [] }
+
+pub fn of(ix: hunter.index.Index, ops: Vec<hunter.query.Op>) -> Marks needs { std.tasks.Tasks } {
+    Marks {
+        empty: if hunter.query.uses_empty(ops) { empty_folders(ix) } else { [] }
+        same_name: if hunter.query.uses_same_name(ops) { repeated(ix, false) } else { [] }
+        same_size: if hunter.query.uses_same_size(ops) { repeated(ix, true) } else { [] }
+    }
+}
+
+/// Add what is known about one entry.
+pub fn Marks.onto(m: Marks, facts: hunter.query.Facts, id: u32) -> hunter.query.Facts {
+    let i = id.to_u64()
+    hunter.query.Facts {
+        empty: i < m.empty.len() && m.empty[i]
+        same_name: i < m.same_name.len() && m.same_name[i]
+        same_size: i < m.same_size.len() && m.same_size[i]
+        ..facts
+    }
+}
+
+fn none_of(count: u64) -> Vec<bool> {
+    let out = Vec<bool>.with_capacity(count)
+    for _ in 0..count { out.push(false) }
+    out
+}
+
+/// Folders that hold nothing. One whose contents aren't known is never called empty.
+fn empty_folders(ix: hunter.index.Index) -> Vec<bool> {
+    let out = Vec<bool>.with_capacity(ix.len())
+    for i in 0..ix.len() { out.push(ix.dirs[i] && !ix.unlisted[i]) }
+    for i in 0..ix.len() {
+        let parent = ix.parents[i]
+        if ix.live[i] && parent != hunter.index.NO_PARENT { out[parent.to_u64()] = false }
+    }
+    out
+}
+
+const CHUNK: u64 = 16384
+/// Hashes are split by their top five bits.
+const SHARES: u64 = 32
+
+/// Entries that share their name, or with `sizes` their size, with another entry anywhere in the index.
+/// Files are only compared with files and folders with folders; folders have no size.
+fn repeated(ix: hunter.index.Index, sizes: bool) -> Vec<bool> needs { std.tasks.Tasks } {
+    let starts = Vec<u64>.new()
+    let at: u64 = 0
+    while at < ix.len() {
+        starts.push(at)
+        at = at + CHUNK
+    }
+    let hashes = std.tasks.par_map_dynamic(starts.view_of(), 1, { from => hash_chunk(ix, sizes, from) })
+    let shares = Vec<u64>.with_capacity(SHARES)
+    for share in 0..SHARES { shares.push(share) }
+    // Equal keys have equal hashes, so each share can be grouped without looking at the others.
+    let found = std.tasks.par_map_dynamic(shares.view_of(), 1, { share => repeats_in(ix, sizes, hashes, share) })
+    let out = none_of(ix.len())
+    for ids in found { for id in ids { out[id.to_u64()] = true } }
+    out
+}
+
+/// One hash per entry; 0 leaves the entry out.
+fn hash_chunk(ix: hunter.index.Index, sizes: bool, from: u64) -> Vec<u64> {
+    let last = std.num.min(from + CHUNK, ix.len())
+    let out = Vec<u64>.with_capacity(last - from)
+    for i in from..last {
+        if !ix.live[i] || (sizes && ix.dirs[i]) {
+            out.push(0)
+            continue
+        }
+        let h = if sizes { spread(ix.sizes[i]) } else { std.hash.fnv1a(ix.folded_name(i.to_u32())) }
+        out.push(if h == 0 { 1 } else { h })
+    }
+    out
+}
+
+/// Many sizes are round numbers, so mix their high bits into the low ones.
+@overflow(wrap)
+fn spread(size: u64) -> u64 {
+    let h = (size + 1) * 0x9e37_79b9_7f4a_7c15
+    h ^ (h >> 32)
+}
+
+fn same_key(ix: hunter.index.Index, sizes: bool, a: u32, b: u32) -> bool {
+    if sizes { ix.size(a) == ix.size(b) } else { ix.is_dir(a) == ix.is_dir(b) && ix.folded_name(a) == ix.folded_name(b) }
+}
+
+/// Ids in one share whose key occurs more than once. An id can be listed twice.
+fn repeats_in(ix: hunter.index.Index, sizes: bool, hashes: Vec<Vec<u64>>, share: u64) -> Vec<u32> {
+    let mine = Vec<(u64, u32)>.new()
+    for part in 0..hashes.len() {
+        let chunk = hashes[part].view_of()
+        for i in 0..chunk.len {
+            if chunk[i] != 0 && chunk[i] >> 59 == share { mine.push((chunk[i], (part * CHUNK + i).to_u32())) }
+        }
+    }
+    let room: u64 = 16
+    while room < mine.len() * 2 { room = room * 2 }
+    // The first row seen with each key, plus one; 0 is a free slot.
+    let slots = Vec<u32>.with_capacity(room)
+    for _ in 0..room { slots.push(0) }
+    let out = Vec<u32>.new()
+    for row in 0..mine.len() {
+        let hash = mine[row].0
+        let id = mine[row].1
+        let at = hash & (room - 1)
+        while true {
+            if slots[at] == 0 {
+                slots[at] = (row + 1).to_u32()
+                break
+            }
+            let first = slots[at].to_u64() - 1
+            if mine[first].0 == hash && same_key(ix, sizes, mine[first].1, id) {
+                out.push(mine[first].1)
+                out.push(id)
+                break
+            }
+            at = (at + 1) & (room - 1)
+        }
+    }
+    out
+}
+
+/// The same answers worked out one obvious step at a time. Slow, and the standard `of` is held to.
+pub fn plainly(ix: hunter.index.Index, ops: Vec<hunter.query.Op>) -> Marks {
+    let marks = Marks {}
+    if hunter.query.uses_empty(ops) {
+        let parents = Set<u32>.new()
+        for i in 0..ix.len() { if ix.live[i] { let _ = parents.insert(ix.parents[i]) } }
+        for i in 0..ix.len() { marks.empty.push(ix.dirs[i] && !ix.unlisted[i] && !parents.contains(i.to_u32())) }
+    }
+    if hunter.query.uses_same_name(ops) {
+        let counts = Map<str, u64>.new()
+        for i in 0..ix.len() { if ix.live[i] { count_one(mut counts, name_key(ix, i)) } }
+        for i in 0..ix.len() { marks.same_name.push((counts.lookup(name_key(ix, i)) ?? 0) > 1) }
+    }
+    if hunter.query.uses_same_size(ops) {
+        let counts = Map<str, u64>.new()
+        for i in 0..ix.len() { if ix.live[i] && !ix.dirs[i] { count_one(mut counts, "${ix.sizes[i]}") } }
+        for i in 0..ix.len() { marks.same_size.push(!ix.dirs[i] && (counts.lookup("${ix.sizes[i]}") ?? 0) > 1) }
+    }
+    marks
+}
+
+fn name_key(ix: hunter.index.Index, i: u64) -> str {
+    let name = std.text.from_utf8_lossy(ix.folded_name(i.to_u32()))
+    if ix.dirs[i] { "$name\\" } else { name }
+}
+
+fn count_one(mut counts: Map<str, u64>, key: str) {
+    let seen = counts.lookup(key) ?? 0
+    counts.insert(key.clone(), seen + 1)
+}
+
+test "only folders known to hold nothing are empty" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    let void = ix.add("void", root, true)
+    let full = ix.add("full", root, true)
+    let file = ix.add("a.txt", full, false)
+    let locked = ix.add("locked", root, true)
+    ix.mark_unlisted(locked)
+    assert empty_folders(ix) == [false, true, false, false, false]
+    // Once its last file is deleted, a folder is empty.
+    ix.remove(file)
+    assert empty_folders(ix)[full.to_u64()]
+    assert !empty_folders(ix)[root.to_u64()] && empty_folders(ix)[void.to_u64()]
+}
+
+test "names repeat in any case, but not between a file and a folder or with a deleted file" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    let sub = ix.add("sub", root, true)
+    let _ = ix.add("Plan.txt", root, false)
+    let _ = ix.add("PLAN.TXT", sub, false)
+    let _ = ix.add("SUB", sub, false)
+    let _ = ix.add("old.txt", root, false)
+    let gone = ix.add("old.txt", sub, false)
+    ix.remove(gone)
+    provide { std.tasks.PoolTasks } {
+        assert repeated(ix, false) == [false, false, true, true, false, false, false]
+    }
+}
+
+test "repeats are found across the whole index, exactly as a plain count finds them" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    for i in 0..50000u64 {
+        // The pairs lie 30,000 entries apart, in different chunks.
+        let id = ix.add(if i % 5 == 0 { "Item ${i % 30000}" } else { "item only $i" }, root, i % 11 == 0)
+        ix.set_facts(id, if i % 3 == 0 { i % 30000 * 4096 } else { i * 4096 + 1 }, 0)
+        if i % 13 == 0 { ix.remove(id) }
+    }
+    let ops = hunter.query.parse("empty: | dupe: | sizedupe:")?
+    provide { std.tasks.PoolTasks } {
+        let fast = of(ix, ops)
+        let plain = plainly(ix, ops)
+        for i in 0..ix.len() {
+            if !ix.live[i] { continue }
+            assert fast.empty[i] == plain.empty[i]
+            assert fast.same_name[i] == plain.same_name[i]
+            assert fast.same_size[i] == plain.same_size[i]
+        }
+        assert fast.same_name.contains(true) && fast.same_name.contains(false)
+        assert fast.same_size.contains(true) && fast.same_size.contains(false)
+    }
+}

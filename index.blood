@@ -11,6 +11,8 @@ pub struct Index {
     parents: Vec<u32> = []
     dirs: Vec<bool> = []
     live: Vec<bool> = []
+    /// Folders whose contents aren't known: those that couldn't be read, and links, which scans don't follow.
+    unlisted: Vec<bool> = []
     sizes: Vec<u64> = []
     times: Vec<i64> = []
     /// Folders that couldn't be read, so whatever they hold is missing here.
@@ -45,11 +47,15 @@ pub fn Index.add(mut ix: Index, name: str, parent: u32, dir: bool) -> u32 {
     ix.parents.push(parent)
     ix.dirs.push(dir)
     ix.live.push(true)
+    ix.unlisted.push(false)
     ix.sizes.push(0)
     ix.times.push(0)
     if parent == NO_PARENT { ix.roots.push(id) }
     id
 }
+
+/// Remember that nothing can be said about what a folder holds.
+pub fn Index.mark_unlisted(mut ix: Index, id: u32) { ix.unlisted[id.to_u64()] = true }
 
 /// Hide a deleted entry; ids of other entries stay valid.
 pub fn Index.remove(mut ix: Index, id: u32) {

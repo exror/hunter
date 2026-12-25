@@ -1,10 +1,14 @@
 Package {
     name: "hunter"
-    version: "0.0.11"
+    version: "0.0.12"
     entry: "hunter.main"
     ffi: Ffi {
-        symbols: ["CreateFileW", "DeviceIoControl", "CloseHandle", "GetLastError", "GetLogicalDrives", "GetDriveTypeW", "FindFirstFileExW", "FindNextFileW", "FindClose", "ShellExecuteW", "GetSystemMetrics", "GetDpiForSystem", "FindWindowExW", "GetWindowThreadProcessId", "GetCurrentProcessId", "GetModuleHandleW", "LoadImageW", "SendMessageW", "SetForegroundWindow", "DwmSetWindowAttribute", "RegSetKeyValueW", "RegDeleteKeyValueW", "FreeConsole", "GetCurrentProcess", "SetPriorityClass", "OpenProcessToken", "LookupPrivilegeValueW", "AdjustTokenPrivileges", "CreateEventW", "OpenEventW", "SetEvent", "WaitForSingleObject", "GetFileAttributesW", "ReadFile"]
-        windows: Link { libs: ["shell32", "user32", "dwmapi", "advapi32"] }
+        symbols: ["CreateFileW", "DeviceIoControl", "CloseHandle", "GetLastError", "GetLogicalDrives", "GetDriveTypeW", "FindFirstFileExW", "FindNextFileW", "FindClose", "ShellExecuteW", "GetSystemMetrics", "GetDpiForSystem", "FindWindowExW", "GetWindowThreadProcessId", "GetCurrentProcessId", "GetModuleHandleW", "LoadImageW", "SendMessageW", "SetForegroundWindow", "DwmSetWindowAttribute", "RegSetKeyValueW", "RegDeleteKeyValueW", "FreeConsole", "GetCurrentProcess", "SetPriorityClass", "OpenProcessToken", "LookupPrivilegeValueW", "AdjustTokenPrivileges", "CreateEventW", "OpenEventW", "SetEvent", "WaitForSingleObject", "GetFileAttributesW", "ReadFile", "RegGetValueW", "GetPropW", "SetPropW", "IsIconic", "ShowWindow", "hunter_tray_*"]
+        windows: Link {
+            c_sources: ["native/tray.c"]
+            c_flags: ["-std=c23", "-DUNICODE", "-D_UNICODE"]
+            libs: ["shell32", "user32", "dwmapi", "advapi32"]
+        }
     }
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "regex", source: .Blood }, Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }]
     grants: [Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }]
