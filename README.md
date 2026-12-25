@@ -43,7 +43,7 @@ hunter --start-at-sign-in on        # run in the background after sign-in ("off"
 | `path:work` | a word anywhere in the full path |
 | `case:README` | exact capitals, in names only |
 | `ext:jpg;png` | file types |
-| `size:>10mb`, `size:1mb..5mb` | file sizes |
+| `size:>10mb`, `size:1mb..5mb` | file sizes; `kb` rounds up, as Explorer does |
 | `dm:today`, `dm:7d`, `dm:lastmonth` | when it was last modified, in your local time |
 | `dm:2026-12`, `dm:>=2026-12-24`, `dm:2025..2026` | exact days, months, years and ranges |
 | `file:`, `folder:` | only files, or only folders |

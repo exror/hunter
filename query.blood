@@ -180,10 +180,18 @@ fn bytes_of(text: str) -> Option<u64> {
     .Some(n * scale)
 }
 
+/// The smallest size that counts as the given one. Windows shows sizes rounded up to whole kilobytes,
+/// so "2kb" starts just above 1 KB. Bytes and larger units are exact.
+fn lowest_of(text: str) -> Option<u64> {
+    let n = bytes_of(text) ?? return .None
+    let word = text.trim()
+    if n >= 1024 && (word.ends_with("k") || word.ends_with("kb")) { .Some(n - 1023) } else { .Some(n) }
+}
+
 /// "5mb", ">5mb", ">=5mb", "<5mb", "<=5mb" or "1mb..5mb".
 fn size_op(text: str) -> Option<Op> {
     if text.starts_with(">=") {
-        let low = bytes_of(text[2..text.len()]) ?? return .None
+        let low = lowest_of(text[2..text.len()]) ?? return .None
         return .Some(Op.Size { low, high: NO_LIMIT })
     }
     if text.starts_with("<=") {
@@ -196,17 +204,18 @@ fn size_op(text: str) -> Option<Op> {
         return .Some(Op.Size { low: n + 1, high: NO_LIMIT })
     }
     if text.starts_with("<") {
-        let n = bytes_of(text[1..text.len()]) ?? return .None
+        let n = lowest_of(text[1..text.len()]) ?? return .None
         if n == 0 { return .None }
         return .Some(Op.Size { low: 0, high: n - 1 })
     }
     if (try std.text.find(text, "..")) is .Ok(cut) {
-        let low = bytes_of(text[0..cut]) ?? return .None
+        let low = lowest_of(text[0..cut]) ?? return .None
         let high = bytes_of(text[cut + 2..text.len()]) ?? return .None
         return .Some(Op.Size { low, high })
     }
-    let n = bytes_of(text) ?? return .None
-    .Some(Op.Size { low: n, high: n })
+    let low = lowest_of(text) ?? return .None
+    let high = bytes_of(text) ?? return .None
+    .Some(Op.Size { low, high })
 }
 
 /// Emit one search term, reading a leading `ext:`, `size:`, `file:` or `folder:`.
@@ -667,6 +676,18 @@ test "size compares, takes ranges and still works inside a group" {
     assert hit_with("size:1mb..2mb", "c:\\a", f)?
     assert !hit_with("size:<2mb", "c:\\a", f)?
     assert hit_with("<size:>1mb a> | zzz", "c:\\a", f)?
+}
+
+test "kilobytes mean the size Windows shows, bytes stay exact" {
+    assert hit_with("size:1kb", "c:\\a", Facts { size: 1 })? && hit_with("size:1kb", "c:\\a", Facts { size: 1024 })?
+    assert !hit_with("size:1kb", "c:\\a", Facts { size: 0 })? && !hit_with("size:1kb", "c:\\a", Facts { size: 1025 })?
+    assert hit_with("size:2kb..3kb", "c:\\a", Facts { size: 1025 })? && !hit_with("size:2kb..3kb", "c:\\a", Facts { size: 1024 })?
+    assert hit_with("size:1024", "c:\\a", Facts { size: 1024 })? && !hit_with("size:1024", "c:\\a", Facts { size: 1000 })?
+    assert !hit_with("size:>1kb", "c:\\a", Facts { size: 1024 })?
+    // Every size is either below 2 KB or at least 2 KB, never both and never neither.
+    for size in [0u64, 1, 1024, 1025, 2047, 2048, 2049] {
+        assert hit_with("size:<2kb", "c:\\a", Facts { size })? != hit_with("size:>=2kb", "c:\\a", Facts { size })?
+    }
 }
 
 fn dated(query: str, today: i64, day: i64) -> bool fails { Unfinished } {
