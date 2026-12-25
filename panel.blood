@@ -20,6 +20,7 @@ pub enum Msg {
     Open
     Reveal
     Tick
+    Copy
 }
 
 pub struct State {
@@ -27,6 +28,8 @@ pub struct State {
     places: hunter.places.Places = hunter.places.Places {}
     source: hunter.store.Source = hunter.store.Source {}
     live: hunter.live.Tracker = hunter.live.Tracker {}
+    /// A path waiting to go on the clipboard, which only the window itself can reach.
+    copy: str = ""
     theme: hunter.theme.Theme = hunter.theme.DARK
     visible: bool = false
     /// Set once the panel has had focus, so losing it can hide the panel.
@@ -155,6 +158,7 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.C
         Msg.Move { by } => { s.selected = hunter.window.step(s.selected, s.best.len(), by) },
         Msg.Pick { row } => { s.selected = row },
         Msg.Tick => {},
+        Msg.Copy => { s.copy = selected_path(s) },
         Msg.Open => act(mut s, false),
         Msg.Reveal => act(mut s, true),
     }
@@ -189,6 +193,9 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.Up, ui.Mods {}, Msg.Move { by: -1 })
     v.key(.Enter, ui.Mods {}, Msg.Open)
     v.key(.Enter, ui.Mods { cmd: true }, Msg.Reveal)
+    // Shift can arrive as a capital letter.
+    v.key(.Char { ch: 99 }, ui.Mods { cmd: true, shift: true }, Msg.Copy)
+    v.key(.Char { ch: 67 }, ui.Mods { cmd: true, shift: true }, Msg.Copy)
 
     v.col("panel", ui.Box { style: page, h: .Fill, gap: 8.0 }) { mut v =>
         v.field("query", "Find a file", s.query, ui.FieldSpec { h: .Fixed { pt: 46.0 }, font: .Some(ui.Font { size_pt: 22.0 }), style: field }, { move text => Msg.Typed { text } })
@@ -245,6 +252,14 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
             // On Windows Blood's `cmd` modifier is the Ctrl key.
             let _ = r.with_window(0, { mut sh => registered = sh.register_hotkey(HOTKEY, VK_SPACE, ui.Mods { cmd: true }) })
             if !registered { return 3 }
+        }
+        if !s.copy.is_empty() {
+            let path = s.copy.clone()
+            let copied = false
+            let _ = r.with_window(0, { mut sh => copied = sh.clipboard_write(path) })
+            s.copy = ""
+            s.notice = if copied { "Path copied" } else { "Couldn't copy the path" }
+            r.invalidate(0)
         }
         // Before the first scan there is nothing to update; the changes are kept and replayed onto it.
         let ready = !s.ix.is_waiting()

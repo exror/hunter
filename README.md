@@ -26,6 +26,7 @@ hunter --start-at-sign-in on        # run in the background after sign-in ("off"
 | Ctrl+Space | Show or hide quick search |
 | Enter | Open the selected item |
 | Ctrl+Enter | Show it in Explorer |
+| Ctrl+Shift+C | Copy its full path |
 | Esc | Hide quick search |
 
 ## Search

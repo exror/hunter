@@ -15,6 +15,7 @@ pub enum Msg {
     Reveal
     Sort { by: hunter.order.By }
     Tick
+    Copy
 }
 
 pub const TICK: std.time.Duration = std.time.Duration { ns: 1000000000 }
@@ -42,6 +43,8 @@ pub struct State {
     source: hunter.store.Source = hunter.store.Source {}
     live: hunter.live.Tracker = hunter.live.Tracker {}
     applied_ns: u64 = 0
+    /// A path waiting to go on the clipboard, which only the window itself can reach.
+    copy: str = ""
     query: str = ""
     hits: Vec<u32> = []
     bad_query: bool = false
@@ -134,6 +137,7 @@ fn update(mut s: State, move msg: Msg) needs { std.sys.Clock, std.tasks.Tasks, h
             s.selected = 0
         },
         Msg.Tick => {},
+        Msg.Copy => { s.copy = selected_path(s) },
         Msg.NextTheme => { s.theme = next_theme(s.theme, s.own) },
     }
 }
@@ -212,6 +216,9 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     v.key(.Enter, ui.Mods {}, Msg.Open)
     // On Windows Blood's `cmd` modifier is the Ctrl key.
     v.key(.Enter, ui.Mods { cmd: true }, Msg.Reveal)
+    // Shift can arrive as a capital letter.
+    v.key(.Char { ch: 99 }, ui.Mods { cmd: true, shift: true }, Msg.Copy)
+    v.key(.Char { ch: 67 }, ui.Mods { cmd: true, shift: true }, Msg.Copy)
     v.key(.PageDown, ui.Mods {}, Msg.Move { by: shown.to_i64() })
     v.key(.PageUp, ui.Mods {}, Msg.Move { by: -shown.to_i64() })
 
@@ -271,6 +278,14 @@ pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move 
             hunter.shell.set_icon("Hunter")
             has_icon = true
         }
+        if !s.copy.is_empty() {
+            let path = s.copy.clone()
+            let copied = false
+            let _ = r.with_window(0, { mut sh => copied = sh.clipboard_write(path) })
+            s.copy = ""
+            s.notice = if copied { "Path copied" } else { "Couldn't copy the path" }
+            r.invalidate(0)
+        }
         let now = std.perf.now_ns()
         let kept = if s.live.waiting() || s.by != .Found { selected_path(s) } else { "" }
         // Before the first scan there is nothing to update; the changes are kept and replayed onto it.
@@ -324,6 +339,8 @@ test "typing searches, and an open quote keeps the last results" {
     provide { std.tasks.PoolTasks, hunter.shell.Shell32, std.sys.Clock.Fixed } {
         update(mut s, Msg.Typed { text: "fox" })
         assert s.hits.len() == 1 && !s.bad_query
+        update(mut s, Msg.Copy)
+        assert s.copy == "C:\\fox.txt"
         update(mut s, Msg.Sort { by: .Name })
         update(mut s, Msg.Typed { text: "" })
         assert s.ix.name(s.hits[0]) == "C:" && s.ix.name(s.hits[1]) == "fox.txt"
