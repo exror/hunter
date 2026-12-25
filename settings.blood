@@ -17,6 +17,9 @@ pub fn keys_of(shortcut: u64) -> ui.Mods {
 @derive(Eq)
 pub struct Name { folder: str, label: str }
 
+/// Ways to read every search, switched on in Settings. A search can still say otherwise, as in `nocase:`.
+pub const WAYS: [str; 7] = ["match case", "whole words", "match path", "match accents", "regular expressions", "spelled operators", "round brackets"]
+
 @derive(Eq)
 pub struct Settings {
     /// A built-in theme or one saved by the user.
@@ -34,6 +37,10 @@ pub struct Settings {
     usual_names: bool = true
     /// Keep a list of recent searches.
     remember: bool = true
+    /// Which of `WAYS` are on.
+    ways: Vec<u64> = []
+    /// The user's own search words, each standing for a longer search.
+    words: Vec<hunter.query.Macro> = []
     /// Place in `SHORTCUTS`.
     shortcut: u64 = 0
     /// Draw with the graphics card. Read when Hunter starts.
@@ -52,6 +59,8 @@ fn print(s: Settings) -> str {
     out.push("full paths = ${yes(s.full_paths)}\n")
     out.push("usual names = ${yes(s.usual_names)}\n")
     out.push("remember searches = ${yes(s.remember)}\n")
+    for way in s.ways { out.push("search with = ${WAYS[way]}\n") }
+    for one in s.words { out.push("search word = ${one.name}: ${one.search}\n") }
     out.push("shortcut = ${SHORTCUTS[s.shortcut]}\n")
     out.push("draw with graphics card = ${yes(s.graphics_card)}\n")
     out
@@ -80,6 +89,14 @@ fn parse(text: str) -> Settings {
         else if key == "usual names" { s.usual_names = value == "yes" }
         else if key == "remember searches" { s.remember = value == "yes" }
         else if key == "draw with graphics card" { s.graphics_card = value == "yes" }
+        else if key == "search with" {
+            for i in 0..WAYS.len { if value == WAYS[i] && !s.ways.contains(i) { s.ways.push(i) } }
+        }
+        else if key == "search word" {
+            let at = std.text.find(value, ":") ?? continue
+            let search = value[at + 1..value.len()].trim()
+            if at > 0 && !search.is_empty() { s.words.push(hunter.query.Macro { name: value[0..at].clone(), search: search.clone() }) }
+        }
         else if key == "shortcut" {
             for i in 0..SHORTCUTS.len { if value == SHORTCUTS[i] { s.shortcut = i } }
         }
@@ -188,6 +205,32 @@ pub fn Settings.add_name(mut s: Settings, folder_text: str, label_text: str) fai
     s.names.push(Name { folder, label: label.clone() })
 }
 
+pub fn Settings.flip_way(mut s: Settings, way: u64) { if s.ways.contains(way) { s.ways.retain({ one => one != way }) } else { s.ways.push(way) } }
+
+/// How searches are read under these settings. The country's calendar and Windows' folders come from `here`.
+pub fn Settings.habits(s: Settings, here: hunter.query.Habits) -> hunter.query.Habits {
+    hunter.query.Habits {
+        case: s.ways.contains(0), word: s.ways.contains(1), path: s.ways.contains(2), accents: s.ways.contains(3), regex: s.ways.contains(4), spelled: s.ways.contains(5), round: s.ways.contains(6)
+        macros: s.words.clone(), folders: here.folders.clone(), now: here.now
+    }
+}
+
+/// Let one word stand for a whole search, replacing any earlier meaning.
+pub fn Settings.add_word(mut s: Settings, word_text: str, search_text: str) fails { Refused } {
+    let name = std.text.ascii_lower_str(word_text.trim())
+    while name.ends_with(":") { name = name[0..name.len() - 1].clone() }
+    let search = search_text.trim().replace("\n", " ")
+    if name.is_empty() { fail Refused { why: "Type a word, such as photos" } }
+    let d: [u8] = name
+    for b in d {
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95) { fail Refused { why: "A search word can only have the letters a to z, digits, - and _" } }
+    }
+    if hunter.query.is_taken(name) { fail Refused { why: "$name: already means something in a search" } }
+    if search.is_empty() { fail Refused { why: "Type the search that $name: stands for, such as ext:jpg;png size:>1mb" } }
+    s.words.retain({ one => one.name != name })
+    s.words.push(hunter.query.Macro { name, search })
+}
+
 /// The settings in use and the file they come from.
 pub struct Store {
     now: Settings = Settings {}
@@ -242,6 +285,7 @@ test "settings survive being written and read, and junk lines are skipped" {
     let s = Settings {
         theme: "My = theme", skipped: ["E:\\"], folders: ["\\\\nas\\my music", "D:\\Work"], full_paths: true, usual_names: false, remember: false, shortcut: 2, graphics_card: true
         names: [Name { folder: "C:\\my stuff", label: "my stuff > all" }], left_out: ["node_modules", "D:\\Old = new"]
+        ways: [1, 5], words: [hunter.query.Macro { name: "photos", search: "ext:jpg size:>=1mb" }]
     }
     assert parse(print(s)) == s
     assert parse("junk\n = \nshortcut = Ctrl+Q\nname = C:\\x\nfolder =\n") == Settings {}
@@ -261,6 +305,19 @@ test "folders are left out by name or path, but never all of them" {
     assert s.left_out == ["node_modules", ".git", "build-*", "D:\\Backups", "\\\\nas\\media\\old"]
     for bad in ["", "*", "?*", "D:\\", "NODE_MODULES", "a|b", "D:\\a*"] {
         let refused = try { s.leave_out(bad)?; false } catch { Refused { .. } => true }
+        assert refused
+    }
+}
+
+test "search words are tidied, and those that mean something already are refused" {
+    let s = Settings {}
+    s.add_word(" Photos: ", " ext:jpg ")?
+    s.add_word("photos", "ext:png")?
+    // A kind of file can be replaced, a function can't.
+    s.add_word("pic", "ext:png")?
+    assert s.words == [hunter.query.Macro { name: "photos", search: "ext:png" }, hunter.query.Macro { name: "pic", search: "ext:png" }]
+    for bad in ["", "size", "file", "regex", "two words", "a:b", "nocase", "\u{e9}t\u{e9}", "frn"] {
+        let refused = try { s.add_word(bad, "x")?; false } catch { Refused { .. } => true }
         assert refused
     }
 }

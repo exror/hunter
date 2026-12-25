@@ -1,0 +1,317 @@
+/// Dates as people type them, read as spans of time on this computer's clock.
+namespace hunter.when
+
+pub const DAY_NS: i64 = 86400000000000
+const HOUR_NS: i64 = 3600000000000
+const MINUTE_NS: i64 = 60000000000
+const SECOND_NS: i64 = 1000000000
+pub const EARLIEST: i64 = -9223372036854775807
+pub const LATEST: i64 = 9223372036854775807
+
+/// The order of day, month and year between slashes, which depends on the country.
+@derive(Copy, Eq)
+pub enum Order { DayFirst, MonthFirst, YearFirst }
+
+/// Now, and the habits of this computer's country. Times are local, in nanoseconds since 1970 as a local clock counts them.
+@derive(Copy, Eq)
+pub struct Now {
+    /// Without it, words such as `today` are refused.
+    known: bool = false
+    now: i64 = 0
+    order: Order = Order.MonthFirst
+    /// 0 is Sunday, 1 is Monday.
+    week_starts: i64 = 0
+}
+
+fn today(n: Now) -> i64 { floor_div(n.now, DAY_NS) }
+
+fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { (a - b + 1) / b } }
+
+/// Days since 1970-01-01, for years from 1970 on.
+pub fn day_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// Year and month of a day, for days from 1970 on.
+fn month_of(day: i64) -> (i64, i64) {
+    let year: i64 = 1970 + std.num.max(day, 0) / 366
+    while day_of(year + 1, 1, 1) <= day { year = year + 1 }
+    let month: i64 = 1
+    while month < 12 && day_of(year, month + 1, 1) <= day { month = month + 1 }
+    (year, month)
+}
+
+/// First day of the month `by` months away from the one holding `day`.
+fn month_start(day: i64, by: i64) -> i64 {
+    let (year, month) = month_of(day)
+    let index = year * 12 + month - 1 + by
+    day_of(index / 12, index % 12 + 1, 1)
+}
+
+fn year_start(day: i64, by: i64) -> i64 { day_of(month_of(day).0 + by, 1, 1) }
+
+/// The first day of the week holding `day`. 1970-01-01 was a Thursday.
+fn week_start(day: i64, first: i64) -> i64 { day - (day + 4 - first + 7) % 7 }
+
+fn number(d: [u8]) -> Option<i64> {
+    if d.len == 0 || d.len > 9 { return .None }
+    let n: i64 = 0
+    for b in d {
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b - 48).to_i64()
+    }
+    .Some(n)
+}
+
+fn days(from: i64, to: i64) -> Option<(i64, i64)> { .Some((from * DAY_NS, to * DAY_NS - 1)) }
+
+fn good_year(year: i64) -> bool { year >= 1971 && year <= 2260 }
+
+/// A year, a month or a day; 0 stands for a part that wasn't given.
+fn span_of(year: i64, month: i64, day: i64) -> Option<(i64, i64)> {
+    if !good_year(year) { return .None }
+    if month == 0 { return days(day_of(year, 1, 1), day_of(year + 1, 1, 1)) }
+    if month < 1 || month > 12 { return .None }
+    let first = day_of(year, month, 1)
+    let next = if month == 12 { day_of(year + 1, 1, 1) } else { day_of(year, month + 1, 1) }
+    if day == 0 { return days(first, next) }
+    if day < 1 || first + day > next { return .None }
+    days(first + day - 1, first + day)
+}
+
+/// "14", "14:30", "14:30:20" or the same without colons, as a span within a day.
+fn clock(text: str) -> Option<(i64, i64)> {
+    let whole = text.replace(":", "")
+    let part = whole.clone()
+    let below: i64 = 0
+    let grain = SECOND_NS
+    if (try std.text.find(whole, ".")) is .Ok(dot) {
+        part = whole[0..dot].clone()
+        let rest = whole[dot + 1..whole.len()]
+        if part.len() != 6 || rest.len() > 3 { return .None }
+        let n = number(rest) ?? return .None
+        for _ in rest.len()..9 { n = n * 10 }
+        below = n
+        for _ in 0..rest.len() { grain = grain / 10 }
+    }
+    let d: [u8] = part
+    if d.len != 2 && d.len != 4 && d.len != 6 { return .None }
+    let hour = number(d[0..2]) ?? return .None
+    let minute: i64 = if d.len >= 4 { number(d[2..4]) ?? return .None } else { 0 }
+    let second: i64 = if d.len == 6 { number(d[4..6]) ?? return .None } else { 0 }
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    let from = hour * HOUR_NS + minute * MINUTE_NS + second * SECOND_NS + below
+    let long = if d.len == 2 { HOUR_NS } else if d.len == 4 { MINUTE_NS } else { grain }
+    .Some((from, from + long - 1))
+}
+
+/// "2026-12-25", "20261225", "2026-12", "202612" or "2026", with or without a time after a T.
+fn iso(text: str) -> Option<(i64, i64)> {
+    let day = text.clone()
+    let time: Option<(i64, i64)> = .None
+    if (try std.text.find(text, "t")) is .Ok(cut) {
+        day = text[0..cut].clone()
+        time = .Some(clock(text[cut + 1..text.len()]) ?? return .None)
+    }
+    let d: [u8] = day
+    let dashes: u64 = 0
+    for b in d { if b == 45 { dashes = dashes + 1 } }
+    let span = if d.len == 4 { span_of(number(d) ?? return .None, 0, 0) }
+        else if d.len == 6 && dashes == 0 { span_of(number(d[0..4]) ?? return .None, number(d[4..6]) ?? return .None, 0) }
+        else if d.len == 7 && d[4] == 45 { span_of(number(d[0..4]) ?? return .None, number(d[5..7]) ?? return .None, 0) }
+        else if d.len == 8 && dashes == 0 { span_of(number(d[0..4]) ?? return .None, number(d[4..6]) ?? return .None, number(d[6..8]) ?? return .None) }
+        else if d.len == 10 && d[4] == 45 && d[7] == 45 { span_of(number(d[0..4]) ?? return .None, number(d[5..7]) ?? return .None, number(d[8..10]) ?? return .None) }
+        else { return .None }
+    let s = span ?? return .None
+    match time {
+        .None => .Some(s),
+        // A time only makes sense on a whole date.
+        .Some(t) => if d.len == 8 || d.len == 10 { .Some((s.0 + t.0, s.0 + t.1)) } else { .None },
+    }
+}
+
+fn full_year(year: i64, digits: u64) -> i64 { if digits <= 2 { 2000 + year } else { year } }
+
+/// "12/2026", "2026/12", "25/12/2026" and so on. A part with four digits is always the year.
+fn slashes(text: str, order: Order) -> Option<(i64, i64)> {
+    let parts = text.split("/")
+    let n = Vec<i64>.new()
+    for part in parts {
+        let d: [u8] = part
+        n.push(number(d) ?? return .None)
+    }
+    if n.len() == 2 {
+        return if parts[0].len() == 4 { span_of(n[0], n[1], 0) } else { span_of(full_year(n[1], parts[1].len()), n[0], 0) }
+    }
+    if n.len() != 3 || n[0] == 0 || n[1] == 0 || n[2] == 0 { return .None }
+    if parts[0].len() == 4 || order == .YearFirst { return span_of(full_year(n[0], parts[0].len()), n[1], n[2]) }
+    let year = full_year(n[2], parts[2].len())
+    if order == .DayFirst { span_of(year, n[1], n[0]) } else { span_of(year, n[0], n[1]) }
+}
+
+const MONTHS: [str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+const WEEKDAYS: [str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+
+/// Place of a name, written in full or as its first three letters.
+fn place(names: [str], text: str) -> Option<i64> {
+    for i in 0..names.len {
+        if text == names[i] || (text.len() == 3 && names[i].starts_with(text)) { return .Some(i.to_i64()) }
+    }
+    .None
+}
+
+/// Words that go before a length of time, with the direction they point in.
+const BACK: [str; 3] = ["last", "past", "prev"]
+const HERE: [str; 2] = ["this", "current"]
+const AHEAD: [str; 2] = ["next", "coming"]
+
+fn direction(text: str) -> Option<(i64, u64)> {
+    for word in BACK { if text.starts_with(word) { return .Some((-1, word.len())) } }
+    for word in HERE { if text.starts_with(word) { return .Some((0, word.len())) } }
+    for word in AHEAD { if text.starts_with(word) { return .Some((1, word.len())) } }
+    .None
+}
+
+/// The moment `count` units away from now, or nothing for an unknown unit.
+fn moved(n: Now, count: i64, unit: str) -> Option<i64> {
+    let day = today(n)
+    let clock = n.now - day * DAY_NS
+    if unit == "year" || unit == "years" || unit == "month" || unit == "months" {
+        let first = month_start(day, count * if unit.starts_with("y") { 12 } else { 1 })
+        // The 31st of a shorter month is its last day.
+        let last = month_start(first, 1) - 1
+        return .Some(std.num.min(first + day - month_start(day, 0), last) * DAY_NS + clock)
+    }
+    let long = if unit == "week" || unit == "weeks" { 7 * DAY_NS }
+        else if unit == "day" || unit == "days" || unit == "d" { DAY_NS }
+        else if unit == "hour" || unit == "hours" || unit == "h" { HOUR_NS }
+        else if unit == "minute" || unit == "minutes" || unit == "min" || unit == "mins" { MINUTE_NS }
+        else if unit == "second" || unit == "seconds" || unit == "sec" || unit == "secs" { SECOND_NS }
+        else { return .None }
+    .Some(n.now + count * long)
+}
+
+/// "today", "lastmonth", "last2weeks", "december", "monday" and so on.
+fn words(text: str, n: Now) -> Option<(i64, i64)> {
+    let day = today(n)
+    if text == "today" { return days(day, day + 1) }
+    if text == "yesterday" { return days(day - 1, day) }
+    if text == "tomorrow" { return days(day + 1, day + 2) }
+    if place(MONTHS, text) is .Some(m) { return span_of(month_of(day).0, m + 1, 0) }
+    if place(WEEKDAYS, text) is .Some(w) {
+        let at = week_start(day, n.week_starts) + (w - n.week_starts + 7) % 7
+        return days(at, at + 1)
+    }
+    let d: [u8] = text
+    let by: i64 = 0
+    let from: u64 = 0
+    let pointed = false
+    if direction(text) is .Some(way) {
+        by = way.0
+        from = way.1
+        pointed = true
+    }
+    let rest = text[from..text.len()].clone()
+    if pointed {
+        if rest == "year" { return days(year_start(day, by), year_start(day, by + 1)) }
+        if rest == "month" { return days(month_start(day, by), month_start(day, by + 1)) }
+        if rest == "week" {
+            let first = week_start(day, n.week_starts) + by * 7
+            return days(first, first + 7)
+        }
+    }
+    let digits = from
+    while digits < d.len && d[digits] >= 48 && d[digits] <= 57 { digits = digits + 1 }
+    if digits == from || digits - from > 6 { return .None }
+    let count = number(d[from..digits]) ?? return .None
+    let unit = text[digits..text.len()].clone()
+    if !pointed {
+        // "7d" is today and the six days before it.
+        if unit == "d" { return if count > 0 { .Some(((day + 1 - count) * DAY_NS, LATEST)) } else { .None } }
+        by = -1
+    }
+    if by == 0 || count == 0 { return .None }
+    let edge = moved(n, by * count, unit) ?? return .None
+    // Like Everything, looking back has no end: a file dated tomorrow counts as recent.
+    if by < 0 { .Some((edge, LATEST)) } else { .Some((n.now, edge)) }
+}
+
+/// The span one date or word covers, both ends included.
+pub fn span(text: str, n: Now) -> Option<(i64, i64)> {
+    if text.contains("/") { return slashes(text, n.order) }
+    if iso(text) is .Some(s) { return .Some(s) }
+    if n.known { words(text, n) } else { .None }
+}
+
+/// The moment a local clock showed `local`, using the offset in force on that date.
+pub fn to_utc(local: i64) -> i64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    if local == EARLIEST || local == LATEST { return local }
+    let guess = local - std.sys.Clock.zone_offset(std.time.Timestamp { ns: local })? * SECOND_NS
+    local - std.sys.Clock.zone_offset(std.time.Timestamp { ns: guess })? * SECOND_NS
+}
+
+/// The local time right now. Not `known` when Windows can't tell the time zone: dates would then be wrong, and files silently left out.
+pub fn here(order: Order, week_starts: i64) -> Now needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) ?? return Now { order, week_starts }
+    Now { known: true, now: now.ns + offset * SECOND_NS, order, week_starts }
+}
+
+/// 16:00 on Friday 25 December 2026.
+fn christmas() -> Now { Now { known: true, now: day_of(2026, 12, 25) * DAY_NS + 16 * HOUR_NS } }
+
+/// First and last day of a span, which must be made of whole days.
+fn day_span(text: str) -> (i64, i64) {
+    let s = span(text, christmas()) ?? return (0, 0)
+    if s.0 % DAY_NS != 0 || (s.1 + 1) % DAY_NS != 0 { return (0, 0) }
+    (s.0 / DAY_NS, (s.1 + 1) / DAY_NS - 1)
+}
+
+test "days, months and years in every notation" {
+    let day = day_of(2026, 12, 25)
+    assert day == 20812 && day_of(2000, 2, 29) == 11016
+    for text in ["2026-12-25", "20261225", "12/25/2026", "12/25/26", "2026/12/25", "today", "friday", "fri"] { assert day_span(text) == (day, day) }
+    for text in ["2026-12", "202612", "12/2026", "2026/12", "december", "dec", "thismonth", "currentmonth"] { assert day_span(text) == (day_of(2026, 12, 1), day_of(2026, 12, 31)) }
+    for text in ["2026", "thisyear"] { assert day_span(text) == (day_of(2026, 1, 1), day_of(2026, 12, 31)) }
+    assert day_span("2024-02-29") == (day_of(2024, 2, 29), day_of(2024, 2, 29))
+    assert span("25/12/2026", Now { order: .DayFirst, ..christmas() }) == span("2026-12-25", christmas())
+}
+
+test "words follow the calendar" {
+    let day = day_of(2026, 12, 25)
+    assert day_span("yesterday") == (day - 1, day - 1) && day_span("tomorrow") == (day + 1, day + 1)
+    // The week starts on Sunday the 20th, or on Monday the 21st.
+    assert day_span("thisweek") == (day - 5, day + 1) && day_span("lastweek") == (day - 12, day - 6) && day_span("nextweek") == (day + 2, day + 8)
+    assert day_span("monday") == (day - 4, day - 4)
+    assert span("sunday", Now { week_starts: 1, ..christmas() }) == .Some(((day + 2) * DAY_NS, (day + 3) * DAY_NS - 1))
+    assert day_span("lastmonth") == (day_of(2026, 11, 1), day_of(2026, 11, 30)) && day_span("comingyear") == (day_of(2027, 1, 1), day_of(2027, 12, 31))
+    assert day_span("mar") == (day_of(2026, 3, 1), day_of(2026, 3, 31))
+}
+
+test "lengths of time count from now, and looking back has no end" {
+    let now = christmas().now
+    assert span("last3hours", christmas()) == .Some((now - 3 * HOUR_NS, LATEST)) && span("3hours", christmas()) == span("past3hours", christmas())
+    assert span("last2weeks", christmas()) == .Some((now - 14 * DAY_NS, LATEST)) && span("next2days", christmas()) == .Some((now, now + 2 * DAY_NS))
+    assert span("last1month", christmas()) == .Some((now - 30 * DAY_NS, LATEST)) && span("last1year", christmas()) == .Some((now - 365 * DAY_NS, LATEST))
+    assert span("7d", christmas()) == .Some(((day_of(2026, 12, 19)) * DAY_NS, LATEST))
+    // One month before 31 March is the end of February.
+    let march = Now { known: true, now: day_of(2026, 3, 31) * DAY_NS }
+    assert span("last1month", march) == .Some((day_of(2026, 2, 28) * DAY_NS, LATEST))
+}
+
+test "times narrow a day down" {
+    let day = day_of(2025, 3, 5) * DAY_NS
+    assert span("2025-03-05t14", christmas()) == .Some((day + 14 * HOUR_NS, day + 15 * HOUR_NS - 1))
+    assert span("2025-03-05t14:30", christmas()) == span("20250305t1430", christmas())
+    assert span("2025-03-05t14:30:20", christmas()) == .Some((day + 52220 * SECOND_NS, day + 52221 * SECOND_NS - 1))
+    assert span("2025-03-05t14:30:20.5", christmas()) == .Some((day + 52220 * SECOND_NS + 500000000, day + 52220 * SECOND_NS + 599999999))
+}
+
+test "impossible dates are refused" {
+    for bad in ["", "2026-13", "2026-02-29", "2026-1", "soon", "0d", "13/13/2026", "1/2/3/4", "2026t10", "2026-01-01t25", "last", "lastfoo", "last0days", "1800"] { assert span(bad, christmas()) is .None }
+    assert span("today", Now {}) is .None && span("2026", Now {}) is .Some(_)
+}

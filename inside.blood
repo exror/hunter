@@ -1,4 +1,5 @@
-/// Searching inside files. The name index picks the candidates; this reads them a few at a time, so a window can keep drawing.
+/// Searching by what only the files themselves can tell. The name index picks the candidates; this reads them a few at a time,
+/// so a window can keep drawing.
 namespace hunter.inside
 
 /// Files are read in pieces of this size, and pieces of one large file are searched side by side.
@@ -23,9 +24,16 @@ const FILE_NOT_FOUND: u32 = 2
 const PATH_NOT_FOUND: u32 = 3
 const END_OF_FILE: u32 = 38
 
+/// Documents whose text isn't simply in their bytes. Hunter reads those that are zip archives, Windows' filters the others.
+const DOCUMENTS: str = ".pdf;.doc;.docm;.docx;.dot;.dotm;.dotx;.eml;.epub;.msg;.odp;.ods;.odt;.one;.pot;.potm;.potx;.pps;.ppsm;.ppsx;.ppt;.pptm;.pptx;.rtf;.vsd;.vsdx;.wri;.xls;.xlsb;.xlsm;.xlsx;.xlt;.xltm;.xltx;.xps;"
+
 /// OVERLAPPED, used only to say where to read.
 @repr(C)
 pub struct Position { status: u64, moved: u64, low: u32, high: u32, event: u64 }
+
+/// Tags and measures of one file. The same layout as in native/read.c.
+@repr(C)
+pub struct Details { width: u32, height: u32, depth: u32, track: u32, artist: [u16; 256], album: [u16; 256], title: [u16; 256], comment: [u16; 256], genre: [u16; 256] }
 
 pub shareable extern service Reader {
     fn attributes(path: hunter.scan.LongText) -> u32 = "GetFileAttributesW";
@@ -33,6 +41,11 @@ pub shareable extern service Reader {
     fn read(handle: u64, mut into: [u8], mut got: u32, mut at: Position) -> i32 = "ReadFile";
     fn close(handle: u64) -> i32 = "CloseHandle";
     fn last_error() -> u32 = "GetLastError";
+    fn open_document(path: hunter.scan.LongText) -> u64 = "hunter_doc_open";
+    fn read_document(document: u64, mut into: [u8], room: u64) -> u64 = "hunter_doc_read";
+    fn close_document(document: u64) = "hunter_doc_close";
+    fn type_of(name: hunter.shell.WideText, folder: u32, mut out: hunter.shell.WideText, room: u32) -> u32 = "hunter_file_type";
+    fn details(path: hunter.scan.LongText, mut out: Details) -> u32 = "hunter_file_details";
 }
 
 /// Part of one file to search. The last piece runs to the end, even when the file has grown since it was indexed.
@@ -42,9 +55,12 @@ const READ: u8 = 0
 const UNREAD: u8 = 1
 const ONLINE_ONLY: u8 = 2
 
-/// `words` has one bit for each word found.
-@derive(Copy)
-struct Seen { words: u64 = 0, state: u8 = READ }
+/// What one piece showed. `words` has one bit for each word found; `facts` answers the steps that aren't about words,
+/// and comes with the first piece of a file. `settled` when those already decide, so the text doesn't matter.
+struct Seen { words: u64 = 0, state: u8 = READ, facts: Vec<u8> = [], settled: bool = false }
+
+/// One word to look for inside files.
+struct Word { needle: str, coding: hunter.query.Coding, case: bool }
 
 /// Lowercase the ASCII letters in place.
 fn lower(mut d: [u8]) {
@@ -57,22 +73,6 @@ fn lower(mut d: [u8]) {
         d[at] = std.text.ascii_lower(d[at])
         at = at + 1
     }
-}
-
-fn is_ascii(words: Vec<str>) -> bool {
-    for word in words {
-        let d: [u8] = word
-        if std.bytes.find_non_ascii(d, 0, d.len) != d.len { return false }
-    }
-    true
-}
-
-fn find_words(text: [u8], words: Vec<str>) -> u64 {
-    let found: u64 = 0
-    for i in 0..words.len() {
-        if hunter.query.contains(text, words[i]) { found = found | (1u64 << i) }
-    }
-    found
 }
 
 /// UTF-16 text, as Windows tools such as regedit write it, in UTF-8.
@@ -88,28 +88,52 @@ fn from_utf16(d: [u8], big_endian: bool) -> str {
     std.utf16.utf16_to_utf8_lossy(units.view_of())
 }
 
-enum Coding { Bytes, Little, Big }
-
-fn coding_of(start: [u8]) -> Coding {
+fn coding_of(start: [u8]) -> hunter.query.Coding {
     if start.len < 2 { return .Bytes }
     if start[0] == 0xff && start[1] == 0xfe { return .Little }
     if start[0] == 0xfe && start[1] == 0xff { return .Big }
     .Bytes
 }
 
-/// Which of the lowercase words some file bytes contain. Overwrites the bytes.
-fn search(mut d: [u8], coding: Coding, words: Vec<str>, ascii: bool) -> u64 {
-    if !(coding is .Bytes) {
-        let text = hunter.fold.text(from_utf16(d, coding is .Big))
-        return find_words(text, words)
+/// Which of the words some text contains, among those in `coding`. Overwrites the text.
+fn search_text(mut d: [u8], words: Vec<Word>, coding: hunter.query.Coding, auto: hunter.query.Coding) -> u64 {
+    let found: u64 = 0
+    let folded = false
+    let ascii = true
+    for i in 0..words.len() {
+        let mine = if words[i].coding == .Auto { auto } else { words[i].coding }
+        if mine != coding { continue }
+        if words[i].case {
+            if hunter.query.contains(d, words[i].needle) { found = found | (1u64 << i) }
+        } else {
+            folded = true
+            let n: [u8] = words[i].needle
+            if std.bytes.find_non_ascii(n, 0, n.len) != n.len { ascii = false }
+        }
     }
-    if ascii {
-        lower(mut d)
-        return find_words(d, words)
+    if !folded { return found }
+    let wide = Vec<u8>.new()
+    if ascii { lower(mut d) } else { hunter.fold.into(d, mut wide) }
+    for i in 0..words.len() {
+        let mine = if words[i].coding == .Auto { auto } else { words[i].coding }
+        if mine != coding || words[i].case { continue }
+        if if ascii { hunter.query.contains(d, words[i].needle) } else { hunter.query.contains(wide.view_of(), words[i].needle) } { found = found | (1u64 << i) }
     }
-    let out = Vec<u8>.with_capacity(d.len)
-    hunter.fold.into(d, mut out)
-    find_words(out.view_of(), words)
+    found
+}
+
+/// Which of the words some file bytes contain. Overwrites the bytes.
+fn search(mut d: [u8], auto: hunter.query.Coding, words: Vec<Word>) -> u64 {
+    let found: u64 = 0
+    for coding in [hunter.query.Coding.Little, hunter.query.Coding.Big] {
+        let wanted = false
+        for word in words { if word.coding == coding || (word.coding == .Auto && auto == coding) { wanted = true } }
+        if !wanted { continue }
+        let text = Vec<u8>.new()
+        text.push_bytes(from_utf16(d, coding == .Big))
+        found = found | search_text(mut text.view_of_mut(), words, coding, auto)
+    }
+    found | search_text(mut d, words, .Bytes, auto)
 }
 
 /// Fill the buffer from a position in the file. Windows only reads less when the file ends; `None` means it couldn't be read.
@@ -121,24 +145,19 @@ fn read_at(handle: u64, mut into: [u8], from: u64) -> Option<u64> needs { Reader
 }
 
 /// Bytes shared by neighbouring pieces, so a word across the seam is whole in one of them. Even, to keep UTF-16 pairs together.
-fn overlap(words: Vec<str>) -> u64 {
+fn overlap(words: Vec<Word>) -> u64 {
     let longest: u64 = 0
-    for word in words { longest = std.num.max(longest, word.len()) }
+    for word in words { longest = std.num.max(longest, word.needle.len()) }
     longest * 2 + 8
 }
 
-fn look_inside(path: str, piece: Piece, words: Vec<str>, ascii: bool, margin: u64) -> Seen needs { Reader } {
-    let name = hunter.scan.no_path()
-    if !hunter.scan.set_exact(mut name, path) { return Seen { state: UNREAD } }
-    let attributes = Reader.attributes(name)
-    if attributes == INVALID_ATTRIBUTES { return Seen { state: failure() } }
-    if (attributes & ATTR_ONLINE_ONLY) != 0 { return Seen { state: ONLINE_ONLY } }
+fn look_inside(name: hunter.scan.LongText, piece: Piece, words: Vec<Word>, margin: u64) -> Seen needs { Reader } {
     let handle = Reader.open(name, GENERIC_READ, SHARE_ALL, 0, OPEN_EXISTING, FLAGS, 0)
     if handle == INVALID_HANDLE { return Seen { state: failure() } }
     defer Reader.close(handle)
 
-    let all = all_of(words)
-    let coding = Coding.Bytes
+    let all = all_of(words.len())
+    let coding = hunter.query.Coding.Bytes
     if piece.from > 0 {
         let start = Vec.zeroed_u8(2)
         if read_at(handle, mut start.view_of_mut(), 0) is .None { return Seen { state: UNREAD } }
@@ -155,11 +174,69 @@ fn look_inside(path: str, piece: Piece, words: Vec<str>, ascii: bool, margin: u6
         let got = read_at(handle, mut buffer.view_of_mut(), start) ?? return Seen { words: found, state: UNREAD }
         buffer.truncate(got)
         if at == 0 { coding = coding_of(buffer.view_of()) }
-        found = found | search(mut buffer.view_of_mut(), coding, words, ascii)
+        found = found | search(mut buffer.view_of_mut(), coding, words)
         if !piece.last || got < want || found == all { break }
         at = start + got
     }
     Seen { words: found }
+}
+
+const ROOM: u64 = 262144
+
+/// The words in a document, as Windows' filter for it reads them. `None` when there is no such filter or it found no text at all.
+fn look_in_document(name: hunter.scan.LongText, words: Vec<Word>, margin: u64) -> Option<u64> needs { Reader } {
+    let document = Reader.open_document(name)
+    if document == 0 { return .None }
+    defer Reader.close_document(document)
+    let found: u64 = 0
+    let any = false
+    let tail = Vec<u8>.new()
+    loop {
+        let buffer = Vec.zeroed_u8(ROOM)
+        let got = Reader.read_document(document, mut buffer.view_of_mut(), ROOM)
+        if got == 0 { break }
+        any = true
+        buffer.truncate(got)
+        let text = Vec<u8>.with_capacity(tail.len() + got)
+        text.push_bytes(tail.view_of())
+        text.push_bytes(buffer.view_of())
+        tail.clear()
+        tail.push_bytes(text.view_of()[text.len() - std.num.min(text.len(), margin)..text.len()])
+        found = found | search_text(mut text.view_of_mut(), words, .Bytes, .Bytes)
+        if found == all_of(words.len()) { break }
+    }
+    if any { .Some(found) } else { .None }
+}
+
+fn piece_of(handle: u64, from: u64, size: u64) -> Option<Vec<u8>> needs { Reader } {
+    let out = Vec.zeroed_u8(size)
+    let got = read_at(handle, mut out.view_of_mut(), from) ?? return .None
+    if got < size { return .None }
+    .Some(out)
+}
+
+/// The words in a document that is a zip archive. `None` when it isn't one, or holds no text Hunter knows how to read.
+fn look_in_archive(name: hunter.scan.LongText, size: u64, words: Vec<Word>) -> Option<u64> needs { Reader } {
+    let handle = Reader.open(name, GENERIC_READ, SHARE_ALL, 0, OPEN_EXISTING, FLAGS, 0)
+    if handle == INVALID_HANDLE { return .None }
+    defer Reader.close(handle)
+    let tail = hunter.packed.tail_size(size)
+    let .Some(end) = piece_of(handle, size - tail, tail) else { return .None }
+    let .Some((from, length)) = hunter.packed.list_place(end.view_of()) else { return .None }
+    let .Some(list) = piece_of(handle, from, length) else { return .None }
+    let found: u64 = 0
+    let any = false
+    for part in hunter.packed.parts(list.view_of()) {
+        let .Some(head) = piece_of(handle, part.from, hunter.packed.HEAD) else { continue }
+        let .Some(at) = hunter.packed.data_place(part, head.view_of()) else { continue }
+        if part.packed > size { continue }
+        let .Some(data) = piece_of(handle, at, part.packed) else { continue }
+        let .Some(text) = hunter.packed.text(part, data.view_of()) else { continue }
+        any = true
+        found = found | search_text(mut text.view_of_mut(), words, .Bytes, .Bytes)
+        if found == all_of(words.len()) { break }
+    }
+    if any { .Some(found) } else { .None }
 }
 
 /// A file deleted since it was indexed isn't a gap in the results.
@@ -168,11 +245,93 @@ fn failure() -> u8 needs { Reader } {
     if code == FILE_NOT_FOUND || code == PATH_NOT_FOUND { READ } else { UNREAD }
 }
 
-fn all_of(words: Vec<str>) -> u64 { if words.len() >= 64 { 0xffff_ffff_ffff_ffff } else { (1u64 << words.len()) - 1 } }
+fn all_of(count: u64) -> u64 { if count >= 64 { 0xffff_ffff_ffff_ffff } else { (1u64 << count) - 1 } }
 
-/// A content search in progress over the files whose names matched. Entry numbers must stay valid until it is done.
+fn answer(yes: bool) -> u8 { if yes { hunter.check.YES } else { hunter.check.NO } }
+
+fn text_in(units: [u16]) -> str {
+    let len: u64 = 0
+    while len < units.len && units[len] != 0 { len = len + 1 }
+    std.utf16.utf16_to_utf8_lossy(units[0..len])
+}
+
+fn has(text: str, needle: str) -> bool { if needle.is_empty() { !text.is_empty() } else { hunter.query.contains(hunter.query.plain(text), needle) } }
+
+fn within(value: u32, low: i64, high: i64) -> bool { value != 0 && value.to_i64() >= low && value.to_i64() <= high }
+
+/// Answer every step that isn't about words. Those stay open.
+fn facts_of(ix: hunter.index.Index, id: u32, q: hunter.query.Query, name: hunter.scan.LongText) -> Vec<u8> needs { Reader } {
+    let out = Vec<u8>.with_capacity(q.slow.len())
+    let dir = ix.is_dir(id)
+    let details = Details { width: 0, height: 0, depth: 0, track: 0, artist: [0; 256], album: [0; 256], title: [0; 256], comment: [0; 256], genre: [0; 256] }
+    let read = false
+    for step in q.slow {
+        if !read && !dir && !(step is .Inside { .. } | .Type { .. }) {
+            read = true
+            let _ = Reader.details(name, mut details)
+        }
+        out.push(match step {
+            .Inside { .. } => if dir { hunter.check.NO } else { hunter.check.MAYBE },
+            .Type { needle } => answer(has(type_name(ix, id), needle)),
+            .Tagged { tag, needle } => answer(has(text_in(match tag { .Artist => details.artist, .Album => details.album, .Title => details.title, .Comment => details.comment, .Genre => details.genre }), needle)),
+            .Measured { what, low, high } => answer(within(match what { .Width => details.width, .Height => details.height, .Depth => details.depth, .Track => details.track }, low, high)),
+            .Shape { wide } => answer(details.width != 0 && details.height != 0 && if wide { details.width > details.height } else { details.height > details.width }),
+        })
+    }
+    out
+}
+
+/// What Windows calls this type of file.
+pub fn type_name(ix: hunter.index.Index, id: u32) -> str needs { Reader } {
+    // The answer only depends on what comes after the last dot.
+    let name = ix.name(id)
+    let d: [u8] = name
+    let dot = d.len
+    while dot > 0 && d[dot - 1] != 46 { dot = dot - 1 }
+    let short = if dot == 0 { "x" } else { "x.${name[dot..name.len()]}" }
+    let .Some(wide) = hunter.shell.wide(short) else { return "" }
+    let .Some(out) = hunter.shell.wide("") else { return "" }
+    let len = Reader.type_of(wide, if ix.is_dir(id) { 1 } else { 0 }, mut out, 512)
+    std.utf16.utf16_to_utf8_lossy(out.units[0..std.num.min(len.to_u64(), 511)])
+}
+
+/// Everything one worker finds out about a piece of a file.
+fn look(ix: hunter.index.Index, q: hunter.query.Query, marks: hunter.marks.Marks, words: Vec<Word>, margin: u64, piece: Piece) -> Seen needs { Reader } {
+    let name = hunter.scan.no_path()
+    let path = ix.path(piece.file)
+    if !hunter.scan.set_exact(mut name, path) { return Seen { state: UNREAD } }
+    let facts = Vec<u8>.new()
+    if piece.from == 0 {
+        if !ix.is_dir(piece.file) {
+            let attributes = Reader.attributes(name)
+            if attributes == INVALID_ATTRIBUTES { return Seen { state: failure() } }
+            if (attributes & ATTR_ONLINE_ONLY) != 0 { return Seen { state: ONLINE_ONLY } }
+        }
+        facts = facts_of(ix, piece.file, q, name)
+        let c = hunter.check.Checker.of(q, ix, piece.file)
+        if words.is_empty() || c.check(ix, q, marks, piece.file, facts) != hunter.check.MAYBE { return Seen { facts, settled: true } }
+        if is_document(ix, piece.file) {
+            if look_in_archive(name, piece.size, words) is .Some(found) { return Seen { words: found, facts } }
+            if look_in_document(name, words, margin) is .Some(found) { return Seen { words: found, facts } }
+        }
+    }
+    let seen = look_inside(name, piece, words, margin)
+    Seen { words: seen.words, state: seen.state, facts }
+}
+
+fn is_document(ix: hunter.index.Index, id: u32) -> bool {
+    let name = std.text.from_utf8_lossy(ix.folded_name(id))
+    let d: [u8] = name
+    let dot = d.len
+    while dot > 0 && d[dot - 1] != 46 { dot = dot - 1 }
+    dot > 0 && DOCUMENTS.contains("${name[dot - 1..name.len()]};")
+}
+
+/// A search in progress over the files that may fit. Entry numbers must stay valid until it is done.
 pub struct Job {
-    words: Vec<str> = []
+    q: hunter.query.Query = hunter.query.Query {}
+    marks: hunter.marks.Marks = hunter.marks.Marks {}
+    words: Vec<Word> = []
     files: Vec<u32> = []
     /// The next piece to read: a place in `files` and an offset in that file.
     at: u64 = 0
@@ -180,23 +339,27 @@ pub struct Job {
     /// What earlier pieces of the current file gave.
     seen: Seen = Seen {}
     batch: u64 = FEWEST
+    started: bool = false
     pub unread: u64 = 0
     pub online_only: u64 = 0
 }
 
-pub fn Job.over(words: Vec<str>, files: Vec<u32>) -> Job { Job { words: words.clone(), files: files.clone() } }
+/// Look closer at everything a search by name left open. Without such files there is nothing to do.
+pub fn Job.over(move q: hunter.query.Query, move marks: hunter.marks.Marks, files: Vec<u32>) -> Job {
+    let words = Vec<Word>.new()
+    for step in q.slow { if step is .Inside { needle, coding, case } { words.push(Word { needle: needle.clone(), coding, case }) } }
+    Job { q, marks, words, files: files.clone(), started: true }
+}
 
-/// Whether the current search looks inside files, finished or not.
-pub fn Job.active(j: Job) -> bool { !j.words.is_empty() }
+/// Whether the current search looks at the files themselves, finished or not.
+pub fn Job.active(j: Job) -> bool { j.started }
 pub fn Job.running(j: Job) -> bool { j.at < j.files.len() }
 pub fn Job.is_new(j: Job) -> bool { j.at == 0 && j.from == 0 }
 
 /// Search on for a moment and return the files that turned out to match.
 pub fn Job.run(mut j: Job, ix: hunter.index.Index) -> Vec<u32> needs { Reader, std.tasks.Tasks } {
     let hits = Vec<u32>.new()
-    let words = j.words.clone()
-    let ascii = is_ascii(words)
-    let margin = overlap(words)
+    let margin = overlap(j.words)
     let began = std.perf.now_ns()
     while j.running() {
         let round = std.perf.now_ns()
@@ -205,7 +368,8 @@ pub fn Job.run(mut j: Job, ix: hunter.index.Index) -> Vec<u32> needs { Reader, s
         while pieces.len() < j.batch && j.at < j.files.len() {
             let file = j.files[j.at]
             let size = ix.size(file)
-            let last = j.from + PIECE >= size
+            // A document is read as a whole, and without words to look for the size doesn't matter.
+            let last = j.from + PIECE >= size || j.words.is_empty() || is_document(ix, file)
             pieces.push(Piece { file, from: j.from, size, last })
             if last {
                 j.at = j.at + 1
@@ -214,15 +378,19 @@ pub fn Job.run(mut j: Job, ix: hunter.index.Index) -> Vec<u32> needs { Reader, s
                 j.from = j.from + PIECE
             }
         }
-        let results = std.tasks.par_map_dynamic(pieces.view_of(), 1, { piece => look_inside(ix.path(piece.file), piece, words, ascii, margin) })
+        let results = std.tasks.par_map_dynamic(pieces.view_of(), 1, { piece => look(ix, j.q, j.marks, j.words, margin, piece) })
         for i in 0..pieces.len() {
             j.seen.words = j.seen.words | results[i].words
             j.seen.state = std.num.max(j.seen.state, results[i].state)
-            if pieces[i].last { j.finish(pieces[i].file, mut hits) }
+            if pieces[i].from == 0 {
+                j.seen.facts = results[i].facts.clone()
+                j.seen.settled = results[i].settled
+            }
+            if pieces[i].last { j.finish(ix, pieces[i].file, mut hits) }
         }
         // The rest of a large file can't change the answer once every word was found.
-        if j.from > 0 && j.seen.words == all_of(words) {
-            j.finish(j.files[j.at], mut hits)
+        if j.from > 0 && (j.seen.settled || j.seen.words == all_of(j.words.len())) {
+            j.finish(ix, j.files[j.at], mut hits)
             j.at = j.at + 1
             j.from = 0
         }
@@ -232,10 +400,24 @@ pub fn Job.run(mut j: Job, ix: hunter.index.Index) -> Vec<u32> needs { Reader, s
     hits
 }
 
-fn Job.finish(mut j: Job, file: u32, mut hits: Vec<u32>) {
-    if j.seen.words == all_of(j.words) { hits.push(file) }
-    else if j.seen.state == UNREAD { j.unread = j.unread + 1 }
-    else if j.seen.state == ONLINE_ONLY { j.online_only = j.online_only + 1 }
+fn Job.finish(mut j: Job, ix: hunter.index.Index, file: u32, mut hits: Vec<u32>) {
+    let answers = Vec<u8>.with_capacity(j.q.slow.len())
+    let word: u64 = 0
+    for step in 0..j.q.slow.len() {
+        let known = if step < j.seen.facts.len() { j.seen.facts[step] } else { hunter.check.MAYBE }
+        if j.q.slow[step] is .Inside { .. } {
+            if known == hunter.check.MAYBE {
+                if (j.seen.words >> word) & 1 == 1 { known = hunter.check.YES } else if j.seen.state == READ && !j.seen.settled { known = hunter.check.NO }
+            }
+            word = word + 1
+        }
+        answers.push(known)
+    }
+    let c = hunter.check.Checker.of(j.q, ix, file)
+    let result = c.check(ix, j.q, j.marks, file, answers)
+    if result == hunter.check.YES { hits.push(file) }
+    else if result == hunter.check.MAYBE && j.seen.state == UNREAD { j.unread = j.unread + 1 }
+    else if result == hunter.check.MAYBE && j.seen.state == ONLINE_ONLY { j.online_only = j.online_only + 1 }
     j.seen = Seen {}
 }
 
@@ -250,26 +432,28 @@ pub fn Job.gap_text(j: Job) -> str {
 }
 
 pub fn Job.text(j: Job, found: u64) -> str {
-    if j.running() { "Searching inside files: ${j.at} of ${j.files.len()}, $found found" }
-    else { "$found found inside ${files_text(j.files.len())}${j.gap_text()}" }
+    if j.running() { "Looking inside files: ${j.at} of ${j.files.len()}, $found found" }
+    else { "$found found, looked inside ${files_text(j.files.len())}${j.gap_text()}" }
 }
 
+fn word(needle: str) -> Word { Word { needle: needle.clone(), coding: .Auto, case: false } }
+
 test "words are found in any case, alphabet and UTF-16 text" {
-    let words: Vec<str> = ["plan", "\u{e9}t\u{e9}"]
-    let plain = std.bytes.Bytes.new()
-    plain.push_str("The PLAN for \u{c9}T\u{c9}, with enough text to fill more than sixteen bytes")
+    let words: Vec<Word> = [word("plan"), word("\u{e9}t\u{e9}"), Word { needle: "PLAN", coding: .Auto, case: true }, Word { needle: "Plan", coding: .Auto, case: true }]
     let copy = Vec<u8>.new()
-    copy.push_bytes(plain.view_of())
-    assert !is_ascii(words)
-    assert search(mut copy.view_of_mut(), .Bytes, words, false) == 3
-    for coding in [Coding.Little, Coding.Big] {
+    copy.push_bytes("The PLAN for \u{c9}T\u{c9}, with enough text to fill more than sixteen bytes")
+    assert search(mut copy.view_of_mut(), .Bytes, words) == 7
+    for coding in [hunter.query.Coding.Little, hunter.query.Coding.Big] {
         let wide = Vec<u8>.new()
         for unit in std.utf16.utf8_to_utf16("The PLAN for \u{c9}T\u{c9}") {
             let low = (unit & 0xff).to_u8()
             let high = (unit >> 8).to_u8()
-            if coding is .Big { wide.push(high); wide.push(low) } else { wide.push(low); wide.push(high) }
+            if coding == .Big { wide.push(high); wide.push(low) } else { wide.push(low); wide.push(high) }
         }
-        assert search(mut wide.view_of_mut(), coding, words, false) == 3
+        let again = wide.clone()
+        assert search(mut wide.view_of_mut(), coding, words) == 7
+        // Asked for by name, the coding doesn't depend on how the file starts.
+        assert search(mut again.view_of_mut(), .Bytes, [Word { needle: "plan", coding, case: false }]) == 1
     }
 }
 

@@ -20,23 +20,32 @@ pub fn from_records(drive: str, records: Vec<hunter.usn.Record>) -> hunter.index
 
 const CHUNK: u64 = 16384
 
-/// Ids of live entries matching a compiled query, in id order. Chunks are scanned in parallel.
-pub fn find(ix: hunter.index.Index, ops: Vec<hunter.query.Op>) -> Vec<u32> needs { std.tasks.Tasks } {
+/// What a search by name gives, in id order. `maybe` are those that only the file itself can settle.
+pub struct Found { sure: Vec<u32> = [], maybe: Vec<u32> = [], marks: hunter.marks.Marks = hunter.marks.Marks {} }
+
+/// Look through the whole index. Chunks are scanned in parallel.
+pub fn search(ix: hunter.index.Index, q: hunter.query.Query) -> Found needs { std.tasks.Tasks } {
     let starts = Vec<u64>.new()
     let at: u64 = 0
     while at < ix.len() {
         starts.push(at)
         at = at + CHUNK
     }
-    let word = rarest(ix, hunter.query.required(ops))
-    let marks = hunter.marks.of(ix, ops)
-    let parts = std.tasks.par_map_dynamic(starts.view_of(), 1, { from => find_chunk(ix, ops, marks, word, from) })
+    let word = rarest(ix, hunter.query.required(q))
+    let marks = hunter.marks.of(ix, q)
+    let parts = std.tasks.par_map_dynamic(starts.view_of(), 1, { from => find_chunk(ix, q, marks, word, from) })
     let total: u64 = 0
-    for part in parts { total = total + part.len() }
-    let hits = Vec<u32>.with_capacity(total)
-    for part in parts { hits.append_copy(part) }
-    hits
+    for part in parts { total = total + part.0.len() }
+    let found = Found { sure: Vec<u32>.with_capacity(total), marks }
+    for part in parts {
+        found.sure.append_copy(part.0)
+        found.maybe.append_copy(part.1)
+    }
+    found
 }
+
+/// Ids of the entries that fit without looking inside any file, in order.
+pub fn find(ix: hunter.index.Index, q: hunter.query.Query) -> Vec<u32> needs { std.tasks.Tasks } { search(ix, q).sure }
 
 const SAMPLES: u64 = 2048
 
@@ -63,76 +72,32 @@ fn rarest(ix: hunter.index.Index, words: Vec<str>) -> Option<str> {
     best
 }
 
-/// Tests entries one at a time, remembering the last folder so neighbours in it don't repeat its work.
-struct Checker {
-    on_path: bool
-    wild_path: bool
-    sized: bool
-    dated: bool
-    stack: Vec<bool> = []
-    has_folder: bool = false
-    folder: u32 = 0
-    /// The folder's lowercase path with a trailing backslash, then the current name when a wildcard needs it.
-    path: Vec<u8> = []
-    folder_len: u64 = 0
-    inside: Vec<u8> = []
-}
-
-fn Checker.of(ops: Vec<hunter.query.Op>) -> Checker {
-    Checker {
-        on_path: hunter.query.uses_path(ops)
-        wild_path: hunter.query.uses_wild_path(ops)
-        // Sizes live in their own column; leave it out of the cache unless the search needs it.
-        sized: hunter.query.uses_size(ops)
-        dated: hunter.query.uses_date(ops)
-    }
-}
-
-fn Checker.passes(mut c: Checker, ix: hunter.index.Index, ops: Vec<hunter.query.Op>, marks: hunter.marks.Marks, id: u32) -> bool {
-    if !ix.is_live(id) { return false }
-    let name = ix.folded_name(id)
-    let facts = marks.onto(hunter.query.Facts { size: if c.sized { ix.size(id) } else { 0 }, dir: ix.is_dir(id), modified: if c.dated { ix.modified(id) } else { 0 } }, id)
-    let parent = ix.parent(id)
-    // A root's name is its whole path.
-    if !c.on_path || parent == hunter.index.NO_PARENT {
-        return hunter.query.matches(ops, name, ix.raw_name(id), name, facts, mut c.stack)
-    }
-    if !c.has_folder || parent != c.folder {
-        let path = hunter.fold.text(ix.path(parent))
-        c.path.clear()
-        c.path.push_bytes(path)
-        if !path.is_empty() && !path.ends_with("\\") { c.path.push(92) }
-        c.folder_len = c.path.len()
-        c.folder = parent
-        c.has_folder = true
-        hunter.query.settle(ops, c.path.view_of(), mut c.inside)
-    }
-    if c.wild_path {
-        c.path.truncate(c.folder_len)
-        c.path.push_bytes(name)
-    }
-    hunter.query.matches_in(ops, name, ix.raw_name(id), c.path.view_of(), c.inside.view_of(), facts, mut c.stack)
-}
-
-fn find_chunk(ix: hunter.index.Index, ops: Vec<hunter.query.Op>, marks: hunter.marks.Marks, word: Option<str>, from: u64) -> Vec<u32> {
-    let hits = Vec<u32>.new()
+fn find_chunk(ix: hunter.index.Index, q: hunter.query.Query, marks: hunter.marks.Marks, word: Option<str>, from: u64) -> (Vec<u32>, Vec<u32>) {
+    let sure = Vec<u32>.new()
+    let maybe = Vec<u32>.new()
     let last = std.num.min(from + CHUNK, ix.len())
+    let c = hunter.check.Checker.of(q, ix, from.to_u32())
     if word is .Some(rare) {
-        sweep(ix, ops, marks, rare, from, last, mut hits)
-        return hits
+        for id in sweep(ix, rare, from, last) {
+            let answer = c.check(ix, q, marks, id, [])
+            if answer == hunter.check.YES { sure.push(id) } else if answer == hunter.check.MAYBE { maybe.push(id) }
+        }
+        return (sure, maybe)
     }
-    let check = Checker.of(ops)
     for i in from..last {
-        if check.passes(ix, ops, marks, i.to_u32()) { hits.push(i.to_u32()) }
+        let answer = c.check(ix, q, marks, i.to_u32(), [])
+        if answer == hunter.check.YES { sure.push(i.to_u32()) } else if answer == hunter.check.MAYBE { maybe.push(i.to_u32()) }
     }
-    hits
+    (sure, maybe)
 }
 
-/// Search the joined name buffer for a word all matches contain, and test only the entries it lands in.
-fn sweep(ix: hunter.index.Index, ops: Vec<hunter.query.Op>, marks: hunter.marks.Marks, word: str, from: u64, last: u64, mut hits: Vec<u32>) {
+/// Search the joined name buffer for a word all matches contain. Returns the entries it lands in, in order,
+/// and all those with accents in their name: their plain form isn't in that buffer.
+fn sweep(ix: hunter.index.Index, word: str, from: u64, last: u64) -> Vec<u32> {
+    let out = Vec<u32>.new()
+    let accent = ix.accent_from(from.to_u32())
     let names = ix.folded.view_of()
     let needle: [u8] = word
-    let check = Checker.of(ops)
     let end = ix.starts[last]
     let at = ix.starts[from]
     let i = from
@@ -146,9 +111,18 @@ fn sweep(ix: hunter.index.Index, ops: Vec<hunter.query.Op>, marks: hunter.marks.
             at = hit + 1
             continue
         }
-        if check.passes(ix, ops, marks, i.to_u32()) { hits.push(i.to_u32()) }
+        while accent < ix.accented.len() && ix.accented[accent].to_u64() <= i {
+            if ix.accented[accent].to_u64() < i { out.push(ix.accented[accent]) }
+            accent = accent + 1
+        }
+        out.push(i.to_u32())
         at = next
     }
+    while accent < ix.accented.len() && ix.accented[accent].to_u64() < last {
+        out.push(ix.accented[accent])
+        accent = accent + 1
+    }
+    out
 }
 
 fn record(id: u64, parent: u64, dir: bool, name: str) -> hunter.usn.Record {
@@ -173,9 +147,9 @@ fn bench_nested() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoErr
     let ix = nested()
     std.sys.Stdio.write_out("nested tree: ${ix.len()} items\n")?
     for text in ["p", "photo 4", "\\folder 77\\", "\\folder 12\\ *.jpg", "c:\\folder 1\\ 9", "folder: 499"] {
-        let ops = hunter.query.parse(text)?
+        let q = hunter.query.parse(text)?
         let start = std.perf.now_ns()
-        let hits = find(ix, ops)
+        let hits = find(ix, q)
         let found = std.perf.now_ns()
         let shown = hunter.panel.best(ix, hits, text, 7).len()
         let ranked = std.perf.now_ns()
@@ -189,16 +163,21 @@ fn bench_nested() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoErr
 }
 
 /// The same search with no shortcuts: every entry's full path is built and tested. Slow, and the standard `find` is held to.
-fn find_plainly(ix: hunter.index.Index, ops: Vec<hunter.query.Op>) -> Vec<u32> {
+pub fn find_plainly(ix: hunter.index.Index, q: hunter.query.Query) -> Vec<u32> {
     let hits = Vec<u32>.new()
-    let stack = Vec<bool>.new()
-    let marks = hunter.marks.plainly(ix, ops)
+    let marks = hunter.marks.plainly(ix, q)
+    // Path terms the slow way: against the path itself, not folder by folder.
+    let plain = hunter.query.Query { most: q.most }
+    for op in q.ops {
+        plain.ops.push(match op {
+            .Text { needle, path: true } => hunter.query.Op.Find { needle: needle.clone(), how: hunter.query.How { path: true } },
+            other => other.clone(),
+        })
+    }
     for i in 0..ix.len() {
         let id = i.to_u32()
-        if !ix.is_live(id) { continue }
-        let path = hunter.fold.text(ix.path(id))
-        let facts = marks.onto(hunter.query.Facts { size: ix.size(id), dir: ix.is_dir(id), modified: ix.modified(id) }, id)
-        if hunter.query.matches(ops, ix.folded_name(id), ix.raw_name(id), path, facts, mut stack) { hits.push(id) }
+        let c = hunter.check.Checker.of(plain, ix, id)
+        if c.check(ix, plain, marks, id, []) == hunter.check.YES { hits.push(id) }
     }
     hits
 }
@@ -216,7 +195,7 @@ pub fn time_searches(ix: hunter.index.Index, queries: Vec<str>) -> u8 needs { st
         for _ in 0..15u64 {
             for q in 0..queries.len() {
                 let start = std.perf.now_ns()
-                let hits = find(ix, hunter.query.read(queries[q])?)
+                let hits = find(ix, hunter.query.read(queries[q], hunter.query.Habits {})?)
                 let _ = hunter.panel.best(ix, hits, queries[q], 7).len().black_box()
                 times[q].push((std.perf.now_ns() - start) / 1000)
                 counts[q] = hits.len()
@@ -229,7 +208,7 @@ pub fn time_searches(ix: hunter.index.Index, queries: Vec<str>) -> u8 needs { st
         }
         let wrong: u64 = 0
         for text in queries {
-            let ops = hunter.query.read(text)?
+            let ops = hunter.query.read(text, hunter.query.Habits {})?
             if find(ix, ops) != find_plainly(ix, ops) {
                 wrong = wrong + 1
                 std.sys.Stdio.write_out("WRONG RESULTS for $text\n")?
@@ -326,9 +305,9 @@ test "empty folders and repeats look past the other terms and combine with them"
     let one = ix.add("Plan.txt", a, false)
     let two = ix.add("plan.TXT", b, false)
     let big = ix.add("big.bin", b, false)
-    ix.set_facts(one, 10, 0)
-    ix.set_facts(two, 20, 0)
-    ix.set_facts(big, 10, 0)
+    ix.set_facts(one, hunter.index.Facts { size: 10 })
+    ix.set_facts(two, hunter.index.Facts { size: 20 })
+    ix.set_facts(big, hunter.index.Facts { size: 10 })
     let cases: Vec<(str, Vec<u32>)> = [
         ("empty:", [void]),
         ("empty:voi", [void]),
@@ -341,6 +320,12 @@ test "empty folders and repeats look past the other terms and combine with them"
         ("dupe: sizedupe:", [one]),
         ("file: !dupe:", [big]),
         ("empty: | dupe:plan", [void, one, two]),
+        ("child:big.*", [b]),
+        ("child:void | root:", [root, a]),
+        ("child:plan childcount:2", [a, b]),
+        ("childfoldercount:1 !root:", [a]),
+        ("parents:2", [void, one, two, big]),
+        ("fsi:0 size:20", [two]),
     ]
     for (text, want) in cases {
         let ops = hunter.query.parse(text)?
@@ -360,15 +345,7 @@ test "folder searches see every item's real path, in any order" {
     for i in 0..600u64 { let _ = ix.add("n$i.txt", if i % 3 == 0 { a } else { b }, false) }
     for text in ["c:\\music\\", "\\work\\n5", "c:\\n", "\\music\\*9.txt", "c:\\", "k\\n1 !\\music", "\\work | c:\\music\\n3", "\\", "\\music *9.txt", "\\music\\ ext:txt !n1", "\\n30", "usic\\n3", "\\zzz"] {
         let ops = hunter.query.parse(text)?
-        let want = Vec<u32>.new()
-        let stack = Vec<bool>.new()
-        for i in 0..ix.len() {
-            let id = i.to_u32()
-            let path = hunter.fold.text(ix.path(id))
-            let facts = hunter.query.Facts { dir: ix.is_dir(id) }
-            if hunter.query.matches(ops, ix.folded_name(id), ix.raw_name(id), path, facts, mut stack) { want.push(id) }
-        }
-        provide { std.tasks.PoolTasks } { assert find(ix, ops) == want }
+        provide { std.tasks.PoolTasks } { assert find(ix, ops) == find_plainly(ix, ops) }
     }
 }
 
@@ -381,9 +358,9 @@ test "a word split across two neighbouring names is not a match" {
     let gone = ix.add("abc", root, false)
     ix.remove(gone)
     // Call the sweep directly: a sample this small may choose the per-name check instead.
-    let swept = Vec<u32>.new()
-    sweep(ix, hunter.query.parse("abc")?, hunter.marks.Marks {}, "abc", 0, ix.len(), mut swept)
-    assert swept == [real]
+    assert sweep(ix, "abc", 0, ix.len()) == [real, gone]
+    let noel = ix.add("No\u{eb}l", root, false)
+    assert sweep(ix, "abc", 0, ix.len()) == [real, gone, noel] && sweep(ix, "no", 0, ix.len()) == [noel]
     provide { std.tasks.PoolTasks } {
         assert find(ix, hunter.query.parse("abc")?) == [real]
         assert find(ix, hunter.query.parse("ab !c")?).len() == 1
@@ -394,13 +371,13 @@ test "a word split across two neighbouring names is not a match" {
 test "sweeping and checking every name agree" {
     let ix = hunter.index.Index.new()
     let root = ix.add("C:", hunter.index.NO_PARENT, true)
-    for i in 0..40000u64 { let _ = ix.add("item $i.txt", root, i % 7 == 0) }
-    for text in ["item 777", "777 file:", "77 !5", "item 39999", "nothing"] {
+    for i in 0..40000u64 { let _ = ix.add(if i % 50 == 0 { "\u{ee}tem $i.txt" } else { "item $i.txt" }, root, i % 7 == 0) }
+    for text in ["item 777", "777 file:", "77 !5", "item 39999", "nothing", "diacritics:item 77", "\u{ee}tem 7750", "content:x 777"] {
         let ops = hunter.query.parse(text)?
         let plain = Vec<u32>.new()
         let from: u64 = 0
         while from < ix.len() {
-            for id in find_chunk(ix, ops, hunter.marks.Marks {}, .None, from) { plain.push(id) }
+            for id in find_chunk(ix, ops, hunter.marks.Marks {}, .None, from).0 { plain.push(id) }
             from = from + CHUNK
         }
         provide { std.tasks.PoolTasks } { assert find(ix, ops) == plain }

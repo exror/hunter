@@ -3,6 +3,21 @@ namespace hunter.index
 /// Parent id of a volume or scan root.
 pub const NO_PARENT: u32 = 0xffff_ffff
 
+/// What Windows says about a file or folder. Times are in nanoseconds since 1970; 0 means unknown.
+@derive(Copy, Eq)
+pub struct Facts {
+    size: u64 = 0
+    modified: i64 = 0
+    created: i64 = 0
+    accessed: i64 = 0
+    /// Windows' own attribute bits.
+    attributes: u32 = 0
+}
+
+/// How often something was opened from Hunter, and when last.
+@derive(Copy, Eq)
+pub struct Run { count: u64, last: i64 }
+
 /// Files and folders as parallel columns. Names share one buffer; paths are rebuilt from parent links.
 pub struct Index {
     names: Vec<u8> = []
@@ -15,6 +30,15 @@ pub struct Index {
     unlisted: Vec<bool> = []
     sizes: Vec<u64> = []
     times: Vec<i64> = []
+    created: Vec<i64> = []
+    accessed: Vec<i64> = []
+    attributes: Vec<u32> = []
+    /// Entries whose name has accents, in order, and their lowercase names without them.
+    accented: Vec<u32> = []
+    plain: Vec<str> = []
+    /// What was opened from Hunter, and what changed while it ran. Kept by path elsewhere; see `hunter.recent`.
+    runs: Map<u32, Run> = Map<u32, Run>.new()
+    changed: Map<u32, i64> = Map<u32, i64>.new()
     /// Folders that couldn't be read, so whatever they hold is missing here.
     skipped: u64 = 0
     /// When the scan began, in nanoseconds since 1970. Changes after this may not be in it.
@@ -50,8 +74,32 @@ pub fn Index.add(mut ix: Index, name: str, parent: u32, dir: bool) -> u32 {
     ix.unlisted.push(false)
     ix.sizes.push(0)
     ix.times.push(0)
+    ix.created.push(0)
+    ix.accessed.push(0)
+    ix.attributes.push(0)
+    ix.note_accents(id, lower)
     if parent == NO_PARENT { ix.roots.push(id) }
     id
+}
+
+/// Remember the plain form of the newest entry's name, if it has accents.
+fn Index.note_accents(mut ix: Index, id: u32, lower: [u8]) {
+    if std.bytes.find_non_ascii(lower, 0, lower.len) == lower.len { return }
+    let bare = Vec<u8>.with_capacity(lower.len)
+    if !hunter.accents.strip(lower, mut bare) { return }
+    ix.accented.push(id)
+    ix.plain.push(std.text.from_utf8_lossy(bare.view_of()))
+}
+
+/// Place of the first entry in `accented` that isn't before `id`.
+pub fn Index.accent_from(ix: Index, id: u32) -> u64 {
+    let low: u64 = 0
+    let high = ix.accented.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if ix.accented[mid] < id { low = mid + 1 } else { high = mid }
+    }
+    low
 }
 
 /// Add everything in another index to the end of this one.
@@ -71,6 +119,13 @@ pub fn Index.append(mut ix: Index, more: Index) {
     ix.unlisted.append_copy(more.unlisted)
     ix.sizes.append_copy(more.sizes)
     ix.times.append_copy(more.times)
+    ix.created.append_copy(more.created)
+    ix.accessed.append_copy(more.accessed)
+    ix.attributes.append_copy(more.attributes)
+    for i in 0..more.accented.len() {
+        ix.accented.push(more.accented[i] + ids)
+        ix.plain.push(more.plain[i].clone())
+    }
     ix.skipped = ix.skipped + more.skipped
 }
 
@@ -78,7 +133,10 @@ pub fn Index.append(mut ix: Index, more: Index) {
 pub fn Index.copy_root(ix: Index, root: str, mut out: Index) {
     // The new id of every entry; NO_PARENT when it isn't copied. Folders come before their contents.
     let ids = Vec<u32>.with_capacity(ix.len())
+    let accent: u64 = 0
     for i in 0..ix.len() {
+        let accented = accent < ix.accented.len() && ix.accented[accent].to_u64() == i
+        if accented { accent = accent + 1 }
         let parent = ix.parents[i]
         let to = if parent == NO_PARENT { NO_PARENT } else { ids[parent.to_u64()] }
         let keep = ix.live[i] && if parent == NO_PARENT { ix.name(i.to_u32()) == root } else { to != NO_PARENT }
@@ -97,6 +155,13 @@ pub fn Index.copy_root(ix: Index, root: str, mut out: Index) {
         out.unlisted.push(ix.unlisted[i])
         out.sizes.push(ix.sizes[i])
         out.times.push(ix.times[i])
+        out.created.push(ix.created[i])
+        out.accessed.push(ix.accessed[i])
+        out.attributes.push(ix.attributes[i])
+        if accented {
+            out.accented.push(id)
+            out.plain.push(ix.plain[accent - 1].clone())
+        }
         if to == NO_PARENT { out.roots.push(id) }
     }
 }
@@ -111,6 +176,23 @@ pub fn Index.rename(mut ix: Index, id: u32, name: str) {
     ix.names = spliced(ix.names.view_of(), from, to, raw)
     ix.folded = spliced(ix.folded.view_of(), from, to, lower)
     for at in (i + 1)..ix.starts.len() { ix.starts[at] = ix.starts[at] - to + from + raw.len }
+
+    let at = ix.accent_from(id)
+    if at < ix.accented.len() && ix.accented[at] == id {
+        let _ = try ix.accented.remove(at)
+        let _ = try ix.plain.remove(at)
+    }
+    let before = ix.accented.len()
+    ix.note_accents(id, lower)
+    // It was added at the end; its place is among the others.
+    if ix.accented.len() > before {
+        let back = before
+        while back > at {
+            ix.accented.swap(back, back - 1)
+            ix.plain.swap(back, back - 1)
+            back = back - 1
+        }
+    }
 }
 
 fn spliced(all: [u8], from: u64, to: u64, part: [u8]) -> Vec<u8> {
@@ -158,10 +240,18 @@ pub fn Index.is_live(ix: Index, id: u32) -> bool { ix.live[id.to_u64()] }
 
 pub fn Index.parent(ix: Index, id: u32) -> u32 { ix.parents[id.to_u64()] }
 
-/// Record size in bytes and modified time in nanoseconds since 1970; 0 means unknown.
-pub fn Index.set_facts(mut ix: Index, id: u32, size: u64, modified: i64) {
-    ix.sizes[id.to_u64()] = size
-    ix.times[id.to_u64()] = modified
+pub fn Index.set_facts(mut ix: Index, id: u32, facts: Facts) {
+    let i = id.to_u64()
+    ix.sizes[i] = facts.size
+    ix.times[i] = facts.modified
+    ix.created[i] = facts.created
+    ix.accessed[i] = facts.accessed
+    ix.attributes[i] = facts.attributes
+}
+
+pub fn Index.facts(ix: Index, id: u32) -> Facts {
+    let i = id.to_u64()
+    Facts { size: ix.sizes[i], modified: ix.times[i], created: ix.created[i], accessed: ix.accessed[i], attributes: ix.attributes[i] }
 }
 
 pub fn Index.size(ix: Index, id: u32) -> u64 { ix.sizes[id.to_u64()] }
@@ -257,6 +347,12 @@ test "a renamed folder keeps its place and contents" {
         assert ix.path(file) == "C:\\$name\\Plan.txt" && ix.name(last) == "z" && ix.name(root) == "C:\\"
     }
     assert ix.search(["\u{e9}t\u{e9}"]) == [docs]
+    let late = ix.add("no\u{eb}l", root, false)
+    assert ix.accented == [docs, late] && ix.plain == ["ete", "noel"]
+    ix.rename(last, "\u{f1}")
+    assert ix.accented == [docs, last, late] && ix.plain == ["ete", "n", "noel"]
+    ix.rename(docs, "ete")
+    assert ix.accented == [last, late]
 }
 
 test "roots can be joined and taken apart again" {
@@ -264,7 +360,7 @@ test "roots can be joined and taken apart again" {
     let root = c.add("C:\\", NO_PARENT, true)
     let docs = c.add("Docs", root, true)
     let plan = c.add("Plan.txt", docs, false)
-    c.set_facts(plan, 7, 9)
+    c.set_facts(plan, Facts { size: 7, modified: 9, created: 5, accessed: 6, attributes: 0x20 })
     c.mark_unlisted(docs)
     let gone = c.add("old", root, true)
     let _ = c.add("inside.txt", gone, false)
@@ -272,19 +368,25 @@ test "roots can be joined and taken apart again" {
     let nas = Index.new()
     let share = nas.add("\\\\nas\\music", NO_PARENT, true)
     let _ = nas.add("Song.mp3", share, false)
+    let _ = nas.add("\u{c9}t\u{e9}.mp3", share, false)
 
     let both = Index.new()
     both.append(nas)
     both.append(c)
-    assert both.roots == [0, 2]
-    assert both.path(1) == "\\\\nas\\music\\Song.mp3" && both.path(4) == "C:\\Docs\\Plan.txt"
-    assert both.size(4) == 7 && both.unlisted[3]
+    assert both.roots == [0, 3]
+    assert both.path(1) == "\\\\nas\\music\\Song.mp3" && both.path(5) == "C:\\Docs\\Plan.txt"
+    assert both.facts(5) == c.facts(plan) && both.unlisted[4]
+    assert both.accented == [2] && both.plain == ["ete.mp3"]
+    let again = Index.new()
+    both.copy_root("C:\\", mut again)
+    both.copy_root("\\\\nas\\music", mut again)
+    assert again.accented == [5] && again.name(5) == "\u{c9}t\u{e9}.mp3"
 
     let out = Index.new()
     both.copy_root("C:\\", mut out)
     // Deleted entries are left behind.
     assert out.len() == 3 && out.roots == [0]
-    assert out.path(2) == "C:\\Docs\\Plan.txt" && out.size(2) == 7 && out.modified(2) == 9 && out.unlisted[1]
+    assert out.path(2) == "C:\\Docs\\Plan.txt" && out.facts(2) == c.facts(plan) && out.unlisted[1]
     assert out.search(["plan"]) == [2]
     both.copy_root("D:\\", mut out)
     assert out.len() == 3

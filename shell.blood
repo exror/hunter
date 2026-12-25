@@ -56,6 +56,65 @@ pub fn draw_in_software() needs { Drawing } {
     let _ = Drawing.set_variable(name, value)
 }
 
+pub extern service Country {
+    fn detail(country: u64, what: u32, mut out: WideText, room: i32) -> i32 = "GetLocaleInfoEx";
+    fn known_folder(name: WideText, mut out: WideText, room: u32) -> u32 = "hunter_known_folder";
+}
+
+const SHORT_DATE: u32 = 0x1f
+const FIRST_DAY_OF_WEEK: u32 = 0x100c
+
+fn country_detail(what: u32) -> str needs { Country } {
+    let .Some(out) = wide("") else { return "" }
+    let len = Country.detail(0, what, mut out, 256)
+    if len < 2 { "" } else { std.utf16.utf16_to_utf8_lossy(out.units[0..(len - 1).to_u64()]) }
+}
+
+/// How dates are written here, and which day starts the week.
+pub fn calendar() -> hunter.when.Now needs { Country } {
+    let first = country_detail(FIRST_DAY_OF_WEEK)
+    // Windows counts from Monday.
+    let digit = std.num.parse_i64(first) ?? 6
+    hunter.when.Now { order: order_of(country_detail(SHORT_DATE)), week_starts: (digit + 1) % 7 }
+}
+
+/// "d/M/yyyy" and the like: whichever of the three comes first decides.
+fn order_of(pattern: str) -> hunter.when.Order {
+    for c in pattern.chars() {
+        if c == 121 { return .YearFirst }
+        if c == 77 { return .MonthFirst }
+        if c == 100 { return .DayFirst }
+    }
+    .MonthFirst
+}
+
+/// Names that `shell:` takes in Explorer's address bar.
+const FOLDERS: [str; 34] = [
+    "Desktop", "Downloads", "Personal", "My Pictures", "My Music", "My Video", "Profile", "AppData", "Local AppData", "LocalAppDataLow", "Start Menu", "Programs", "Startup", "SendTo", "Recent",
+    "Templates", "Favorites", "Contacts", "Links", "SavedGames", "Searches", "Cache", "Cookies", "History", "Fonts", "Windows", "System", "ProgramFiles", "ProgramFilesX86", "Common AppData", "Common Desktop",
+    "Common Documents", "Common Start Menu", "Public",
+]
+
+/// Where Windows' own folders are. They can be anywhere: Documents is often moved to another drive or into the cloud.
+pub fn known_folders() -> Vec<(str, str)> needs { Country } {
+    let out = Vec<(str, str)>.new()
+    for name in FOLDERS {
+        let .Some(wanted) = wide(name) else { continue }
+        let .Some(path) = wide("") else { continue }
+        let len = Country.known_folder(wanted, mut path, 2048)
+        if len == 0 { continue }
+        let place = std.utf16.utf16_to_utf8_lossy(path.units[0..len.to_u64()])
+        out.push((name.replace(" ", ""), place.clone()))
+        if name == "Personal" { out.push(("Documents", place)) }
+        else if name.starts_with("My ") { out.push((if name == "My Video" { "Videos" } else { name[3..name.len()].clone() }, place)) }
+    }
+    out
+}
+
+test "the country's date pattern decides which number is the day" {
+    assert order_of("d. M. yyyy") == .DayFirst && order_of("M/d/yyyy") == .MonthFirst && order_of("yyyy-MM-dd") == .YearFirst && order_of("") == .MonthFirst
+}
+
 const CORNER_PREFERENCE: u32 = 33
 const ROUND: u32 = 2
 

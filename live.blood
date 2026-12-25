@@ -63,13 +63,13 @@ fn put(mut ix: hunter.index.Index, parent: u32, known: Option<u32>, asked: str, 
     }
     if entry is .Some(id) {
         if ix.is_dir(id) == found.dir && !(reread && found.enters) {
-            ix.set_facts(id, found.size, found.modified)
+            ix.set_facts(id, found.facts)
             return
         }
         ix.remove_tree(id)
     }
     let id = ix.add(found.name, parent, found.dir)
-    ix.set_facts(id, found.size, found.modified)
+    ix.set_facts(id, found.facts)
     if found.enters { hunter.scan.fill(mut ix, id, rules) } else if found.dir { ix.mark_unlisted(id) }
 }
 

@@ -7,14 +7,14 @@ fn complain(text: str) needs { std.sys.Stdio } {
 }
 
 /// Print every match below a folder. Exit codes: 0 done, 1 unreadable folder or output, 2 unfinished query.
-fn print_matches(root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hunter.scan.Files, hunter.inside.Reader } {
+fn print_matches(root: str, query: str, habits: hunter.query.Habits) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hunter.scan.Files, hunter.inside.Reader } {
     try {
-        let ops = hunter.query.read(query)?
+        let q = hunter.query.read(query, habits)?
         // The scan skips folders it can't read, so check the starting folder here.
         for part in root.split("|") { let _ = std.sys.Fs.list(part)? }
         let ix = hunter.scan.folder(root, hunter.rules.Rules {})
         let out = std.bytes.Bytes.new()
-        for id in all_hits(ix, ops) {
+        for id in all_hits(ix, move q) {
             out.push_str(ix.path(id))
             out.push_str("\n")
         }
@@ -22,8 +22,8 @@ fn print_matches(root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs,
         if ix.skipped > 0 { complain("hunter: ${ix.gap_text()}, so results may be incomplete\n") }
         0
     } catch {
-        hunter.query.Unfinished { .. } => {
-            refuse(query)
+        hunter.query.Unfinished { why, .. } => {
+            refuse(why)
             2
         },
         std.sys.IoError { .. } => {
@@ -33,20 +33,21 @@ fn print_matches(root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs,
     }
 }
 
-fn refuse(query: str) needs { std.sys.Stdio } {
-    complain(if hunter.query.mixes_content(query) { "hunter: content: can't be combined with | or !\n" } else { "hunter: that search isn't finished\n" })
-}
+fn refuse(why: str) needs { std.sys.Stdio } { complain(if why.is_empty() { "hunter: that search isn't finished\n" } else { "hunter: $why\n" }) }
 
 /// Every match, reading the files themselves when the search asks for it. Says so when some couldn't be read.
-fn all_hits(ix: hunter.index.Index, ops: Vec<hunter.query.Op>) -> Vec<u32> needs { std.sys.Stdio, std.tasks.Tasks, hunter.inside.Reader } {
-    let named = hunter.catalog.find(ix, ops)
-    let words = hunter.query.contents(ops)
-    if words.is_empty() { return named }
-    let job = hunter.inside.Job.over(words, named)
-    let hits = Vec<u32>.new()
-    while job.running() { hits.append_copy(job.run(ix)) }
-    let gap = job.gap_text()
-    if !gap.is_empty() { complain("hunter: results may be incomplete$gap\n") }
+fn all_hits(ix: hunter.index.Index, move q: hunter.query.Query) -> Vec<u32> needs { std.sys.Stdio, std.tasks.Tasks, hunter.inside.Reader } {
+    let found = hunter.catalog.search(ix, q)
+    let most = q.most
+    let hunter.catalog.Found { sure: hits, maybe, marks } = move found
+    if !maybe.is_empty() {
+        let job = hunter.inside.Job.over(move q, move marks, maybe)
+        while job.running() { hits.append_copy(job.run(ix)) }
+        let gap = job.gap_text()
+        if !gap.is_empty() { complain("hunter: results may be incomplete$gap\n") }
+        hits.sort()
+    }
+    if most > 0 { hits.truncate(std.num.min(most, hits.len())) }
     hits
 }
 
@@ -62,16 +63,16 @@ test "exported lines keep commas inside the path and leave folder sizes blank" {
 }
 
 /// Save every match as CSV. Exit codes: 0 done, 1 unreadable folder or file not written, 2 unfinished query.
-fn export_matches(file: str, root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hunter.scan.Files, hunter.inside.Reader } {
+fn export_matches(file: str, root: str, query: str, habits: hunter.query.Habits) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hunter.scan.Files, hunter.inside.Reader } {
     try {
-        let ops = hunter.query.read(query)?
+        let q = hunter.query.read(query, habits)?
         if std.sys.Fs.exists(file)? {
             complain("hunter: that file already exists, so nothing was written\n")
             return 1
         }
         for part in root.split("|") { let _ = std.sys.Fs.list(part)? }
         let ix = hunter.scan.folder(root, hunter.rules.Rules {})
-        let hits = all_hits(ix, ops)
+        let hits = all_hits(ix, move q)
         let out = std.bytes.Bytes.new()
         // The mark at the start tells Excel the file is UTF-8.
         out.push_str("\u{feff}Path,Size,Modified\r\n")
@@ -81,8 +82,8 @@ fn export_matches(file: str, root: str, query: str) -> u8 needs { std.sys.Clock,
         if ix.skipped > 0 { complain("hunter: ${ix.gap_text()}, so results may be incomplete\n") }
         0
     } catch {
-        hunter.query.Unfinished { .. } => {
-            refuse(query)
+        hunter.query.Unfinished { why, .. } => {
+            refuse(why)
             2
         },
         std.sys.IoError { .. } => {
@@ -169,6 +170,13 @@ fn set_startup(choice: str) -> u8 needs { std.sys.Process, std.sys.Stdio, hunter
     }
 }
 
+/// How a search from a terminal is read: with the user's own words, but not with other matching switched on, so scripts keep working.
+fn habits_here() -> hunter.query.Habits needs { std.sys.Env, std.sys.Fs, hunter.shell.Country } {
+    let prefs = hunter.settings.open([], [])
+    let here = hunter.query.Habits { now: hunter.shell.calendar(), folders: hunter.shell.known_folders() }
+    hunter.settings.Settings { words: prefs.now.words.clone() }.habits(here)
+}
+
 /// How Hunter was started.
 struct Launch {
     /// Drives and folders to search instead of the chosen ones, separated by `|`.
@@ -185,7 +193,7 @@ struct Launch {
 }
 
 /// Open Hunter's windows. Exit codes: 0 done, 2 bad folder or theme, 4 couldn't watch for changes.
-fn show(how: Launch) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, std.os.Libc } {
+fn show(how: Launch) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } {
     let .Some(prefs) = settings_for(how.folder) else {
         complain(BAD_ROOT)
         return 2
@@ -230,7 +238,8 @@ fn show(how: Launch) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.s
     let ix = sources.open()
     let s = hunter.window.State { ix, sources, usual: hunter.places.of_user(), prefs, theme, fixed_theme: !how.theme.is_empty(), query: how.query.clone(), searches: hunter.searches.load(hunter.searches.path()), shown: how.window, quick, greet, notice }
     s.page.base = theme
-    s.rename_places()
+    s.here = hunter.query.Habits { now: hunter.shell.calendar(), folders: hunter.shell.known_folders() }
+    let _ = s.follow_settings()
     hunter.app.run(move s, exe, claim)
 }
 
@@ -264,7 +273,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             complain(BAD_ROOT)
             return 2
         }
-        return provide { std.tasks.PoolTasks, hunter.scan.Files, hunter.inside.Reader } { export_matches(file, root, query) }
+        return provide { std.tasks.PoolTasks, hunter.scan.Files, hunter.inside.Reader, hunter.shell.Country } { export_matches(file, root, query, habits_here()) }
     }
     if command == "--follow" {
         let root = std.sys.Env.arg(1) ?? "."
@@ -281,7 +290,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             // Started by Windows at sign-in: nobody needs the console window.
             Launch { folder: std.sys.Env.arg(1) ?? "", theme: std.sys.Env.arg(2) ?? "", stay: true, console: command != "--sign-in" }
         }
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, std.os.Libc } { show(how) }
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } { show(how) }
     }
     if command == "--update-index" {
         let root = std.sys.Env.arg(1) ?? ""
@@ -304,5 +313,5 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         complain(USAGE)
         return 2
     }
-    provide { std.tasks.PoolTasks, hunter.scan.Files, hunter.inside.Reader } { print_matches(root, query) }
+    provide { std.tasks.PoolTasks, hunter.scan.Files, hunter.inside.Reader, hunter.shell.Country } { print_matches(root, query, habits_here()) }
 }

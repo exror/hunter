@@ -1,0 +1,191 @@
+/// The text in documents that are zip archives with XML inside: Word, Excel, PowerPoint, Visio, OpenDocument and EPUB.
+/// Hunter reads these itself, so it doesn't matter whether Office is installed.
+namespace hunter.packed
+
+/// Fixed-size records in a zip file.
+const TAIL: u64 = 22
+const ENTRY: u64 = 46
+const LOCAL: u64 = 30
+/// A comment of up to 65,535 bytes may follow the tail.
+const MOST_TAIL: u64 = 65557
+/// Nobody writes this much text; a damaged or hostile file might claim to.
+const MOST_TEXT: u64 = 268435456
+const MOST_ENTRIES: u64 = 67108864
+
+/// One file in the archive.
+struct Part { name: str, from: u64, packed: u64, size: u64, deflated: bool }
+
+fn number(d: [u8], at: u64, bytes: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..bytes { out = out | (d[at + i].to_u64() << (8 * i)) }
+    out
+}
+
+/// How many bytes at the end of a file can hold the archive's tail.
+pub fn tail_size(size: u64) -> u64 { std.num.min(size, MOST_TAIL) }
+
+/// Where the list of parts is, from the end of the file. `None` when it isn't a zip archive.
+pub fn list_place(end: [u8]) -> Option<(u64, u64)> {
+    if end.len < TAIL { return .None }
+    let at = end.len - TAIL
+    loop {
+        if number(end, at, 4) == 0x0605_4b50 {
+            let size = number(end, at + 12, 4)
+            return if size > MOST_ENTRIES { .None } else { .Some((number(end, at + 16, 4), size)) }
+        }
+        if at == 0 { return .None }
+        at = at - 1
+    }
+}
+
+/// The parts that hold text people wrote.
+pub fn parts(list: [u8]) -> Vec<Part> {
+    let out = Vec<Part>.new()
+    let at: u64 = 0
+    while at + ENTRY <= list.len && number(list, at, 4) == 0x0201_4b50 {
+        let name_len = number(list, at + 28, 2)
+        let next = at + ENTRY + name_len + number(list, at + 30, 2) + number(list, at + 32, 2)
+        if next > list.len { break }
+        let name = std.text.from_utf8_lossy(list[at + ENTRY..at + ENTRY + name_len])
+        let way = number(list, at + 10, 2)
+        // 0 is stored as is, 8 is deflated. The lowest flag means it has a password.
+        if (way == 0 || way == 8) && number(list, at + 8, 2) & 1 == 0 && holds_text(name) {
+            out.push(Part { name, from: number(list, at + 42, 4), packed: number(list, at + 20, 4), size: number(list, at + 24, 4), deflated: way == 8 })
+        }
+        at = next
+    }
+    out
+}
+
+fn holds_text(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if low.ends_with(".xhtml") || low.ends_with(".html") || low.ends_with(".htm") { return true }
+    if !low.ends_with(".xml") { return false }
+    if low == "content.xml" || low == "xl/sharedstrings.xml" { return true }
+    if low.starts_with("word/") {
+        for one in ["word/document", "word/header", "word/footer", "word/footnotes", "word/endnotes", "word/comments"] { if low.starts_with(one) { return true } }
+        return false
+    }
+    for one in ["xl/worksheets/", "xl/comments", "ppt/slides/", "ppt/notesslides/", "ppt/comments/", "visio/pages/"] { if low.starts_with(one) { return true } }
+    false
+}
+
+/// Bytes to read before a part's own data: its header repeats the name and may carry more.
+pub const HEAD: u64 = LOCAL
+
+/// Where a part's data starts, from its header. `None` when it's damaged.
+pub fn data_place(p: Part, head: [u8]) -> Option<u64> {
+    if head.len < LOCAL || number(head, 0, 4) != 0x0403_4b50 { return .None }
+    .Some(p.from + LOCAL + number(head, 26, 2) + number(head, 28, 2))
+}
+
+/// The text in one part. What can be unpacked of a damaged one is lost with it.
+pub fn text(p: Part, data: [u8]) -> Option<Vec<u8>> {
+    if !p.deflated { return .Some(words(data)) }
+    let xml: Option<Vec<u8>> = try std.compress.deflate.inflate(data, std.compress.deflate.Options { max_out: MOST_TEXT, size_hint: std.num.min(p.size, MOST_TEXT) })
+    let .Some(d) = move xml else { return .None }
+    .Some(words(d.view_of()))
+}
+
+/// Tags that end a piece of text. All others may stand in the middle of a word, where only its looks change.
+const BREAKS: str = " p tab br cr tc tr si c row line-break h h1 h2 h3 h4 h5 h6 div li td th dt dd title table-cell text "
+
+/// The text between the tags, with characters written out and runs of blanks as one space.
+fn words(d: [u8]) -> Vec<u8> {
+    let out = Vec<u8>.with_capacity(d.len / 4)
+    let at: u64 = 0
+    // Inside something that isn't for reading: a script, a style sheet, or an Excel cell that only points at its text.
+    let hidden = ""
+    while at < d.len {
+        if d[at] == 60 {
+            let end = std.bytes.find(d, at, d.len, ">")
+            let tag = std.text.from_utf8_lossy(d[at + 1..std.num.min(end, at + 200)])
+            let closing = tag.starts_with("/")
+            let name = name_of(tag)
+            if hidden.is_empty() {
+                let points = name == "c" && tag.contains(" t=\"s\"")
+                if !closing && !tag.ends_with("/") && (name == "script" || name == "style" || points) { hidden = name.clone() }
+            } else if closing && name == hidden { hidden = "" }
+            if name == "s" && tag.starts_with("text:") { blank(mut out, 32) } else if BREAKS.contains(" $name ") { blank(mut out, 10) }
+            at = end + 1
+            continue
+        }
+        let next = std.bytes.find(d, at, d.len, "<")
+        if hidden.is_empty() { copy(d[at..next], mut out) }
+        at = next
+    }
+    out
+}
+
+/// "w:p" out of "w:p w:rsid=..." or "/w:p".
+fn name_of(tag: str) -> str {
+    let d: [u8] = tag
+    let from: u64 = if d.len > 0 && d[0] == 47 { 1 } else { 0 }
+    let end = from
+    while end < d.len && d[end] > 32 && d[end] != 47 {
+        if d[end] == 58 { from = end + 1 }
+        end = end + 1
+    }
+    let name = tag[from..end].clone()
+    std.text.ascii_lower_str(name)
+}
+
+/// A space or line end, unless there is one already.
+fn blank(mut out: Vec<u8>, what: u8) {
+    let len = out.len()
+    if len == 0 { return }
+    if out[len - 1] == 10 { return }
+    if out[len - 1] == 32 { out[len - 1] = what } else { out.push(what) }
+}
+
+fn copy(d: [u8], mut out: Vec<u8>) {
+    let at: u64 = 0
+    while at < d.len {
+        let b = d[at]
+        if b == 38 {
+            let end = std.bytes.find(d, at, std.num.min(d.len, at + 12), ";")
+            if end < d.len && d[end] == 59 && spelled(std.text.from_utf8_lossy(d[at + 1..end])) is .Some(c) {
+                hunter.accents.put(c, mut out)
+                at = end + 1
+                continue
+            }
+        }
+        if b <= 32 { blank(mut out, 32) } else { out.push(b) }
+        at = at + 1
+    }
+}
+
+/// The character behind `&amp;`, `&#233;` or `&#xe9;`.
+fn spelled(name: str) -> Option<u32> {
+    let known: Option<u32> = match name { "amp" => .Some(38), "lt" => .Some(60), "gt" => .Some(62), "quot" => .Some(34), "apos" => .Some(39), "nbsp" => .Some(32), _ => .None }
+    if known is .Some(_) { return known }
+    if !name.starts_with("#") { return .None }
+    let d: [u8] = name
+    let hex = d.len > 1 && (d[1] == 120 || d[1] == 88)
+    let out: u32 = 0
+    let start: u64 = if hex { 2 } else { 1 }
+    for i in start..d.len {
+        let b = std.text.ascii_lower(d[i])
+        let digit = if b >= 48 && b <= 57 { b - 48 } else if hex && b >= 97 && b <= 102 { b - 87 } else { return .None }
+        out = out * if hex { 16 } else { 10 } + digit.to_u32()
+        if out > 0x10ffff { return .None }
+    }
+    if out == 0 || (out >= 0xd800 && out < 0xe000) { .None } else { .Some(out) }
+}
+
+fn read(xml: str) -> str { std.text.from_utf8_lossy(words(xml).view_of()) }
+
+test "words stay whole across formatting, and end where a paragraph or cell does" {
+    assert read("<w:p><w:r><w:t>wal</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>rus &amp; co</w:t></w:r></w:p><w:p><w:t>next</w:t><w:tab/><w:t>one</w:t></w:p>") == "walrus & co\nnext\none\n"
+    assert read("<text:p>two<text:s/>words</text:p>") == "two words\n"
+    assert read("<html><style>p { color: red }</style><p>a\r\n   b&#233;&#xE9;&nbsp;c</p>") == "a b\u{e9}\u{e9} c\n"
+    // Numbers count, but not those that say where in the list of texts a cell's own text is.
+    assert read("<row><c r=\"A1\" t=\"s\"><v>17</v></c><c r=\"B1\"><v>42</v></c></row>") == "42\n"
+    assert read("no tags & no end <broken") == "no tags & no end "
+}
+
+test "only parts with text are read, and damage is noticed" {
+    assert holds_text("word/document.xml") && holds_text("word/footer2.xml") && holds_text("xl/sharedStrings.xml") && holds_text("content.xml") && holds_text("OEBPS/Text/ch1.xhtml")
+    assert !holds_text("word/styles.xml") && !holds_text("[Content_Types].xml") && !holds_text("word/media/image1.png")
+    assert list_place("short") is .None && list_place(Vec.zeroed_u8(500).view_of()) is .None && parts("nonsense").is_empty()
+}

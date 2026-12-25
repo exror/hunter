@@ -144,7 +144,18 @@ fn enters(attributes: u32, tag: u32) -> bool {
 }
 
 /// One file or folder as it is on disk right now.
-pub struct Found { name: str, dir: bool, enters: bool, size: u64, modified: i64 }
+pub struct Found { name: str, dir: bool, enters: bool, facts: hunter.index.Facts }
+
+fn facts_in(data: FindData) -> hunter.index.Facts {
+    hunter.index.Facts {
+        // Windows leaves the size of a folder undefined.
+        size: if (data.attributes & ATTR_DIRECTORY) != 0 { 0 } else { (data.size_high.to_u64() << 32) | data.size_low.to_u64() }
+        modified: unix_ns(data.written[0], data.written[1])
+        created: unix_ns(data.created[0], data.created[1])
+        accessed: unix_ns(data.accessed[0], data.accessed[1])
+        attributes: data.attributes
+    }
+}
 
 /// `Unknown` means Windows wouldn't say, so nothing should be concluded from it.
 pub enum Look { Gone, Unknown, There { found: Found } }
@@ -152,13 +163,11 @@ pub enum Look { Gone, Unknown, There { found: Found } }
 fn found_in(data: FindData) -> Found {
     let len: u64 = 0
     while len < 260 && data.name[len] != 0 { len = len + 1 }
-    let dir = (data.attributes & ATTR_DIRECTORY) != 0
     Found {
         name: std.utf16.utf16_to_utf8_lossy(data.name[0..len])
-        dir
+        dir: (data.attributes & ATTR_DIRECTORY) != 0
         enters: enters(data.attributes, data.tag)
-        size: if dir { 0 } else { (data.size_high.to_u64() << 32) | data.size_low.to_u64() }
-        modified: unix_ns(data.written[0], data.written[1])
+        facts: facts_in(data)
     }
 }
 
@@ -252,8 +261,7 @@ pub fn fill(mut ix: hunter.index.Index, top: u32, rules: hunter.rules.Rules) nee
                     ix.mark_unlisted(dir)
                 } else {
                     let id = ix.add(name, dir, is_dir)
-                    let size: u64 = if is_dir { 0 } else { (data.size_high.to_u64() << 32) | data.size_low.to_u64() }
-                    ix.set_facts(id, size, unix_ns(data.written[0], data.written[1]))
+                    ix.set_facts(id, facts_in(data))
                     if enters(data.attributes, data.tag) { pending.push(id) } else if is_dir { ix.mark_unlisted(id) }
                 }
             }

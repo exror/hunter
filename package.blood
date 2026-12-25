@@ -1,13 +1,13 @@
 Package {
     name: "hunter"
-    version: "0.0.15"
+    version: "0.0.16"
     entry: "hunter.main"
     ffi: Ffi {
-        symbols: ["CreateFileW", "DeviceIoControl", "CloseHandle", "GetLastError", "GetLogicalDrives", "GetDriveTypeW", "FindFirstFileExW", "FindNextFileW", "FindClose", "ShellExecuteW", "GetSystemMetrics", "GetDpiForSystem", "FindWindowExW", "GetWindowThreadProcessId", "GetCurrentProcessId", "GetModuleHandleW", "LoadImageW", "SendMessageW", "SetForegroundWindow", "DwmSetWindowAttribute", "RegSetKeyValueW", "RegDeleteKeyValueW", "FreeConsole", "GetCurrentProcess", "SetPriorityClass", "OpenProcessToken", "LookupPrivilegeValueW", "AdjustTokenPrivileges", "CreateEventW", "OpenEventW", "SetEvent", "WaitForSingleObject", "GetFileAttributesW", "ReadFile", "RegGetValueW", "IsIconic", "ShowWindow", "SetEnvironmentVariableW", "hunter_tray_*", "hunter_host_*", "hunter_pick_folder", "hunter_menu_*", "hunter_rename"]
+        symbols: ["CreateFileW", "DeviceIoControl", "CloseHandle", "GetLastError", "GetLogicalDrives", "GetDriveTypeW", "FindFirstFileExW", "FindNextFileW", "FindClose", "ShellExecuteW", "GetSystemMetrics", "GetDpiForSystem", "FindWindowExW", "GetWindowThreadProcessId", "GetCurrentProcessId", "GetModuleHandleW", "LoadImageW", "SendMessageW", "SetForegroundWindow", "DwmSetWindowAttribute", "RegSetKeyValueW", "RegDeleteKeyValueW", "FreeConsole", "GetCurrentProcess", "SetPriorityClass", "OpenProcessToken", "LookupPrivilegeValueW", "AdjustTokenPrivileges", "CreateEventW", "OpenEventW", "SetEvent", "WaitForSingleObject", "GetFileAttributesW", "ReadFile", "RegGetValueW", "IsIconic", "ShowWindow", "SetEnvironmentVariableW", "hunter_tray_*", "hunter_host_*", "hunter_pick_folder", "hunter_menu_*", "hunter_rename", "GetLocaleInfoEx", "hunter_known_folder", "hunter_doc_*", "hunter_file_*"]
         windows: Link {
-            c_sources: ["native/tray.c", "native/pick.c", "native/menu.c"]
+            c_sources: ["native/tray.c", "native/pick.c", "native/menu.c", "native/read.c"]
             c_flags: ["-std=c23", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
-            libs: ["shell32", "user32", "dwmapi", "advapi32", "ole32", "uuid", "comctl32"]
+            libs: ["shell32", "user32", "dwmapi", "advapi32", "ole32", "uuid", "comctl32", "ntquery", "propsys"]
         }
     }
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "regex", source: .Blood }, Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }]

@@ -21,7 +21,7 @@ pub enum Box { None, Search, LeaveOut, Name }
 
 /// What a choice changed besides the page itself.
 @derive(Copy, Eq)
-pub enum Change { Nothing, Folders, LeftOut }
+pub enum Change { Nothing, Folders, LeftOut, Searches }
 
 /// Folders people often don't want to see, offered as buttons.
 const USUAL: [str; 5] = ["node_modules", ".git", "__pycache__", "$$Recycle.Bin", "C:\\Windows"]
@@ -53,6 +53,12 @@ pub enum Act {
     AddName
     DropName { at: u64 }
     Browse { into: Box }
+    /// Switch one of the ways to read searches on or off.
+    Way { at: u64 }
+    WordName { text: str }
+    WordSearch { text: str }
+    AddWord
+    DropWord { at: u64 }
     FullPaths
     UsualNames
     Remember
@@ -77,6 +83,8 @@ pub struct Page {
     out: str = ""
     name_folder: str = ""
     name_label: str = ""
+    word_name: str = ""
+    word_search: str = ""
     starts: bool = false
     /// The Browse button was pressed; the main loop shows the dialog.
     browse: Box = Box.None
@@ -248,23 +256,50 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> Change needs
             }
             s.page.name_folder = ""
             s.page.name_label = ""
-            s.rename_places()
+            let _ = s.follow_settings()
             keep(mut s)
         },
         Act.DropName { at } => {
             let _ = try s.prefs.now.names.remove(at)
-            s.rename_places()
+            let _ = s.follow_settings()
             keep(mut s)
         },
         Act.Browse { into } => { s.page.browse = into },
+        Act.Way { at } => {
+            s.prefs.now.flip_way(at)
+            keep(mut s)
+            return .Searches
+        },
+        Act.WordName { text } => { s.page.word_name = text },
+        Act.WordSearch { text } => { s.page.word_search = text },
+        Act.AddWord => {
+            let name = s.page.word_name.clone()
+            let search = s.page.word_search.clone()
+            try { s.prefs.now.add_word(name, search)? } catch {
+                hunter.settings.Refused { why } => {
+                    s.notice = why
+                    return .Nothing
+                },
+            }
+            s.page.word_name = ""
+            s.page.word_search = ""
+            keep(mut s)
+            return .Searches
+        },
+        Act.DropWord { at } => {
+            let _ = try s.prefs.now.words.remove(at)
+            s.kind = 0
+            keep(mut s)
+            return .Searches
+        },
         Act.FullPaths => {
             s.prefs.now.full_paths = !s.prefs.now.full_paths
-            s.rename_places()
+            let _ = s.follow_settings()
             keep(mut s)
         },
         Act.UsualNames => {
             s.prefs.now.usual_names = !s.prefs.now.usual_names
-            s.rename_places()
+            let _ = s.follow_settings()
             keep(mut s)
         },
         Act.Remember => {
@@ -539,6 +574,25 @@ fn draw_names(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: L
     }
 }
 
+const WAY_NAMES: [str; 7] = ["Match case", "Whole words", "Match path", "Match accents", "Regular expressions", "AND, OR, NOT", "( ) as groups"]
+
+fn draw_searching(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: Look) {
+    v.row("ways", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        for at in 0..WAY_NAMES.len { v.button_styled("w$at", WAY_NAMES[at], if s.prefs.now.ways.contains(at) { look.lit } else { look.button }, say(Act.Way { at })) }
+    }
+    v.text("own", "Your own search words. photos: can stand for ext:jpg;png size:>1mb, and gets a button above the results. Write $$param: where the text after the word should go.", look.quiet)
+    for at in 0..s.prefs.now.words.len() {
+        listed(mut v, look, "s$at", "${s.prefs.now.words[at].name}:", s.prefs.now.words[at].search, Act.DropWord { at })
+    }
+    v.row("add-word", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        v.field("word", "Word, such as photos", s.page.word_name, ui.FieldSpec { w: .Fixed { pt: 200.0 }, style: look.field }, { move text => say(Act.WordName { text }) })
+        v.on_key(.Enter, ui.Mods {}, say(Act.AddWord))
+        v.field("search", "What it searches for", s.page.word_search, ui.FieldSpec { style: look.field }, { move text => say(Act.WordSearch { text }) })
+        v.on_key(.Enter, ui.Mods {}, say(Act.AddWord))
+        v.button_styled("add", "Add", look.button, say(Act.AddWord))
+    }
+}
+
 fn draw_quick(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: Look) {
     if s.quick.apart {
         v.text("apart", "This window was opened on its own, so it leaves quick search as it is. Open Hunter normally to change it.", look.quiet)
@@ -590,6 +644,10 @@ pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
             v.col("out", ui.Box { gap: 12.0 }) { mut v =>
                 v.text("title", "Folders to leave out", look.title)
                 draw_left_out(s, mut v, look)
+            }
+            v.col("searching", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("title", "How searches work", look.title)
+                draw_searching(s, mut v, look)
             }
             v.col("names", ui.Box { gap: 12.0 }) { mut v =>
                 v.text("title", "How folders are shown", look.title)

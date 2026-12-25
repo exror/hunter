@@ -25,6 +25,7 @@ Click the gear in the search window, or press **Ctrl+,**. Quick search follows t
 - **Theme:** start from one of eleven themes, change any color, and save the result under a name of your own.
 - **Folders to search:** switch drives off, and add folders or network shares such as `\\server\share`.
 - **Folders to leave out:** hide every folder with some name, such as `node_modules` or `build-*`, or a single folder such as `D:\Backups`, with everything in it.
+- **How searches work:** make capitals, accents, whole words or the full path count in every search, use regular expressions, or write AND, OR, NOT and round brackets. Give long searches a word of your own: `photos:` can stand for `ext:jpg;png size:>1mb`.
 - **How folders are shown:** show full paths, or give folders your own names, so `C:\my stuff\photos` reads `my stuff\photos`. Names only change what you see: opening, copying and searching use the real path.
 - **Quick search:** turn it off, so Hunter ends when you close the window, choose other keys than Ctrl+Space, and choose whether Hunter starts when you sign in.
 - **History:** stop remembering recent searches.
@@ -67,7 +68,7 @@ hunter --start-at-sign-in off       # don't start when you sign in ("on" to star
 |---|---|
 | `march report` | names containing both words |
 | `jpg \| png` | names containing either |
-| `!draft` | names without the word |
+| `!draft` | names without the word; `!` works in front of anything below too |
 | `<a b> \| c` | groups |
 | `"two words"` | exact text |
 | `*.mp3`, `s?ng*` | wildcards, matched against the whole name |
@@ -81,14 +82,43 @@ hunter --start-at-sign-in off       # don't start when you sign in ("on" to star
 | `ww:main` | a whole word, so `UI_main.png` but not `domain.txt` |
 | `len:>100` | how long the name is |
 | `size:>10mb`, `size:1mb..5mb` | file sizes; `kb` rounds up, as Explorer does |
-| `dm:today`, `dm:7d`, `dm:lastmonth` | when it was last modified, in your local time |
+| `dm:today`, `dm:7d`, `dm:lastmonth` | when it was last modified, in your local time; `dc:` is when it was created, `da:` when it was last opened |
 | `dm:2026-12`, `dm:>=2026-12-24`, `dm:2025..2026` | exact days, months, years and ranges |
+| `dm:24/12/2026` | dates as your country writes them |
+| `attrib:h` | hidden files; `r` is read-only, `s` system, `a` archive, `c` compressed and so on |
 | `file:`, `folder:` | only files, or only folders |
 | `empty:` | folders with nothing in them |
 | `dupe:`, `sizedupe:` | items whose name, or files whose size, turns up more than once anywhere Hunter searches |
-| `ext:txt content:plan` | text inside files, in any case |
+| `ext:docx;pdf content:plan` | text inside files, including Word, Excel, PowerPoint, OpenDocument, EPUB and PDF |
+| `width:>=1920`, `dimensions:800x600`, `orientation:portrait` | sizes of pictures and video |
+| `artist:`, `album:`, `title:`, `genre:`, `comment:`, `track:` | tags of music and other files |
 | `regex:^img_\d+` | a regular expression, matched against the name |
 | `regex:"cat\|dog"` | quote patterns that contain spaces, `\|`, `<` or `>` |
+
+<details>
+<summary>Everything else you can type</summary>
+
+| Type | To find |
+|---|---|
+| `diacritics:résumé` | accents count; without it `resume` finds `résumé` too |
+| `path:`, `case:`, `ww:`, `regex:`, `diacritics:`, `wildcards:` | ways to read what follows. They combine, as in `case:path:Work`, apply to a group, as in `case:<A \| B>`, and can be switched off with `no`, as in `nocase:` |
+| `wfn:notes.txt`, `exact:` | the whole name |
+| `infolder:"C:\My Work"`, `nosubfolders:` | the same as `parent:` |
+| `child:*.jpg`, `childcount:>100`, `childfilecount:0`, `childfoldercount:` | folders by what is directly in them |
+| `parents:<3`, `root:` | how many folders deep something is, and the drives themselves |
+| `size:empty`, `tiny`, `small`, `medium`, `large`, `huge`, `gigantic` | sizes in words |
+| `dc:>dm:` | compares two dates of the same file |
+| `namepartdupe:`, `dmdupe:`, `dcdupe:`, `attribdupe:` | items that share their name without its ending, a date or their attributes |
+| `type:"text document"` | the type Explorer shows |
+| `filelist:"a.txt\|b.txt"` | any of these exact names |
+| `shell:downloads` | inside one of Windows' own folders, wherever it is |
+| `count:100` | only the first 100 results |
+| `utf8content:`, `utf16content:`, `utf16becontent:`, `ansicontent:` | text inside files in one encoding |
+| `quot:`, `lt:`, `gt:`, `amp:`, `#65:`, `#x41:` | characters that otherwise mean something |
+
+These follow Everything 1.4, so searches written for it work here.
+
+</details>
 
 ## Themes
 
@@ -99,14 +129,13 @@ Pick and edit themes in Settings. Each theme you save is a small text file in `%
 - Files added while Hunter was closed appear once its first background rescan finishes. Later changes show up within seconds.
 - Folders that need administrator rights, such as `C:\Program Files\WindowsApps`, are skipped. Hunter tells you when that happens.
 - Direct NTFS indexing is only a timing command so far, and needs an elevated terminal.
-- `content:` reads plain text, so it doesn't look inside zip, Word or PDF files. It can't be combined with `|` or `!`, and skips files that are only online, because reading them would download them. Name some file types first: reading every file on a drive is slow.
+- `content:` skips files that are only online, because reading them would download them. Older Office files, PDF, RTF and mail are read with the text filters in Windows. Name some file types first: reading every file on a drive is slow.
 - Recent searches are the last 20 you opened a result from. They stay on this computer, in `%LOCALAPPDATA%\bloodtools\Hunter\searches.txt`; clear them under **Searches**, or turn them off in Settings.
 - Drive letters mapped to a network share work, but only in the account that mapped them. A `\\server\share` path is safer.
 - `dupe:` and `sizedupe:` compare names and sizes, not contents, so check files before deleting any. `dupe: sizedupe:` finds files that have a namesake and a file of equal size, which may be two different files.
 - `empty:` leaves out folders Hunter couldn't read and links to other folders, because it doesn't know what they hold.
 - Folders you leave out in Settings are left out of the window and quick search. A search from a terminal covers everything in the folder you name.
 - You can only select one result at a time.
-- Accents count: `resume` doesn't find `résumé`.
 - Windows on x64 only. The program isn't signed, so Windows may warn before running it.
 
 ## Build it

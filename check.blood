@@ -1,0 +1,298 @@
+/// Decides whether one item fits a search. Steps that need the file itself make the answer "maybe" until it has been read.
+namespace hunter.check
+
+/// What an answer can still turn out to be, as bits.
+pub const NO: u8 = 1
+pub const YES: u8 = 2
+pub const MAYBE: u8 = 3
+
+fn known(yes: bool) -> u8 { if yes { YES } else { NO } }
+
+/// What a path term says about a whole folder.
+const NOWHERE: u8 = 0
+const INSIDE: u8 = 1
+/// Holds when the name starts with whatever follows the term's last backslash.
+const BY_NAME: u8 = 2
+
+/// Tests entries one after the other, best in order. It remembers the last folder, so neighbours in it don't repeat its work.
+pub struct Checker {
+    uses_folder: bool
+    stack: Vec<u8> = []
+    has_folder: bool = false
+    folder: u32 = 0
+    /// The folder's plain lowercase path with a trailing backslash.
+    path: Vec<u8> = []
+    /// What each step says about the folder.
+    inside: Vec<u8> = []
+    /// Folders above anything in it, and the drive or folder being searched that it belongs to.
+    depth: i64 = 0
+    root: u32 = 0
+    /// Place in the index's list of names with accents.
+    accent: u64 = 0
+    /// Room for text that has to be put together first.
+    text: str = ""
+}
+
+/// `from` is the first entry it will be asked about.
+pub fn Checker.of(q: hunter.query.Query, ix: hunter.index.Index, from: u32) -> Checker {
+    Checker { uses_folder: hunter.query.uses_folder(q), accent: ix.accent_from(from) }
+}
+
+fn after_slash(needle: [u8]) -> u64 {
+    let at = needle.len
+    while at > 0 && needle[at - 1] != 92 { at = at - 1 }
+    at
+}
+
+/// How many folders deep a root itself is: a drive is at the top, "D:\Work" is one below it.
+fn depth_of_root(name: str) -> i64 {
+    let parts: i64 = 0
+    for part in name.split("\\") { if !part.is_empty() { parts = parts + 1 } }
+    parts - 1
+}
+
+/// The folder holding a root: "D:\" for "D:\Work", nothing for a drive.
+fn above(path: str) -> str {
+    let d: [u8] = path
+    let at = d.len
+    if at > 0 && d[at - 1] == 92 { at = at - 1 }
+    while at > 0 && d[at - 1] != 92 { at = at - 1 }
+    path[0..at]
+}
+
+/// Work out everything that is the same for all entries in this folder. Names can't contain a backslash,
+/// so a path term is either inside the folder path or runs from its end into the name.
+fn Checker.enter(mut c: Checker, ix: hunter.index.Index, q: hunter.query.Query, folder: u32) {
+    c.has_folder = true
+    c.folder = folder
+    let path = hunter.query.plain(ix.path(folder))
+    c.path.clear()
+    c.path.push_bytes(path)
+    if !path.is_empty() && !path.ends_with("\\") { c.path.push(92) }
+    let steps: i64 = 1
+    c.root = folder
+    while ix.parent(c.root) != hunter.index.NO_PARENT {
+        c.root = ix.parent(c.root)
+        steps = steps + 1
+    }
+    c.depth = steps + depth_of_root(ix.name(c.root))
+    let here = c.path.view_of()
+    c.inside.clear()
+    for op in q.ops {
+        c.inside.push(match op {
+            .Text { needle, path: true } => {
+                let n: [u8] = needle
+                let cut = after_slash(n)
+                if hunter.query.contains(here, n) { INSIDE }
+                else if cut < n.len && here.len >= cut && here[here.len - cut..here.len] == n[0..cut] { BY_NAME }
+                else { NOWHERE }
+            },
+            .Parent { folder: wanted } => {
+                let n: [u8] = wanted
+                if here == n { INSIDE } else { NOWHERE }
+            },
+            _ => NOWHERE,
+        })
+    }
+}
+
+/// Letters beyond ASCII count as part of a word. An underscore doesn't: file names use it as a space.
+fn in_word(b: u8) -> bool { b >= 128 || (b >= 48 && b <= 57) || (b >= 97 && b <= 122) || (b >= 65 && b <= 90) }
+
+fn has_word(name: [u8], word: [u8], spot: hunter.query.Spot) -> bool {
+    let from: u64 = 0
+    while from + word.len <= name.len {
+        let at = std.bytes.find(name, from, name.len, word)
+        if at >= name.len { return false }
+        let end = at + word.len
+        let placed = match spot { .Anywhere => true, .Start => at == 0, .End => end == name.len, .Whole => at == 0 && end == name.len }
+        if placed && (at == 0 || !in_word(name[at - 1])) && (end == name.len || !in_word(name[end])) { return true }
+        from = at + 1
+    }
+    false
+}
+
+fn fits(text: [u8], needle: [u8], how: hunter.query.How) -> bool {
+    if how.wild { return hunter.query.glob(needle, text) }
+    if how.word { return has_word(text, needle, how.spot) }
+    match how.spot {
+        .Anywhere => hunter.query.contains(text, needle),
+        .Start => text.len >= needle.len && text[0..needle.len] == needle,
+        .End => text.len >= needle.len && text[text.len - needle.len..text.len] == needle,
+        .Whole => text == needle,
+    }
+}
+
+/// Characters as Windows counts them: those outside the common range take two.
+fn length_of(name: [u8]) -> i64 {
+    let count: i64 = 0
+    for b in name {
+        if b < 128 || b >= 192 { count = count + 1 }
+        if b >= 240 { count = count + 1 }
+    }
+    count
+}
+
+fn has_ending(name: [u8], any: Vec<str>) -> bool {
+    for one in any {
+        let e: [u8] = one
+        if e.len == 0 {
+            if std.bytes.find(name, 0, name.len, ".") == name.len { return true }
+            continue
+        }
+        // Kinds of file list many endings, so rule most out by their last letter.
+        if name.len >= e.len && name[name.len - 1] == e[e.len - 1] && name[name.len - e.len..name.len] == e { return true }
+    }
+    false
+}
+
+pub fn date(ix: hunter.index.Index, id: u32, which: hunter.query.Date) -> i64 {
+    let i = id.to_u64()
+    match which {
+        .Modified => ix.times[i],
+        .Created => ix.created[i],
+        .Accessed => ix.accessed[i],
+        .Run => match ix.runs.lookup(id) { .Some(run) => run.last, .None => 0 },
+        .Changed => ix.changed.lookup(id) ?? 0,
+    }
+}
+
+/// Whether an entry fits. `answers` holds what reading the file said about each slow step; while it is empty those are open.
+pub fn Checker.check(mut c: Checker, ix: hunter.index.Index, q: hunter.query.Query, marks: hunter.marks.Marks, id: u32, answers: Vec<u8>) -> u8 {
+    if !ix.is_live(id) { return NO }
+    let i = id.to_u64()
+    let parent = ix.parents[i]
+    let top = parent == hunter.index.NO_PARENT
+    if c.uses_folder && !top && (!c.has_folder || parent != c.folder) { c.enter(ix, q, parent) }
+    // Keep the place in the short list of names with accents next to this entry.
+    while c.accent < ix.accented.len() && ix.accented[c.accent] < id { c.accent = c.accent + 1 }
+    if c.accent > 0 && ix.accented[c.accent - 1] >= id { c.accent = ix.accent_from(id) }
+    let accented = c.accent < ix.accented.len() && ix.accented[c.accent] == id
+    let place = c.accent
+    let folded = ix.folded_name(id)
+
+    c.stack.clear()
+    for step in 0..q.ops.len() {
+        match q.ops[step] {
+            .Text { needle, path } => {
+                let n: [u8] = needle
+                let name: [u8] = if accented { ix.plain[place] } else { folded }
+                let hit = if !path { hunter.query.contains(name, n) }
+                    // The name of a root is its whole path.
+                    else if top { hunter.query.contains(name, n) }
+                    else {
+                        let cut = after_slash(n)
+                        let tail = n[cut..n.len]
+                        // Without a backslash the word may sit anywhere in the name, not only at its start.
+                        c.inside[step] == INSIDE || (cut == 0 && hunter.query.contains(name, n))
+                            || (cut > 0 && c.inside[step] == BY_NAME && name.len >= tail.len && name[0..tail.len] == tail)
+                    }
+                c.stack.push(known(hit))
+            },
+            .Find { needle, how } => {
+                let hit = if how.path {
+                    c.text = ix.path(id)
+                    if !how.case { c.text = hunter.fold.text(c.text) }
+                    if !how.accents { c.text = hunter.accents.text(c.text) }
+                    fits(c.text, needle, how)
+                } else if how.case {
+                    if how.accents || !accented { fits(ix.raw_name(id), needle, how) } else {
+                        c.text = hunter.accents.text(ix.name(id))
+                        fits(c.text, needle, how)
+                    }
+                } else if how.accents || !accented { fits(folded, needle, how) } else { fits(ix.plain[place], needle, how) }
+                c.stack.push(known(hit))
+            },
+            .Regex { matcher, path } => {
+                let hit = if path {
+                    c.text = ix.path(id)
+                    regex.is_match_bytes(matcher, c.text)
+                } else { regex.is_match_bytes(matcher, ix.raw_name(id)) }
+                c.stack.push(known(hit))
+            },
+            .Ext { any, case } => c.stack.push(known(!ix.dirs[i] && if case { has_ending(ix.raw_name(id), any) } else if accented { has_ending(ix.plain[place], any) } else { has_ending(folded, any) })),
+            .Size { low, high } => {
+                let size = ix.sizes[i].to_i64()
+                c.stack.push(known(!ix.dirs[i] && size >= low && size <= high))
+            },
+            .Length { low, high } => {
+                let count = length_of(folded)
+                c.stack.push(known(count >= low && count <= high))
+            },
+            .Depth { low, high } => {
+                let depth = if top { depth_of_root(ix.name(id)) } else { c.depth }
+                c.stack.push(known(depth >= low && depth <= high))
+            },
+            .Runs { low, high } => {
+                let count: i64 = match ix.runs.lookup(id) { .Some(run) => run.count.to_i64(), .None => 0 }
+                c.stack.push(known(count >= low && count <= high))
+            },
+            .Kind { dir } => c.stack.push(known(ix.dirs[i] == dir)),
+            // 0 means the date is unknown.
+            .When { which, low, high } => {
+                let at = date(ix, id, which)
+                c.stack.push(known(at != 0 && at >= low && at <= high))
+            },
+            .Later { a, b, same } => {
+                let first = date(ix, id, a)
+                let second = date(ix, id, b)
+                c.stack.push(known(first != 0 && second != 0 && (first > second || (same && first == second))))
+            },
+            .Attributes { all } => c.stack.push(known((ix.attributes[i] & all) == all)),
+            .Parent { folder } => c.stack.push(known(if top { above(hunter.query.plain(ix.name(id))) == folder } else { c.inside[step] == INSIDE })),
+            .Root => c.stack.push(known(top)),
+            .Source { at } => c.stack.push(known(at < ix.roots.len() && ix.roots[at] == if top { id } else { c.root })),
+            .Names { names, paths } => {
+                let hit = names.contains(if accented { ix.plain[place].clone() } else { std.text.from_utf8_lossy(folded) })
+                if !hit && paths.len() > 0 { hit = paths.contains(hunter.query.plain(ix.path(id))) }
+                c.stack.push(known(hit))
+            },
+            .Marked { at } => c.stack.push(known(marks.holds(at, id))),
+            .Slow { at } => c.stack.push(if at < answers.len() { answers[at] } else { MAYBE }),
+            .Always { yes } => c.stack.push(known(yes)),
+            .Not => {
+                let a = c.stack.pop() ?? NO
+                c.stack.push(((a & NO) << 1) | ((a & YES) >> 1))
+            },
+            .And => {
+                let b = c.stack.pop() ?? NO
+                let a = c.stack.pop() ?? NO
+                c.stack.push(((a | b) & NO) | (a & b & YES))
+            },
+            .Or => {
+                let b = c.stack.pop() ?? NO
+                let a = c.stack.pop() ?? NO
+                c.stack.push((a & b & NO) | ((a | b) & YES))
+            },
+        }
+    }
+    c.stack.pop() ?? YES
+}
+
+/// The answer for a single path, without anything around it. For tests.
+pub fn alone(q: hunter.query.Query, path: str, dir: bool, facts: hunter.index.Facts) -> bool {
+    let ix = hunter.index.Index.new()
+    let parts = path.split("\\")
+    let at = ix.add("${parts[0]}\\", hunter.index.NO_PARENT, true)
+    for i in 1..parts.len() { if !parts[i].is_empty() { at = ix.add(parts[i], at, dir || i + 1 < parts.len()) } }
+    ix.set_facts(at, facts)
+    let c = Checker.of(q, ix, at)
+    c.check(ix, q, hunter.marks.Marks {}, at, []) == YES
+}
+
+test "maybe goes through every operator" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:\\", hunter.index.NO_PARENT, true)
+    let id = ix.add("a.txt", root, false)
+    let cases: Vec<(str, u8, u8, u8)> = [
+        // Before reading, when the text is there, when it isn't.
+        ("content:x", MAYBE, YES, NO), ("!content:x", MAYBE, NO, YES), ("a content:x", MAYBE, YES, NO), ("b content:x", NO, NO, NO),
+        ("a | content:x", YES, YES, YES), ("b | content:x", MAYBE, YES, NO), ("!<b content:x>", YES, YES, YES), ("!<a content:x>", MAYBE, NO, YES),
+    ]
+    for (text, open, there, missing) in cases {
+        let q = hunter.query.parse(text)?
+        let c = Checker.of(q, ix, id)
+        assert c.check(ix, q, hunter.marks.Marks {}, id, []) == open
+        assert c.check(ix, q, hunter.marks.Marks {}, id, [YES]) == there && c.check(ix, q, hunter.marks.Marks {}, id, [NO]) == missing
+    }
+}

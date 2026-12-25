@@ -108,6 +108,11 @@ pub struct State {
     /// Set while the search looks inside files; `hits` then grows as they are read.
     job: hunter.inside.Job = hunter.inside.Job {}
     bad_query: bool = false
+    /// Why the search can't be read, when it isn't just unfinished.
+    bad_why: str = ""
+    /// How searches are read: the country's calendar and Windows' folders, and those together with Settings.
+    here: hunter.query.Habits = hunter.query.Habits {}
+    habits: hunter.query.Habits = hunter.query.Habits {}
     selected: u64 = 0
     /// The row at the top of the list.
     first: u64 = 0
@@ -129,32 +134,54 @@ pub struct State {
     fixed_theme: bool = false
 }
 
-pub fn State.rename_places(mut s: State) { s.places = hunter.places.chosen(s.usual, s.prefs.now) }
+/// Take over what Settings says about names of folders and about searching. True when searches now work differently.
+pub fn State.follow_settings(mut s: State) -> bool {
+    s.places = hunter.places.chosen(s.usual, s.prefs.now)
+    let habits = s.prefs.now.habits(s.here)
+    let changed = habits != s.habits
+    s.habits = habits
+    changed
+}
+
+/// The user's own words that work as filters: those that don't need text after them.
+fn own_filters(s: State) -> Vec<str> {
+    let out = Vec<str>.new()
+    for one in s.prefs.now.words { if !one.search.contains("$$param:") { out.push(one.name.clone()) } }
+    out
+}
+
+fn filter_term(s: State) -> str {
+    if s.kind < KIND_TERMS.len { return KIND_TERMS[s.kind].clone() }
+    let own = own_filters(s)
+    if s.kind - KIND_TERMS.len < own.len() { "${own[s.kind - KIND_TERMS.len]}:" } else { "" }
+}
 
 /// The search as typed, plus the filter button's term.
 fn full_query(s: State) -> str {
     let typed = s.query.trim()
-    if s.kind == 0 { typed.clone() } else if typed.is_empty() { KIND_TERMS[s.kind].clone() } else { "${KIND_TERMS[s.kind]} $typed" }
+    if s.kind == 0 { typed.clone() } else if typed.is_empty() { filter_term(s) } else { "${filter_term(s)} $typed" }
 }
 
 /// Rerun the search. An unfinished group or quote keeps the last results on screen.
 pub fn refresh(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
     s.stale = false
     try {
-        let ops = hunter.query.read(full_query(s))?
-        s.hits = hunter.catalog.find(s.ix, ops)
-        s.job = hunter.inside.Job {}
-        let words = hunter.query.contents(ops)
-        if !words.is_empty() {
-            s.job = hunter.inside.Job.over(words, s.hits)
-            s.hits = []
-        }
+        let q = hunter.query.read(full_query(s), s.habits)?
+        let found = hunter.catalog.search(s.ix, q)
+        let most = q.most
+        let hunter.catalog.Found { sure, maybe, marks } = move found
+        s.hits = sure
+        s.job = if q.slow.is_empty() { hunter.inside.Job {} } else { hunter.inside.Job.over(move q, move marks, maybe) }
         if s.by != .Found { s.hits = hunter.order.arrange(s.order, s.hits) }
+        if most > 0 { s.hits.truncate(std.num.min(most, s.hits.len())) }
         s.selected = 0
         s.first = 0
         s.bad_query = false
     } catch {
-        hunter.query.Unfinished { .. } => { s.bad_query = true },
+        hunter.query.Unfinished { why, .. } => {
+            s.bad_query = true
+            s.bad_why = why
+        },
     }
 }
 
@@ -266,7 +293,12 @@ fn follow_name(mut s: State, path: str, folder: str, name: str) needs { std.sys.
 /// Carry out something from the settings page.
 pub fn turn(mut s: State, move act: hunter.page.Act, exe: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives, hunter.startup.Registry } {
     let before = s.prefs.roots()
-    if hunter.page.act(mut s, move act, exe) == .Nothing { return }
+    let change = hunter.page.act(mut s, move act, exe)
+    if change == .Nothing { return }
+    if change == .Searches {
+        if s.follow_settings() { search_again(mut s) }
+        return
+    }
     refolder(mut s)
     let after = s.prefs.roots()
     for root in before { if !after.contains(root) { hunter.store.forget(root) } }
@@ -275,14 +307,20 @@ pub fn turn(mut s: State, move act: hunter.page.Act, exe: str) needs { std.sys.C
 /// Take over settings that another Hunter process changed. A theme that is being edited here stays. True when there were any.
 fn follow_prefs(mut s: State) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives } {
     if !s.prefs.changed() { return false }
-    s.rename_places()
+    let again = s.follow_settings()
     s.quick.keys = hunter.settings.SHORTCUTS[s.prefs.now.shortcut].clone()
     if !s.fixed_theme && s.theme == s.page.base && hunter.theme.load(s.prefs.now.theme, s.prefs.themes()) is .Some(t) {
         s.theme = t
         s.page.base = t
     }
     refolder(mut s)
+    if again { search_again(mut s) }
     true
+}
+
+fn search_again(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
+    let kept = (selected_path(s), hunter.panel.selected_path(s))
+    show_all_again(mut s, kept)
 }
 
 /// Once a second: take over changed settings and swap in a newer index, keeping the searches and the selected files.
@@ -444,8 +482,21 @@ fn ink(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
 
 /// Where the first plain search word sits in a name, as byte offsets. Terms with operators are skipped.
 fn match_in(name: str, query: str) -> Option<(u64, u64)> {
-    let low = hunter.fold.text(name)
-    let words = hunter.fold.text(query)
+    let words = hunter.query.plain(query)
+    // The name without accents, and where each of its bytes comes from.
+    let low = ""
+    let from = Vec<u64>.new()
+    let spot: u64 = 0
+    let one = Vec<u8>.new()
+    for c in hunter.fold.text(name).chars() {
+        one.clear()
+        hunter.accents.put(c, mut one)
+        let bare = hunter.accents.text(std.text.from_utf8_lossy(one.view_of()))
+        for _ in 0..bare.len() { from.push(spot) }
+        low.push(bare)
+        spot = spot + one.len()
+    }
+    from.push(name.len())
     for word in words.split(" ") {
         if word.is_empty() { continue }
         let plain = true
@@ -455,7 +506,7 @@ fn match_in(name: str, query: str) -> Option<(u64, u64)> {
             if b == 34 || b == 33 || b == 42 || b == 58 || b == 60 || b == 62 || b == 63 || b == 92 || b == 124 { plain = false }
         }
         if !plain { continue }
-        if (try std.text.find(low, word)) is .Ok(at) { return .Some((at, at + word.len())) }
+        if (try std.text.find(low, word)) is .Ok(at) { return .Some((from[at], from[at + word.len()])) }
     }
     .None
 }
@@ -582,6 +633,14 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
             for at in 0..KIND_NAMES.len {
                 v.button_styled("k$at", KIND_NAMES[at], if at == s.kind { chip } else { head }, Msg.Kind { at })
             }
+            // The user's own filters, as far as there is room.
+            let room = v.width() - 830.0
+            let own = own_filters(s)
+            for i in 0..own.len() {
+                room = room - 28.0 - own[i].len().to_f32() * 8.0
+                let at = KIND_NAMES.len + i
+                if room > 0.0 || at == s.kind { v.button_styled("k$at", own[i], if at == s.kind { chip } else { head }, Msg.Kind { at }) }
+            }
             v.spacer("gap", .Fill, .Hug)
             if s.shelf {
                 if !s.searches.recent.is_empty() { v.button_styled("forget", "Clear recent", head, Msg.Forget) }
@@ -632,7 +691,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
                 _ => ui.Reply.Pass,
             } })
         }
-        let status = if !s.notice.is_empty() { s.notice.clone() } else if s.ix.is_waiting() { s.sources.waiting_text() } else if s.bad_query { hunter.query.advice(s.query) } else if s.job.active() { s.job.text(s.hits.len()) } else if s.ix.skipped > 0 { "${s.hits.len()} of ${s.ix.len()} items, ${s.ix.gap_text()}${s.sources.gap_text()}" } else { "${s.hits.len()} of ${s.ix.len()} items${s.sources.gap_text()}" }
+        let status = if !s.notice.is_empty() { s.notice.clone() } else if s.ix.is_waiting() { s.sources.waiting_text() } else if s.bad_query { if s.bad_why.is_empty() { "Keep typing: that search isn't finished" } else { s.bad_why.clone() } } else if s.job.active() { s.job.text(s.hits.len()) } else if s.ix.skipped > 0 { "${s.hits.len()} of ${s.ix.len()} items, ${s.ix.gap_text()}${s.sources.gap_text()}" } else { "${s.hits.len()} of ${s.ix.len()} items${s.sources.gap_text()}" }
         v.row("foot", ui.Box { gap: 14.0 }) { mut v =>
             v.text("status", status, quiet)
             v.spacer("gap", .Fill, .Hug)
@@ -729,7 +788,8 @@ test "highlighting finds the first plain word and ignores operators" {
     assert match_in("March Report.txt", "REPORT") == .Some((6, 12))
     assert match_in("March Report.txt", "size:>1 *.txt march") == .Some((0, 5))
     assert match_in("March Report.txt", "*.txt") is .None
-    assert match_in("\u{e9}t\u{e9} plan.txt", "plan") == .Some((6, 10))
+    assert match_in("\u{e9}t\u{e9} plan.txt", "plan") == .Some((6, 10)) && match_in("\u{e9}t\u{e9} plan.txt", "ETE") == .Some((0, 5))
+    assert match_in("r\u{e9}sum\u{e9}", "m\u{e9}") == .Some((5, 8)) && match_in("re\u{301}s", "e") == .Some((1, 4))
 }
 
 test "the selected file is found again in a new index" {

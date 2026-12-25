@@ -112,17 +112,13 @@ fn search(mut s: hunter.window.State) needs { std.sys.Clock, std.tasks.Tasks } {
         return
     }
     try {
-        let ops = hunter.query.read(s.panel.query)?
-        let hits = hunter.catalog.find(s.ix, ops)
-        s.panel.job = hunter.inside.Job {}
-        let words = hunter.query.contents(ops)
-        if !words.is_empty() {
-            s.panel.job = hunter.inside.Job.over(words, hits)
-            s.panel.found = []
-            hits = []
-        }
-        s.panel.total = hits.len()
-        s.panel.best = best(s.ix, hits, s.panel.query.trim().clone(), SHOWN)
+        let q = hunter.query.read(s.panel.query, s.habits)?
+        let found = hunter.catalog.search(s.ix, q)
+        let hunter.catalog.Found { sure, maybe, marks } = move found
+        s.panel.job = if q.slow.is_empty() { hunter.inside.Job {} } else { hunter.inside.Job.over(move q, move marks, maybe) }
+        s.panel.total = sure.len()
+        s.panel.best = best(s.ix, sure, s.panel.query.trim().clone(), SHOWN)
+        s.panel.found = if s.panel.job.active() { sure } else { [] }
     } catch {
         // Half-typed: keep the last results.
         hunter.query.Unfinished { .. } => {},

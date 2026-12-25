@@ -124,9 +124,9 @@ test "each order sorts both ways and ties keep index order" {
     let one = ix.add("b.txt", z, false)
     let two = ix.add("A.txt", a, false)
     let three = ix.add("c.txt", a, false)
-    ix.set_facts(one, 10, 300)
-    ix.set_facts(two, 30, 100)
-    ix.set_facts(three, 10, 200)
+    ix.set_facts(one, hunter.index.Facts { size: 10, modified: 300 })
+    ix.set_facts(two, hunter.index.Facts { size: 30, modified: 100 })
+    ix.set_facts(three, hunter.index.Facts { size: 10, modified: 200 })
     let hits: Vec<u32> = [one, two, three]
     sort(ix, mut hits, .Name, false)
     assert hits == [two, one, three]
