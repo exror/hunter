@@ -25,6 +25,9 @@ pub fn Index.new() -> Index { Index {} }
 
 pub fn Index.len(ix: Index) -> u64 { ix.parents.len() }
 
+/// True until the first scan has been loaded: an empty result then means nothing yet.
+pub fn Index.is_waiting(ix: Index) -> bool { ix.roots.is_empty() }
+
 /// A warning to show with results, or nothing when every folder was read.
 pub fn Index.gap_text(ix: Index) -> str {
     if ix.skipped == 0 { "" } else if ix.skipped == 1 { "1 folder couldn't be read" } else { "${ix.skipped} folders couldn't be read" }

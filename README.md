@@ -19,7 +19,7 @@ hunter "C:\Program Files" ext:exe   # print matching paths
 hunter --start-at-sign-in on        # run in the background after sign-in ("off" to stop)
 ```
 
-`--background` and `--window` also take a folder to search, or several separated by `|`, as in `"D:\Work|E:\"`. Network and removable drives are searched only when you name them. The first scan of a large folder can take a while. After that, Hunter opens from a saved index in `%LOCALAPPDATA%\bloodtools\Hunter`, which holds file names, sizes and dates, never file contents.
+`--background` and `--window` also take a folder to search, or several separated by `|`, as in `"D:\Work|E:"`. Leave off a drive's final backslash: Windows misreads `\"`. Network and removable drives are searched only when you name them. The first scan can take a minute or more on large drives; Hunter opens right away and fills in when it finishes. After that, it opens from a saved index in `%LOCALAPPDATA%\bloodtools\Hunter`, which holds file names, sizes and dates, never file contents.
 
 | Key | Action |
 |---|---|

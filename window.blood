@@ -239,7 +239,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
                 v.on_click(Msg.Pick { row })
             }
         }
-        let status = if !s.notice.is_empty() { s.notice.clone() } else if s.bad_query { "Keep typing: that search isn't finished" } else if s.ix.skipped > 0 { "${s.hits.len()} of ${s.ix.len()} items, ${s.ix.gap_text()}" } else { "${s.hits.len()} of ${s.ix.len()} items" }
+        let status = if !s.notice.is_empty() { s.notice.clone() } else if s.ix.is_waiting() { "Scanning your files for the first time. Results will appear when it's done" } else if s.bad_query { "Keep typing: that search isn't finished" } else if s.ix.skipped > 0 { "${s.hits.len()} of ${s.ix.len()} items, ${s.ix.gap_text()}" } else { "${s.hits.len()} of ${s.ix.len()} items" }
         v.row("foot", ui.Box { gap: 14.0 }) { mut v =>
             v.text("status", status, quiet)
             v.spacer("gap", .Fill, .Hug)
@@ -273,7 +273,8 @@ pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move 
         }
         let now = std.perf.now_ns()
         let kept = if s.live.waiting() || s.by != .Found { selected_path(s) } else { "" }
-        let ready = s.by == .Found || now - s.applied_ns > SORTED_NS
+        // Before the first scan there is nothing to update; the changes are kept and replayed onto it.
+        let ready = !s.ix.is_waiting() && (s.by == .Found || now - s.applied_ns > SORTED_NS)
         if s.live.pump(mut w, mut s.ix, mut s.source, ready) {
             s.applied_ns = now
             show_again(mut s, if kept.is_empty() { selected_path(s) } else { kept })

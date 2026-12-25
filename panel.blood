@@ -204,6 +204,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             }
         }
         let hint = if !s.notice.is_empty() { s.notice.clone() }
+            else if s.ix.is_waiting() { "Scanning your files for the first time. Results will appear when it's done" }
             else if s.query.is_empty() && s.ix.skipped > 0 { "${s.ix.len()} items ready, ${s.ix.gap_text()}" }
             else if s.query.is_empty() { "${s.ix.len()} items ready" }
             else if s.best.is_empty() && s.ix.skipped > 0 { "Nothing found, but ${s.ix.gap_text()}" }
@@ -245,7 +246,9 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
             let _ = r.with_window(0, { mut sh => registered = sh.register_hotkey(HOTKEY, VK_SPACE, ui.Mods { cmd: true }) })
             if !registered { return 3 }
         }
-        if s.live.pump(mut w, mut s.ix, mut s.source, true) {
+        // Before the first scan there is nothing to update; the changes are kept and replayed onto it.
+        let ready = !s.ix.is_waiting()
+        if s.live.pump(mut w, mut s.ix, mut s.source, ready) {
             // Applying changes never moves an entry, so the selected one can still be named.
             let kept = selected_path(s)
             show_again(mut s, kept)

@@ -39,6 +39,29 @@ fn default_root() -> str needs { std.sys.Env, hunter.scan.Drives } {
     if drives.is_empty() { std.sys.home_dir() ?? "." } else { drives }
 }
 
+const BAD_ROOT: str = "hunter: that folder name contains a quote mark. Write drives without the final backslash, as in \"D:\\Work|E:\"\n"
+
+/// Turn `E:` into `E:\`. `None` for a stray quote: Windows reads the end of `"E:\"` as an escaped quote,
+/// so the name arrives broken and would quietly search the wrong place.
+fn clean_root(root: str) -> Option<str> {
+    if root.contains("\"") { return .None }
+    let out = ""
+    for part in root.split("|") {
+        if part.is_empty() { continue }
+        if !out.is_empty() { out.push("|") }
+        out.push(part)
+        if part.len() == 2 && part.ends_with(":") { out.push("\\") }
+    }
+    .Some(out)
+}
+
+test "drives work with or without a backslash and broken names are refused" {
+    assert clean_root("E:") == .Some("E:\\")
+    assert clean_root("D:\\Work|E:|") == .Some("D:\\Work|E:\\")
+    assert clean_root(".") == .Some(".")
+    assert clean_root("G:\" dark") is .None
+}
+
 /// Rescan a folder and replace its saved index.
 fn update_index(root: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Files } {
     let .Some(path) = hunter.store.path_for(root) else { return 2 }
@@ -56,17 +79,13 @@ fn scan_now(root: str) -> hunter.index.Index needs { std.sys.Clock, hunter.scan.
     ix
 }
 
-/// Open the saved index at once, or scan now if there is none. `Source.poll` refreshes it afterwards.
-fn open_index(root: str) -> hunter.index.Index needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Files } {
+/// Open the saved index at once. Without one, start empty: `Source.poll` scans in the background and loads the result.
+fn open_index(root: str) -> hunter.index.Index needs { std.sys.Env, std.sys.Fs, hunter.scan.Files } {
     let .Some(path) = hunter.store.path_for(root) else { return hunter.scan.folder(root) }
     let saved = hunter.store.load(path, root)
     match move saved {
         .Some(ix) => ix,
-        .None => {
-            let ix = scan_now(root)
-            let _ = hunter.store.save(path, ix)
-            ix
-        },
+        .None => hunter.index.Index.new(),
     }
 }
 
@@ -114,7 +133,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         return provide { hunter.volume.Win32 } { hunter.volume.report(drive) }
     }
     if command == "--window" {
-        let root = std.sys.Env.arg(1) ?? provide { hunter.scan.Drives } { default_root() }
+        let .Some(root) = clean_root(std.sys.Env.arg(1) ?? provide { hunter.scan.Drives } { default_root() }) else {
+            complain(BAD_ROOT)
+            return 2
+        }
         let query = std.sys.Env.arg(2) ?? ""
         let .Some(theme) = hunter.theme.load(std.sys.Env.arg(3) ?? "dark") else {
             complain("hunter: unknown theme or invalid theme file\n")
@@ -141,7 +163,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         if command == "--sign-in" {
             let _ = provide { hunter.startup.Console } { hunter.startup.Console.detach() }
         }
-        let root = std.sys.Env.arg(1) ?? provide { hunter.scan.Drives } { default_root() }
+        let .Some(root) = clean_root(std.sys.Env.arg(1) ?? provide { hunter.scan.Drives } { default_root() }) else {
+            complain(BAD_ROOT)
+            return 2
+        }
         let .Some(theme) = hunter.theme.load(std.sys.Env.arg(2) ?? "dark") else {
             complain("hunter: unknown theme or invalid theme file\n")
             return 2
@@ -153,9 +178,13 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         if code == 3 { complain("hunter: another app already uses Ctrl+Space\n") }
         return code
     }
+    let .Some(root) = clean_root(command) else {
+        complain(BAD_ROOT)
+        return 2
+    }
     let .Some(query) = std.sys.Env.arg(1) else {
         complain(USAGE)
         return 2
     }
-    provide { std.tasks.PoolTasks, hunter.scan.Files } { print_matches(command, query) }
+    provide { std.tasks.PoolTasks, hunter.scan.Files } { print_matches(root, query) }
 }
