@@ -10,6 +10,8 @@ pub enum Op {
     /// File size in bytes, both ends included.
     Size { low: u64, high: u64 }
     Kind { dir: bool }
+    /// A regular expression, matched anywhere in the name.
+    Regex { matcher: regex.Matcher }
     Not
     And
     Or
@@ -165,6 +167,8 @@ fn parse_not(src: [u8], mut p: Parser) fails { Unfinished } {
 
 fn parse_text(src: [u8], mut p: Parser) fails { Unfinished } {
     let out = Vec<u8>.new()
+    // As typed: in a regular expression `\D` and `\d` are opposites, so it can't be lowercased.
+    let raw = Vec<u8>.new()
     let wild = false
     let path = false
     let quoted = false
@@ -189,10 +193,21 @@ fn parse_text(src: [u8], mut p: Parser) fails { Unfinished } {
         if !quoted && (b == 42 || b == 63) { wild = true }
         if b == 92 { path = true }
         out.push(std.text.ascii_lower(b))
+        raw.push(b)
         p.at = p.at + 1
     }
     if quoted { fail Unfinished { at: open } }
     let text = hunter.fold.text(std.text.from_utf8_lossy(out.view_of()))
+    if !literal && text.starts_with("regex:") {
+        let pattern = std.text.from_utf8_lossy(raw.view_of()[6..raw.len()])
+        if pattern.is_empty() { fail Unfinished { at: open } }
+        let compiled = try regex.Matcher.compile("(?i)$pattern", regex.CompileOptions { budget: .Runtime })
+        match move compiled {
+            .Ok(matcher) => p.ops.push(Op.Regex { matcher }),
+            .Err(_) => fail Unfinished { at: open },
+        }
+        return
+    }
     if literal {
         p.ops.push(Op.Text { needle: text, wild, path })
     } else {
@@ -366,6 +381,7 @@ pub fn matches_in(ops: Vec<Op>, name: [u8], path: [u8], inside: [u8], facts: Fac
             },
             .Size { low, high } => stack.push(!facts.dir && facts.size >= low && facts.size <= high),
             .Kind { dir } => stack.push(facts.dir == dir),
+            .Regex { matcher } => stack.push(regex.is_match_bytes(matcher, name)),
             .Not => {
                 let a = stack.pop() ?? false
                 stack.push(!a)
@@ -411,6 +427,22 @@ test "not applies to a term or a group" {
 test "searches ignore case in every alphabet" {
     assert hit("\u{c9}T\u{c9}", "c:\\\u{e9}t\u{e9}.txt")?
     assert hit("*\u{416}\u{423}\u{41a}", "c:\\\u{436}\u{443}\u{43a}")?
+}
+
+test "regular expressions match names in any case and combine with other terms" {
+    assert hit("regex:^img_\\d+", "c:\\IMG_204.jpg")?
+    assert hit("regex:\"^IMG_\\d+\\.(jpg|png)$\"", "c:\\img_7.png")?
+    assert !hit("regex:^\\D+$", "c:\\img_7")?
+    assert hit("regex:^a.*z$ !b", "c:\\a to z")?
+    assert !hit("regex:music", "c:\\music\\song.mp3")?
+    assert hit("\"regex:x\"", "c:\\regex:x")?
+}
+
+test "half-typed regular expressions are unfinished" {
+    for bad in ["regex:", "regex:(", "regex:[a"] {
+        let failed = try { let _ = parse(bad)?; false } catch { Unfinished { .. } => true }
+        assert failed
+    }
 }
 
 test "quotes keep spaces and operators literal" {

@@ -42,6 +42,8 @@ hunter --start-at-sign-in on        # run in the background after sign-in ("off"
 | `ext:jpg;png` | file types |
 | `size:>10mb`, `size:1mb..5mb` | file sizes |
 | `file:`, `folder:` | only files, or only folders |
+| `regex:^img_\d+` | a regular expression, matched against the name |
+| `regex:"cat\|dog"` | quote patterns that contain spaces, `\|`, `<` or `>` |
 
 ## Themes
 
@@ -56,7 +58,7 @@ hunter --window "$HOME" "" themes\ember.theme
 - New files can take about 10 minutes to appear. Hunter rescans in the background instead of watching for changes.
 - Folders that need administrator rights, such as `C:\Program Files\WindowsApps`, are skipped. Hunter tells you when that happens.
 - Direct NTFS indexing is only a timing command so far, and needs an elevated terminal.
-- No regular expressions, date filters, content search, bookmarks or exports.
+- No date filters, content search, bookmarks or exports.
 - Accents count: `resume` doesn't find `résumé`.
 - Windows on x64 only. The program isn't signed, so Windows may warn before running it.
 
