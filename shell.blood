@@ -1,0 +1,111 @@
+namespace hunter.shell
+
+const MAX_UNITS: u64 = 2048
+const SHOW_NORMAL: i32 = 1
+
+/// NUL-terminated UTF-16 text for Win32.
+@repr(C)
+pub struct WideText { units: [u16; 2048] }
+
+pub extern service Shell32 {
+    fn execute(window: u64, verb: u64, file: WideText, args: WideText, folder: u64, show: i32) -> u64 = "ShellExecuteW";
+}
+
+pub extern service Desktop {
+    fn metric(index: i32) -> i32 = "GetSystemMetrics";
+    fn dpi() -> u32 = "GetDpiForSystem";
+    fn find_window(parent: u64, after: u64, class: u64, title: WideText) -> u64 = "FindWindowExW";
+    fn window_process(window: u64, mut process: u32) -> u32 = "GetWindowThreadProcessId";
+    fn this_process() -> u32 = "GetCurrentProcessId";
+    fn module(name: u64) -> u64 = "GetModuleHandleW";
+    fn load_image(module: u64, name: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW";
+    fn send(window: u64, message: u32, w: u64, l: u64) -> i64 = "SendMessageW";
+    fn set_foreground(window: u64) -> i32 = "SetForegroundWindow";
+    fn set_attribute(window: u64, attribute: u32, mut value: u32, size: u32) -> i32 = "DwmSetWindowAttribute";
+}
+
+const CORNER_PREFERENCE: u32 = 33
+const ROUND: u32 = 2
+
+/// Primary screen size in points.
+pub fn screen() -> (f32, f32) needs { Desktop } {
+    let scale = std.num.max(Desktop.dpi(), 96).to_f32() / 96.0
+    (Desktop.metric(0).to_f32() / scale, Desktop.metric(1).to_f32() / scale)
+}
+
+/// This process's window with the given title. Other apps may use the same title, so they are skipped.
+fn own_window(title: str) -> Option<u64> needs { Desktop } {
+    let .Some(name) = wide(title) else { return .None }
+    let window = Desktop.find_window(0, 0, 0, name)
+    while window != 0 {
+        let process: u32 = 0
+        let _ = Desktop.window_process(window, mut process)
+        if process == Desktop.this_process() { return .Some(window) }
+        window = Desktop.find_window(0, window, 0, name)
+    }
+    .None
+}
+
+const IMAGE_ICON: u32 = 1
+const WM_SETICON: u32 = 0x80
+
+/// Show the icon embedded in the executable on a window and its taskbar button.
+pub fn set_icon(title: str) needs { Desktop } {
+    let .Some(window) = own_window(title) else { return }
+    let module = Desktop.module(0)
+    // Metrics 11 and 49 are the large and small icon widths; WM_SETICON takes 1 for large and 0 for small.
+    for (metric, slot) in [(11i32, 1u64), (49i32, 0u64)] {
+        let edge = Desktop.metric(metric)
+        let icon = Desktop.load_image(module, 1, IMAGE_ICON, edge, edge, 0)
+        if icon != 0 { let _ = Desktop.send(window, WM_SETICON, slot, icon) }
+    }
+}
+
+/// Round a window's corners, bring it to the front and give it the keyboard.
+pub fn raise(title: str) -> bool needs { Desktop } {
+    let .Some(window) = own_window(title) else { return false }
+    let round = ROUND
+    // Windows 10 has no rounded corners and refuses this; the panel is fine square.
+    let _ = Desktop.set_attribute(window, CORNER_PREFERENCE, mut round, 4)
+    Desktop.set_foreground(window) != 0
+}
+
+/// `None` when the text doesn't fit or holds a NUL.
+pub fn wide(text: str) -> Option<WideText> {
+    let from = std.utf16.utf8_to_utf16(text)
+    if from.len() >= MAX_UNITS { return .None }
+    let units: [u16; 2048] = [0; 2048]
+    for i in 0..from.len() {
+        if from[i] == 0 { return .None }
+        units[i] = from[i]
+    }
+    .Some(WideText { units })
+}
+
+fn execute(file: str, args: str) -> bool needs { Shell32 } {
+    let .Some(f) = wide(file) else { return false }
+    let .Some(a) = wide(args) else { return false }
+    // ShellExecuteW reports success with any value above 32.
+    Shell32.execute(0, 0, f, a, 0, SHOW_NORMAL) > 32
+}
+
+/// Open a file or folder with its default app.
+pub fn open(path: str) -> bool needs { Shell32 } { execute(path, "") }
+
+fn reveal_args(path: str) -> str { "/select,\"$path\"" }
+
+/// Show an item selected in its folder.
+pub fn reveal(path: str) -> bool needs { Shell32 } { execute("explorer.exe", reveal_args(path)) }
+
+test "wide text is terminated and rejects what it can't hold" {
+    let .Some(w) = wide("a\u{1f600}") else { fail std.NotFound {} }
+    assert w.units[0] == 97 && w.units[1] == 0xd83d && w.units[2] == 0xde00 && w.units[3] == 0
+    assert wide("a\0b") is .None
+    let long = ""
+    for _ in 0..2048u64 { long.push("x") }
+    assert wide(long) is .None
+}
+
+test "revealed paths are quoted" {
+    assert reveal_args("C:\\My Files\\a, b.txt") == "/select,\"C:\\My Files\\a, b.txt\""
+}

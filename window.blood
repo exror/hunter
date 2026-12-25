@@ -1,0 +1,263 @@
+namespace hunter.window
+
+const ROW: f32 = 30.0
+/// Space taken by the search row, status row and padding.
+const CHROME: f32 = 160.0
+const SIZE_W: f32 = 84.0
+const TIME_W: f32 = 132.0
+
+pub enum Msg {
+    Typed { text: str }
+    Move { by: i64 }
+    Pick { row: u64 }
+    NextTheme
+    Open
+    Reveal
+    Sort { by: hunter.order.By }
+}
+
+pub struct State {
+    ix: hunter.index.Index
+    places: hunter.places.Places = hunter.places.Places {}
+    query: str = ""
+    hits: Vec<u32> = []
+    bad_query: bool = false
+    selected: u64 = 0
+    by: hunter.order.By = hunter.order.By.Found
+    down: bool = false
+    /// The whole index in the chosen order; empty for `Found`.
+    order: Vec<u32> = []
+    /// Shown in the status line until the next action.
+    notice: str = ""
+    theme: hunter.theme.Theme = hunter.theme.DARK
+    /// The theme Hunter was opened with; the Theme button cycles back to it.
+    own: hunter.theme.Theme = hunter.theme.DARK
+}
+
+/// Rerun the search. An unfinished group or quote keeps the last results on screen.
+fn refresh(mut s: State) needs { std.tasks.Tasks } {
+    try {
+        let ops = hunter.query.parse(s.query)?
+        s.hits = hunter.catalog.find(s.ix, ops)
+        if s.by != .Found { s.hits = hunter.order.arrange(s.order, s.hits) }
+        s.selected = 0
+        s.bad_query = false
+    } catch {
+        hunter.query.Unfinished { .. } => { s.bad_query = true },
+    }
+}
+
+/// New selection after moving `by` rows, kept inside the list.
+pub fn step(selected: u64, count: u64, by: i64) -> u64 {
+    if count == 0 { return 0 }
+    std.num.clamp(selected.to_i64() + by, 0, count.to_i64() - 1).to_u64()
+}
+
+fn next_theme(t: hunter.theme.Theme, own: hunter.theme.Theme) -> hunter.theme.Theme {
+    if t == hunter.theme.DARK { return hunter.theme.DRACULA }
+    if t == hunter.theme.DRACULA { return hunter.theme.LIGHT }
+    if t == hunter.theme.LIGHT && hunter.theme.is_custom(own) { return own }
+    hunter.theme.DARK
+}
+
+fn update(mut s: State, move msg: Msg) needs { std.tasks.Tasks, hunter.shell.Shell32 } {
+    s.notice = ""
+    match move msg {
+        Msg.Open => {
+            if s.selected < s.hits.len() && !hunter.shell.open(s.ix.path(s.hits[s.selected])) {
+                s.notice = "Windows couldn't open that item"
+            }
+        },
+        Msg.Reveal => {
+            if s.selected < s.hits.len() && !hunter.shell.reveal(s.ix.path(s.hits[s.selected])) {
+                s.notice = "Couldn't show that item in Explorer"
+            }
+        },
+        Msg.Typed { text } => {
+            s.query = text
+            refresh(mut s)
+        },
+        Msg.Move { by } => { s.selected = step(s.selected, s.hits.len(), by) },
+        Msg.Pick { row } => { s.selected = row },
+        Msg.Sort { by } => {
+            // The same header again flips direction.
+            s.down = s.by == by && !s.down
+            s.by = by
+            s.order = hunter.order.all(s.ix, s.by, s.down)
+            s.hits = hunter.order.arrange(s.order, s.hits)
+            s.selected = 0
+        },
+        Msg.NextTheme => { s.theme = next_theme(s.theme, s.own) },
+    }
+}
+
+fn ink(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
+
+/// Where the first plain search word sits in a name, as byte offsets. Terms with operators are skipped.
+fn match_in(name: str, query: str) -> Option<(u64, u64)> {
+    let low = std.text.ascii_lower_str(name)
+    let words = std.text.ascii_lower_str(query)
+    for word in words.split(" ") {
+        if word.is_empty() { continue }
+        let plain = true
+        let d: [u8] = word
+        for b in d {
+            // " ! * : < > ? \ |
+            if b == 34 || b == 33 || b == 42 || b == 58 || b == 60 || b == 62 || b == 63 || b == 92 || b == 124 { plain = false }
+        }
+        if !plain { continue }
+        if (try std.text.find(low, word)) is .Ok(at) { return .Some((at, at + word.len())) }
+    }
+    .None
+}
+
+/// A file name with the matched letters in a second style.
+pub fn marked<M>(mut v: ui.View<M>, name: str, query: str, plain: ui.StyleId, hot: ui.StyleId) {
+    if match_in(name, query) is .Some(span) {
+        // Wider than any window, so a long name is clipped by its cell instead of wrapping.
+        v.row("marked", ui.Box { w: .Fixed { pt: 6000.0 } }) { mut v =>
+            if span.0 > 0 { v.text("a", name[0..span.0], plain) }
+            v.text("b", name[span.0..span.1], hot)
+            if span.1 < name.len() { v.text("c", name[span.1..name.len()], plain) }
+        }
+    } else {
+        v.text("marked", name, plain)
+    }
+}
+
+/// A result's folder as shown on screen: shortened, or in full for the selected result.
+pub fn folder_text(places: hunter.places.Places, folder: str, selected: bool, width: f32) -> str {
+    // About 6.4 points per character at these text sizes.
+    let max = std.num.max((width / 6.4).to_i64(), 12).to_u64()
+    if selected { hunter.places.fit(folder, max) } else { hunter.places.fit(places.short(folder), max) }
+}
+
+fn heading(s: State, by: hunter.order.By, label: str) -> str {
+    if s.by != by { label.clone() } else if s.down { "$label ↓" } else { "$label ↑" }
+}
+
+/// Native title bar shade that suits the theme's background.
+pub fn chrome(t: hunter.theme.Theme) -> ui.tokens.Theme {
+    let sum = (t.background >> 16) + ((t.background >> 8) & 0xff) + (t.background & 0xff)
+    if sum > 384 { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let page = v.style(ui.Style { bg: ink(t.background), color: ink(t.text), pad: ui.Insets.all(12.0) })
+    let box_style = v.style(ui.Style { bg: ink(t.surface), color: ink(t.text), border: ink(t.border), border_w: 1.0, radius: 8.0 })
+    let chip = v.style(ui.Style { bg: ink(t.surface), color: ink(t.accent), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0) })
+    let plain = v.style(ui.Style { color: ink(t.text) })
+    let hot = v.style(ui.Style { color: ink(t.accent) })
+    let quiet = v.style(ui.Style { color: ink(t.muted) })
+    let picked = v.style(ui.Style { bg: ink(t.selection), radius: 5.0, pad: ui.Insets.xy(8.0, 3.0) })
+    let normal = v.style(ui.Style { pad: ui.Insets.xy(8.0, 3.0) })
+    let cell = v.style(ui.Style { clip_children: true })
+    let name_w = std.num.max(v.width() * 0.32, 160.0)
+    let folder_w = v.width() - name_w - SIZE_W - TIME_W - 82.0
+    let head = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), color: ink(t.muted), hover_color: ink(t.text), radius: 5.0, pad: ui.Insets.xy(8.0, 3.0) })
+    let shown = std.num.max(((v.height() - CHROME) / ROW).to_i64(), 1).to_u64()
+    let first = s.selected / shown * shown
+    let last = std.num.min(first + shown, s.hits.len())
+
+    v.key(.Down, ui.Mods {}, Msg.Move { by: 1 })
+    v.key(.Up, ui.Mods {}, Msg.Move { by: -1 })
+    v.key(.Enter, ui.Mods {}, Msg.Open)
+    // On Windows Blood's `cmd` modifier is the Ctrl key.
+    v.key(.Enter, ui.Mods { cmd: true }, Msg.Reveal)
+    v.key(.PageDown, ui.Mods {}, Msg.Move { by: shown.to_i64() })
+    v.key(.PageUp, ui.Mods {}, Msg.Move { by: -shown.to_i64() })
+
+    v.col("page", ui.Box { style: page, h: .Fill, gap: 8.0 }) { mut v =>
+        v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.field("query", "Hunt for a file or folder", s.query, ui.FieldSpec { h: .Fixed { pt: 44.0 }, font: .Some(ui.Font { size_pt: 17.0 }), style: box_style }, { move text => Msg.Typed { text } })
+            v.button_styled("theme", "Theme", chip, Msg.NextTheme)
+        }
+        v.row("heads", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+            v.col("h1", ui.Box { w: .Fixed { pt: name_w + 8.0 } }) { mut v => v.button_styled("b", heading(s, .Name, "Name"), head, Msg.Sort { by: .Name }) }
+            v.col("h2", ui.Box {}) { mut v => v.button_styled("b", heading(s, .Folder, "Folder"), head, Msg.Sort { by: .Folder }) }
+            v.col("h3", ui.Box { w: .Fixed { pt: SIZE_W } }) { mut v => v.button_styled("b", heading(s, .Size, "Size"), head, Msg.Sort { by: .Size }) }
+            v.col("h4", ui.Box { w: .Fixed { pt: TIME_W + 8.0 } }) { mut v => v.button_styled("b", heading(s, .Modified, "Modified"), head, Msg.Sort { by: .Modified }) }
+        }
+        v.col("rows", ui.Box { h: .Fill }) { mut v =>
+            for row in first..last {
+                let id = s.hits[row]
+                let style = if row == s.selected { picked } else { normal }
+                v.row("r${row - first}", ui.Box { style, h: .Fixed { pt: ROW }, gap: 14.0, align: .Center }) { mut v =>
+                    v.col("name", ui.Box { style: cell, w: .Fixed { pt: name_w } }) { mut v => marked(mut v, s.ix.name(id), s.query, plain, hot) }
+                    v.col("folder", ui.Box { style: cell }) { mut v => v.text("t", folder_text(s.places, s.ix.folder(id), row == s.selected, folder_w), quiet) }
+                    v.col("size", ui.Box { w: .Fixed { pt: SIZE_W } }) { mut v => v.text("t", if s.ix.is_dir(id) { "" } else { hunter.order.size_text(s.ix.size(id)) }, quiet) }
+                    v.col("time", ui.Box { w: .Fixed { pt: TIME_W } }) { mut v => v.text("t", hunter.order.time_text(s.ix.modified(id)), quiet) }
+                }
+                v.on_click(Msg.Pick { row })
+            }
+        }
+        let status = if !s.notice.is_empty() { s.notice.clone() } else if s.bad_query { "Keep typing: that search isn't finished" } else { "${s.hits.len()} of ${s.ix.len()} items" }
+        v.row("foot", ui.Box { gap: 14.0 }) { mut v =>
+            v.text("status", status, quiet)
+            v.spacer("gap", .Fill, .Hug)
+            v.text("keys", "Enter opens   Ctrl+Enter shows in Explorer", quiet)
+        }
+    }
+}
+
+pub fn open(move ix: hunter.index.Index, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme) -> u8 needs { ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop } {
+    let s = State { ix, places, query: query.clone(), theme, own: theme }
+    refresh(mut s)
+    let has_icon = false
+    let r = ui.app.Runner.open<u8, Msg>()
+    defer r.close()
+    while r.next(
+        mut s,
+        { s, mut sh => sh.window_with(0, "Hunter", ui.app.WindowSpec { theme: chrome(s.theme), ..ui.app.WindowSpec.standard(1080.0, 660.0) }) },
+        { _id, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut _cmds => update(mut s, move msg) }
+    ) {
+        if !has_icon && r.is_open(0) {
+            hunter.shell.set_icon("Hunter")
+            has_icon = true
+        }
+    }
+    if r.open_error_count() > 0 { 2 } else { 0 }
+}
+
+test "the theme button visits every preset and returns to a custom theme" {
+    let own = hunter.theme.Theme { accent: 0xff8800, ..hunter.theme.DARK }
+    let t = own
+    for want in [hunter.theme.DARK, hunter.theme.DRACULA, hunter.theme.LIGHT, own] {
+        t = next_theme(t, own)
+        assert t == want
+    }
+}
+
+test "highlighting finds the first plain word and ignores operators" {
+    assert match_in("March Report.txt", "REPORT") == .Some((6, 12))
+    assert match_in("March Report.txt", "size:>1 *.txt march") == .Some((0, 5))
+    assert match_in("March Report.txt", "*.txt") is .None
+    assert match_in("\u{e9}t\u{e9} plan.txt", "plan") == .Some((6, 10))
+}
+
+test "selection stays inside the list" {
+    assert step(0, 5, -1) == 0
+    assert step(3, 5, 20) == 4
+    assert step(2, 0, 1) == 0
+}
+
+test "typing searches, and an open quote keeps the last results" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    let _ = ix.add("fox.txt", root, false)
+    let s = State { ix }
+    provide { std.tasks.PoolTasks, hunter.shell.Shell32 } {
+        update(mut s, Msg.Typed { text: "fox" })
+        assert s.hits.len() == 1 && !s.bad_query
+        update(mut s, Msg.Sort { by: .Name })
+        update(mut s, Msg.Typed { text: "" })
+        assert s.ix.name(s.hits[0]) == "C:" && s.ix.name(s.hits[1]) == "fox.txt"
+        update(mut s, Msg.Sort { by: .Name })
+        assert s.ix.name(s.hits[0]) == "fox.txt"
+        update(mut s, Msg.Typed { text: "fox" })
+        update(mut s, Msg.Typed { text: "\"owl" })
+        assert s.hits.len() == 1 && s.bad_query
+    }
+}

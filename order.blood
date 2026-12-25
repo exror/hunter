@@ -1,0 +1,142 @@
+namespace hunter.order
+
+/// `Found` keeps index order and costs nothing.
+@derive(Copy, Eq)
+pub enum By { Found, Name, Folder, Size, Modified }
+
+fn by_id(a: u32, b: u32) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn by_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn by_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Position of every folder in path order, so each path is built once rather than per comparison.
+fn folder_ranks(ix: hunter.index.Index, hits: Vec<u32>) -> Map<u32, u64> {
+    let seen = Map<u32, u64>.new()
+    let rows = Vec<(str, u32)>.new()
+    for id in hits {
+        let parent = ix.parent(id)
+        if seen.lookup(parent) is .None {
+            seen.insert(parent, 0)
+            rows.push((std.text.ascii_lower_str(ix.folder(id)), parent))
+        }
+    }
+    rows.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+    let ranks = Map<u32, u64>.new()
+    for i in 0..rows.len() { ranks.insert(rows[i].1, i) }
+    ranks
+}
+
+/// Sort hits in place. Equal entries keep index order in both directions.
+pub fn sort(ix: hunter.index.Index, mut hits: Vec<u32>, by: By, down: bool) {
+    if by == .Found { return }
+    let ranks = if by == .Folder { folder_ranks(ix, hits) } else { Map<u32, u64>.new() }
+    hits.sort_by({ a, b =>
+        let first = match by {
+            .Found => std.Ordering.Equal,
+            .Name => std.bytes.cmp(ix.folded_name(a), ix.folded_name(b)),
+            .Folder => by_u64(ranks.lookup(ix.parent(a)) ?? 0, ranks.lookup(ix.parent(b)) ?? 0),
+            .Size => by_u64(ix.size(a), ix.size(b)),
+            .Modified => by_i64(ix.modified(a), ix.modified(b)),
+        }
+        match first {
+            .Equal => by_id(a, b),
+            .Less => if down { std.Ordering.Greater } else { std.Ordering.Less },
+            .Greater => if down { std.Ordering.Less } else { std.Ordering.Greater },
+        }
+    })
+}
+
+/// Every id in the index, sorted. Computed once per header click and reused by `arrange`.
+pub fn all(ix: hunter.index.Index, by: By, down: bool) -> Vec<u32> {
+    let ids = Vec<u32>.with_capacity(ix.len())
+    for i in 0..ix.len() { ids.push(i.to_u32()) }
+    sort(ix, mut ids, by, down)
+    ids
+}
+
+/// Put hits into a saved order without comparing names again.
+pub fn arrange(order: Vec<u32>, hits: Vec<u32>) -> Vec<u32> {
+    let wanted = Vec<bool>.with_capacity(order.len())
+    for _ in 0..order.len() { wanted.push(false) }
+    for id in hits { wanted[id.to_u64()] = true }
+    let out = Vec<u32>.with_capacity(hits.len())
+    for id in order {
+        if wanted[id.to_u64()] { out.push(id) }
+    }
+    out
+}
+
+/// "812 B", "4.2 KB", "1.0 GB".
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let unit: u64 = 1024
+    let names = ["KB", "MB", "GB", "TB", "PB", "EB"]
+    let at: u64 = 0
+    while at < 5 && bytes / unit >= 1024 {
+        unit = unit * 1024
+        at = at + 1
+    }
+    let whole = bytes / unit
+    let tenth = (bytes % unit) / (unit / 1024) * 10 / 1024
+    "$whole.$tenth ${names[at]}"
+}
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// UTC "YYYY-MM-DD HH:MM"; empty when unknown.
+pub fn time_text(ns: i64) -> str {
+    if ns <= 0 { return "" }
+    let minutes = ns / 60000000000
+    let days = minutes / 1440
+    // Days since 0000-03-01, in 400-year eras.
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    "$year-${two(month)}-${two(day)} ${two(minutes / 60 % 24)}:${two(minutes % 60)}"
+}
+
+test "each order sorts both ways and ties keep index order" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    let z = ix.add("zoo", root, true)
+    let a = ix.add("Alpha", root, true)
+    let one = ix.add("b.txt", z, false)
+    let two = ix.add("A.txt", a, false)
+    let three = ix.add("c.txt", a, false)
+    ix.set_facts(one, 10, 300)
+    ix.set_facts(two, 30, 100)
+    ix.set_facts(three, 10, 200)
+    let hits: Vec<u32> = [one, two, three]
+    sort(ix, mut hits, .Name, false)
+    assert hits == [two, one, three]
+    assert arrange(all(ix, .Name, false), [one, three]) == [one, three]
+    assert arrange(all(ix, .Name, true), [one, two, three]) == [three, one, two]
+    sort(ix, mut hits, .Folder, false)
+    assert hits == [two, three, one]
+    sort(ix, mut hits, .Size, true)
+    assert hits == [two, one, three]
+    sort(ix, mut hits, .Modified, false)
+    assert hits == [two, three, one]
+}
+
+test "sizes and times read naturally" {
+    assert size_text(1023) == "1023 B"
+    assert size_text(1536) == "1.5 KB"
+    assert size_text(1073741824) == "1.0 GB"
+    assert time_text(0) == ""
+    assert time_text(951782400000000000) == "2000-02-29 00:00"
+    assert time_text(1735689540000000000) == "2024-12-31 23:59"
+}

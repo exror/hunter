@@ -1,0 +1,79 @@
+namespace hunter.volume
+
+const GENERIC_READ: u32 = 0x8000_0000
+const SHARE_ALL: u32 = 7
+const OPEN_EXISTING: u32 = 3
+const INVALID_HANDLE: u64 = 0xffff_ffff_ffff_ffff
+const FSCTL_ENUM_USN_DATA: u32 = 0x900b3
+const ERROR_HANDLE_EOF: u32 = 38
+pub const ERROR_ACCESS_DENIED: u32 = 5
+
+/// A device path such as `\\.\C:`, NUL-terminated.
+@repr(C) @derive(Copy)
+pub struct DevicePath { units: [u16; 8] }
+
+pub extern service Win32 {
+    fn create_file(path: DevicePath, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn control(handle: u64, code: u32, input: [u8], mut output: [u8], mut returned: u32, overlapped: u64) -> i32 = "DeviceIoControl";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn last_error() -> u32 = "GetLastError";
+}
+
+/// A Win32 error code.
+pub struct WinError { code: u32 }
+
+pub struct BadDrive {}
+
+fn put64(mut b: Vec<u8>, v: u64) {
+    for i in 0..8u64 { b.push(((v >> (i * 8)) & 0xff).to_u8()) }
+}
+
+/// Every file and folder record on an NTFS drive such as "C". Needs an elevated process.
+pub fn enumerate(drive: str) -> Vec<hunter.usn.Record> needs { Win32 } fails { WinError, BadDrive, hunter.usn.BadRecord } {
+    let letter: [u8] = drive
+    if letter.len != 1 || !std.text.is_ascii_lower(std.text.ascii_lower(letter[0])) { fail BadDrive {} }
+    let device = DevicePath { units: [92, 92, 46, 92, letter[0].to_u16(), 58, 0, 0] }
+    let handle = Win32.create_file(device, GENERIC_READ, SHARE_ALL, 0, OPEN_EXISTING, 0, 0)
+    if handle == INVALID_HANDLE { fail WinError { code: Win32.last_error() } }
+    defer Win32.close(handle)
+
+    let records = Vec<hunter.usn.Record>.new()
+    let reply = Vec<u8>.new()
+    for _ in 0..1048576u64 { reply.push(0) }
+    let cursor: u64 = 0
+    loop {
+        // MFT_ENUM_DATA_V0: start record, lowest USN, highest USN.
+        let request = Vec<u8>.new()
+        put64(mut request, cursor)
+        put64(mut request, 0)
+        put64(mut request, 0x7fff_ffff_ffff_ffff)
+        let got: u32 = 0
+        let ok = Win32.control(handle, FSCTL_ENUM_USN_DATA, request.view_of(), mut reply.view_of_mut(), mut got, 0)
+        if ok == 0 {
+            let code = Win32.last_error()
+            if code == ERROR_HANDLE_EOF { break }
+            fail WinError { code }
+        }
+        cursor = hunter.usn.decode(reply.view_of()[0..got.to_u64()], mut records)?
+    }
+    records
+}
+
+/// Prints how many records a drive holds and how long reading them took.
+pub fn report(drive: str) -> u8 needs { Win32, std.sys.Stdio } {
+    let start = std.perf.now_ns()
+    try {
+        let records = enumerate(drive)?
+        let ms = (std.perf.now_ns() - start) / 1000000
+        std.sys.Stdio.write_out("${records.len()} records in $ms ms\n")?
+        0
+    } catch {
+        WinError { code } => {
+            let _ = try std.sys.Stdio.write_err_bytes("volume error $code\n")
+            if code == ERROR_ACCESS_DENIED { 5 } else { 1 }
+        },
+        BadDrive { .. } => 2,
+        hunter.usn.BadRecord { .. } => 3,
+        std.sys.IoError { .. } => 4,
+    }
+}

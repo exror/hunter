@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Hunter</title>
+  <defs>
+    <linearGradient id="drop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff5a52"/>
+      <stop offset="0.55" stop-color="#d3172c"/>
+      <stop offset="1" stop-color="#8c0a1f"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="#181113"/>
+  <g transform="rotate(-45 128 128)">
+    <!-- Blade handle and crossguard -->
+    <path d="M114 178 H142 L137 240 L128 258 L119 240 Z" fill="#efe3d0"/>
+    <path d="M128 178 H142 L137 240 L128 258 Z" fill="#c9b89f"/>
+    <rect x="98" y="178" width="60" height="12" rx="6" fill="#efe3d0"/>
+    <!-- Drop-shaped lens -->
+    <path fill="url(#drop)" fill-rule="evenodd" d="M128 8 C142 46 188 76 188 122 A60 60 0 1 1 68 122 C68 76 114 46 128 8 Z M128 86 A36 36 0 1 0 128 158 A36 36 0 1 0 128 86 Z"/>
+    <!-- Glint -->
+    <path d="M84 118 C85 98 97 83 110 70" fill="none" stroke="#ffd9d2" stroke-width="7" stroke-linecap="round" opacity="0.75"/>
+  </g>
+</svg>

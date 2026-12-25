@@ -1,0 +1,99 @@
+namespace hunter.scan
+
+const INVALID_HANDLE: u64 = 0xffff_ffff_ffff_ffff
+const INFO_BASIC: i32 = 1
+const LARGE_FETCH: u32 = 2
+const ATTR_DIRECTORY: u32 = 0x10
+const ATTR_REPARSE: u32 = 0x400
+const TAG_JUNCTION: u32 = 0xa000_0003
+const TAG_SYMLINK: u32 = 0xa000_000c
+/// 1601 to 1970 in 100 ns steps.
+const UNIX_EPOCH: u64 = 116444736000000000
+
+/// WIN32_FIND_DATAW.
+@repr(C)
+pub struct FindData {
+    attributes: u32
+    created: [u32; 2]
+    accessed: [u32; 2]
+    written: [u32; 2]
+    size_high: u32
+    size_low: u32
+    tag: u32
+    reserved: u32
+    name: [u16; 260]
+    short_name: [u16; 14]
+}
+
+pub extern service Files {
+    fn find_first(pattern: hunter.shell.WideText, level: i32, mut data: FindData, search: i32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW";
+    fn find_next(handle: u64, mut data: FindData) -> i32 = "FindNextFileW";
+    fn find_close(handle: u64) -> i32 = "FindClose";
+}
+
+fn blank() -> FindData {
+    FindData {
+        attributes: 0, created: [0; 2], accessed: [0; 2], written: [0; 2]
+        size_high: 0, size_low: 0, tag: 0, reserved: 0, name: [0; 260], short_name: [0; 14]
+    }
+}
+
+/// Nanoseconds since 1970 from a FILETIME; 0 when unset or earlier.
+fn unix_ns(low: u32, high: u32) -> i64 {
+    let ticks = (high.to_u64() << 32) | low.to_u64()
+    if ticks <= UNIX_EPOCH || ticks - UNIX_EPOCH > 92233720368547758 { return 0 }
+    ((ticks - UNIX_EPOCH) * 100).to_i64()
+}
+
+/// Whether to look inside an entry. Junctions and symlinks could loop or leave the tree.
+fn enters(attributes: u32, tag: u32) -> bool {
+    if (attributes & ATTR_DIRECTORY) == 0 { return false }
+    (attributes & ATTR_REPARSE) == 0 || (tag != TAG_JUNCTION && tag != TAG_SYMLINK)
+}
+
+/// Index a folder tree. Folders that can't be read are listed but stay empty.
+pub fn folder(root: str) -> hunter.index.Index needs { Files } {
+    let ix = hunter.index.Index.new()
+    let pending = Vec<u32>.new()
+    pending.push(ix.add(root, hunter.index.NO_PARENT, true))
+    let data = blank()
+    while !pending.is_empty() {
+        let dir = pending.pop() ?? break
+        let pattern = ix.path(dir)
+        pattern.push(if pattern.ends_with("\\") { "*" } else { "\\*" })
+        let .Some(wide) = hunter.shell.wide(pattern) else { continue }
+        let handle = Files.find_first(wide, INFO_BASIC, mut data, 0, 0, LARGE_FETCH)
+        if handle == INVALID_HANDLE { continue }
+        while true {
+            let len: u64 = 0
+            while len < 260 && data.name[len] != 0 { len = len + 1 }
+            let dots = data.name[0] == 46 && (len == 1 || (len == 2 && data.name[1] == 46))
+            if !dots {
+                let is_dir = (data.attributes & ATTR_DIRECTORY) != 0
+                let id = ix.add(std.utf16.utf16_to_utf8_lossy(data.name[0..len]), dir, is_dir)
+                let size: u64 = if is_dir { 0 } else { (data.size_high.to_u64() << 32) | data.size_low.to_u64() }
+                ix.set_facts(id, size, unix_ns(data.written[0], data.written[1]))
+                if enters(data.attributes, data.tag) { pending.push(id) }
+            }
+            if Files.find_next(handle, mut data) == 0 { break }
+        }
+        let _ = Files.find_close(handle)
+    }
+    ix
+}
+
+test "file times convert to unix time" {
+    assert unix_ns(0, 0) == 0
+    // 2000-01-01 00:00 UTC is 125911584000000000 ticks.
+    let ticks: u64 = 125911584000000000
+    assert unix_ns((ticks & 0xffff_ffff).to_u32(), (ticks >> 32).to_u32()) == 946684800000000000
+}
+
+test "links are not entered, other folders are" {
+    assert enters(ATTR_DIRECTORY, 0)
+    assert !enters(0, 0)
+    assert !enters(ATTR_DIRECTORY | ATTR_REPARSE, TAG_JUNCTION)
+    assert !enters(ATTR_DIRECTORY | ATTR_REPARSE, TAG_SYMLINK)
+    // Cloud-synced folders are reparse points too, but hold real files.
+    assert enters(ATTR_DIRECTORY | ATTR_REPARSE, 0x9000_001a)
+}

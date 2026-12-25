@@ -1,0 +1,11 @@
+; Ember: warm charcoal with an orange accent.
+; Set any of: background, surface, selection, text, muted, accent, border.
+; Colors left out come from the base theme (light, dark or dracula).
+base = dark
+background = #1a1412
+surface = #261d19
+selection = #4a2f22
+text = #f3e9e2
+muted = #b39c8e
+accent = #ff8a4c
+border = #3a2c25

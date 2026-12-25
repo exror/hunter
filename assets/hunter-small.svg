@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Hunter (16 to 32 px)</title>
+  <rect width="256" height="256" rx="52" fill="#181113"/>
+  <g transform="rotate(-45 128 128)">
+    <path d="M108 176 H148 L142 250 L128 278 L114 250 Z" fill="#f4eadb"/>
+    <rect x="86" y="180" width="84" height="20" rx="8" fill="#f4eadb"/>
+    <path fill="#ec2a3a" fill-rule="evenodd" d="M128 -18 C146 26 202 60 202 112 A74 74 0 1 1 54 112 C54 60 110 26 128 -18 Z M128 72 A40 40 0 1 0 128 152 A40 40 0 1 0 128 72 Z"/>
+  </g>
+</svg>

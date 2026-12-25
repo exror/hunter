@@ -1,0 +1,131 @@
+namespace hunter.usn
+
+pub const REASON_CREATE: u32 = 0x100
+pub const REASON_DELETE: u32 = 0x200
+pub const REASON_RENAME_OLD: u32 = 0x1000
+pub const REASON_RENAME_NEW: u32 = 0x2000
+
+const ATTR_DIRECTORY: u32 = 0x10
+const HEADER: u64 = 60
+
+/// A USN_RECORD_V2, from FSCTL_ENUM_USN_DATA or FSCTL_READ_USN_JOURNAL.
+pub struct Record { id: u64, parent: u64, reason: u32, dir: bool, name: str }
+
+pub struct BadRecord { at: u64 }
+
+fn le(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v | (d[at + i].to_u64() << (i * 8)) }
+    v
+}
+
+fn push_scalar(mut out: Vec<u8>, c: u64) {
+    if c < 0x80 {
+        out.push(c.to_u8())
+    } else if c < 0x800 {
+        out.push((0xc0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 0x3f)).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xe0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (c & 0x3f)).to_u8())
+    } else {
+        out.push((0xf0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 0x3f)).to_u8())
+        out.push((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (c & 0x3f)).to_u8())
+    }
+}
+
+/// NTFS names may hold unpaired surrogates; those become U+FFFD.
+fn utf16_name(d: [u8]) -> str {
+    let out = Vec<u8>.new()
+    let at: u64 = 0
+    while at + 1 < d.len {
+        let c = le(d, at, 2)
+        at = at + 2
+        if c >= 0xd800 && c < 0xe000 {
+            let low: u64 = if c < 0xdc00 && at + 1 < d.len { le(d, at, 2) } else { 0 }
+            if low >= 0xdc00 && low < 0xe000 {
+                at = at + 2
+                c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00)
+            } else {
+                c = 0xfffd
+            }
+        }
+        push_scalar(mut out, c)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Decode a reply buffer. Returns the leading cursor to pass to the next call.
+pub fn decode(d: [u8], mut out: Vec<Record>) -> u64 fails { BadRecord } {
+    if d.len < 8 { fail BadRecord { at: 0 } }
+    let at: u64 = 8
+    while at < d.len {
+        if d.len - at < HEADER { fail BadRecord { at } }
+        let size = le(d, at, 4)
+        if size < HEADER || size > d.len - at { fail BadRecord { at } }
+        if le(d, at + 4, 2) != 2 { fail BadRecord { at } }
+        let name_len = le(d, at + 56, 2)
+        let name_off = le(d, at + 58, 2)
+        if name_off + name_len > size { fail BadRecord { at } }
+        let from = at + name_off
+        out.push(Record {
+            id: le(d, at + 8, 8)
+            parent: le(d, at + 16, 8)
+            reason: le(d, at + 40, 4).to_u32()
+            dir: (le(d, at + 52, 4).to_u32() & ATTR_DIRECTORY) != 0
+            name: utf16_name(d[from..from + name_len])
+        })
+        at = at + size
+    }
+    le(d, 0, 8)
+}
+
+fn put(mut b: Vec<u8>, v: u64, n: u64) {
+    for i in 0..n { b.push(((v >> (i * 8)) & 0xff).to_u8()) }
+}
+
+fn put_record(mut b: Vec<u8>, id: u64, parent: u64, reason: u64, attrs: u64, units: Vec<u64>) {
+    let used = HEADER + units.len() * 2
+    let size = (used + 7) / 8 * 8
+    put(mut b, size, 4)
+    put(mut b, 2, 2)
+    put(mut b, 0, 2)
+    put(mut b, id, 8)
+    put(mut b, parent, 8)
+    put(mut b, 0, 8)
+    put(mut b, 0, 8)
+    put(mut b, reason, 4)
+    put(mut b, 0, 4)
+    put(mut b, 0, 4)
+    put(mut b, attrs, 4)
+    put(mut b, units.len() * 2, 2)
+    put(mut b, HEADER, 2)
+    for u in units { put(mut b, u, 2) }
+    put(mut b, 0, size - used)
+}
+
+test "records decode in order with the next cursor" {
+    let b = Vec<u8>.new()
+    put(mut b, 77, 8)
+    put_record(mut b, 10, 5, 0, 0x10, [0x44, 0x6f, 0x63])
+    put_record(mut b, 11, 10, 0x100, 0x20, [0xe9, 0xd83d, 0xde00, 0xd800])
+    let out = Vec<Record>.new()
+    assert decode(b.view_of(), mut out)? == 77
+    assert out.len() == 2
+    assert out[0].dir && out[0].name == "Doc" && out[0].parent == 5
+    assert !out[1].dir && out[1].reason == REASON_CREATE
+    assert out[1].name == "\u{e9}\u{1f600}\u{fffd}"
+}
+
+test "a truncated record is refused" {
+    let b = Vec<u8>.new()
+    put(mut b, 1, 8)
+    put_record(mut b, 10, 5, 0, 0, [0x41])
+    b.truncate(b.len() - 8)
+    let out = Vec<Record>.new()
+    let failed = try { let _ = decode(b.view_of(), mut out)?; false } catch { BadRecord { .. } => true }
+    assert failed
+}

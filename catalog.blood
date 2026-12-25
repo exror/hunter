@@ -1,0 +1,117 @@
+namespace hunter.catalog
+
+/// Build an index for one drive. Records arrive in any order, so parents are linked in a second pass.
+pub fn from_records(drive: str, records: Vec<hunter.usn.Record>) -> hunter.index.Index {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("$drive:", hunter.index.NO_PARENT, true)
+    let ids = Map<u64, u32>.new()
+    for r in records {
+        let id = ix.add(r.name, root, r.dir)
+        ids.insert(r.id, id)
+    }
+    // Entries whose parent is the volume root, or is missing, stay under the drive.
+    for i in 0..records.len() {
+        let parent = ids.lookup(records[i].parent) ?? root
+        let id = (i + 1).to_u32()
+        if parent != id { ix.set_parent(id, parent) }
+    }
+    ix
+}
+
+const CHUNK: u64 = 16384
+
+/// Ids of live entries matching a compiled query, in id order. Chunks are scanned in parallel.
+pub fn find(ix: hunter.index.Index, ops: Vec<hunter.query.Op>) -> Vec<u32> needs { std.tasks.Tasks } {
+    let starts = Vec<u64>.new()
+    let at: u64 = 0
+    while at < ix.len() {
+        starts.push(at)
+        at = at + CHUNK
+    }
+    let parts = std.tasks.par_map_dynamic(starts.view_of(), 1, { from => find_chunk(ix, ops, from) })
+    let hits = Vec<u32>.new()
+    for part in parts {
+        for id in part { hits.push(id) }
+    }
+    hits
+}
+
+/// Paths are built only when the query needs them.
+fn find_chunk(ix: hunter.index.Index, ops: Vec<hunter.query.Op>, from: u64) -> Vec<u32> {
+    let on_path = hunter.query.uses_path(ops)
+    let hits = Vec<u32>.new()
+    let stack = Vec<bool>.new()
+    for i in from..std.num.min(from + CHUNK, ix.len()) {
+        let id = i.to_u32()
+        if !ix.is_live(id) { continue }
+        let facts = hunter.query.Facts { size: ix.size(id), dir: ix.is_dir(id) }
+        if on_path {
+            let full = std.text.ascii_lower_str(ix.path(id))
+            if hunter.query.matches(ops, ix.folded_name(id), full, facts, mut stack) { hits.push(id) }
+        } else if hunter.query.matches(ops, ix.folded_name(id), ix.folded_name(id), facts, mut stack) {
+            hits.push(id)
+        }
+    }
+    hits
+}
+
+fn record(id: u64, parent: u64, dir: bool, name: str) -> hunter.usn.Record {
+    hunter.usn.Record { id, parent, reason: 0, dir, name: name.clone() }
+}
+
+/// Times name queries over a million generated entries.
+pub fn bench() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    for i in 0..1000000u64 { let _ = ix.add("Quarterly summary $i.txt", root, false) }
+    try {
+        for text in ["summary 99999", "*.txt", "zzz", "summary !9"] {
+            let ops = hunter.query.parse(text)?
+            let start = std.perf.now_ns()
+            let hits = find(ix, ops).len()
+            let us = (std.perf.now_ns() - start) / 1000
+            std.sys.Stdio.write_out("$text: $hits hits in $us us\n")?
+        }
+        let all = find(ix, hunter.query.parse("*.txt")?)
+        let start = std.perf.now_ns()
+        let order = hunter.order.all(ix, .Name, false)
+        let sorted = std.perf.now_ns()
+        let kept = hunter.order.arrange(order, all).len()
+        let done = std.perf.now_ns()
+        std.sys.Stdio.write_out("sort index by name: ${(sorted - start) / 1000} us, then arrange $kept hits: ${(done - sorted) / 1000} us\n")?
+        let packed = hunter.store.encode(ix)
+        let encoded = std.perf.now_ns()
+        let same = (hunter.store.decode(packed.view_of()) ?? hunter.index.Index.new()).len() == ix.len()
+        let decoded = std.perf.now_ns()
+        std.sys.Stdio.write_out("saved index: ${packed.len() / 1048576} MB, encode ${(encoded - done) / 1000} us, decode ${(decoded - encoded) / 1000} us, intact $same\n")?
+        0
+    } catch {
+        hunter.query.Unfinished { .. } => 3,
+        std.sys.IoError { .. } => 4,
+    }
+}
+
+test "a child listed before its parent gets the right path" {
+    let records = Vec<hunter.usn.Record>.new()
+    records.push(record(11, 10, false, "Plan.txt"))
+    records.push(record(10, 5, true, "Work"))
+    let ix = from_records("C", records)
+    let ops = hunter.query.parse("\\work\\ plan")?
+    provide { std.tasks.PoolTasks } {
+        let hits = find(ix, ops)
+        assert hits.len() == 1
+        assert ix.path(hits[0]) == "C:\\Work\\Plan.txt"
+    }
+}
+
+test "hits stay in id order across chunks" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    for i in 0..40000u64 { let _ = ix.add("n$i.txt", root, false) }
+    let ops = hunter.query.parse("*9.txt")?
+    provide { std.tasks.PoolTasks } {
+        let hits = find(ix, ops)
+        assert hits.len() == 4000
+        for i in 1..hits.len() { assert hits[i - 1] < hits[i] }
+    }
+}

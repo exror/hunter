@@ -1,0 +1,99 @@
+namespace hunter
+
+const USAGE: str = "usage:\n  hunter FOLDER QUERY                      print matching paths\n  hunter --window [FOLDER] [QUERY] [THEME] open the search window\n  hunter --background [FOLDER] [THEME]     wait for Ctrl+Space\n  hunter --start-at-sign-in on|off         run in the background after sign-in\n  hunter --read-volume [DRIVE]             time an NTFS read (elevated)\n  hunter --bench                           time a million-entry search\nTHEME is light, dark, dracula or a theme file.\n"
+
+fn complain(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(text)
+}
+
+/// Print every match below a folder. Exit codes: 0 done, 1 unreadable folder or output, 2 unfinished query.
+fn print_matches(root: str, query: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hunter.scan.Files } {
+    try {
+        let ops = hunter.query.parse(query)?
+        // The scan skips folders it can't read, so check the starting folder here.
+        let _ = std.sys.Fs.list(root)?
+        let ix = hunter.scan.folder(root)
+        let out = std.bytes.Bytes.new()
+        for id in hunter.catalog.find(ix, ops) {
+            out.push_str(ix.path(id))
+            out.push_str("\n")
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+        0
+    } catch {
+        hunter.query.Unfinished { .. } => {
+            complain("hunter: that search isn't finished\n")
+            2
+        },
+        std.sys.IoError { .. } => {
+            complain("hunter: couldn't read that folder or write the results\n")
+            1
+        },
+    }
+}
+
+fn set_startup(choice: str) -> u8 needs { std.sys.Process, std.sys.Stdio, hunter.startup.Registry } {
+    let ok = if choice == "on" {
+        let exe = std.sys.Process.self_path() ?? ""
+        !exe.is_empty() && hunter.startup.enable(exe)
+    } else if choice == "off" {
+        hunter.startup.disable()
+    } else {
+        complain(USAGE)
+        return 2
+    }
+    if ok { 0 } else {
+        complain("hunter: couldn't change the sign-in setting\n")
+        1
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(command) = std.sys.Env.arg(0) else {
+        complain(USAGE)
+        return 2
+    }
+    if command == "--bench" {
+        return provide { std.tasks.PoolTasks } { hunter.catalog.bench() }
+    }
+    if command == "--read-volume" {
+        let drive = std.sys.Env.arg(1) ?? "C"
+        return provide { hunter.volume.Win32 } { hunter.volume.report(drive) }
+    }
+    if command == "--window" {
+        let root = std.sys.Env.arg(1) ?? std.sys.home_dir() ?? "."
+        let query = std.sys.Env.arg(2) ?? ""
+        let .Some(theme) = hunter.theme.load(std.sys.Env.arg(3) ?? "dark") else {
+            complain("hunter: unknown theme or invalid theme file\n")
+            return 2
+        }
+        let ix = provide { hunter.scan.Files } { hunter.scan.folder(root) }
+        let places = hunter.places.of_user()
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop } { hunter.window.open(move ix, move places, query, theme) }
+    }
+    if command == "--start-at-sign-in" {
+        let choice = std.sys.Env.arg(1) ?? ""
+        return provide { hunter.startup.Registry } { set_startup(choice) }
+    }
+    if command == "--background" || command == "--sign-in" {
+        // Started by Windows at sign-in: nobody needs the console window.
+        if command == "--sign-in" {
+            let _ = provide { hunter.startup.Console } { hunter.startup.Console.detach() }
+        }
+        let root = std.sys.Env.arg(1) ?? std.sys.home_dir() ?? "."
+        let .Some(theme) = hunter.theme.load(std.sys.Env.arg(2) ?? "dark") else {
+            complain("hunter: unknown theme or invalid theme file\n")
+            return 2
+        }
+        let ix = provide { hunter.scan.Files } { hunter.scan.folder(root) }
+        let places = hunter.places.of_user()
+        let code = provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop } { hunter.panel.run(move ix, move places, theme) }
+        if code == 3 { complain("hunter: another app already uses Ctrl+Space\n") }
+        return code
+    }
+    let .Some(query) = std.sys.Env.arg(1) else {
+        complain(USAGE)
+        return 2
+    }
+    provide { std.tasks.PoolTasks, hunter.scan.Files } { print_matches(command, query) }
+}

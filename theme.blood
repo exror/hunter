@@ -1,0 +1,104 @@
+namespace hunter.theme
+
+/// Window colors as 0xRRGGBB.
+@derive(Copy, Eq)
+pub struct Theme {
+    background: u32
+    surface: u32
+    selection: u32
+    text: u32
+    muted: u32
+    accent: u32
+    border: u32
+}
+
+pub const LIGHT: Theme = Theme {
+    background: 0xfafaf7, surface: 0xeeeee8, selection: 0xd5e6dc
+    text: 0x1d2320, muted: 0x66706a, accent: 0x1f7a4d, border: 0xd6d8d0
+}
+
+pub const DARK: Theme = Theme {
+    background: 0x141816, surface: 0x1d2320, selection: 0x2a4236
+    text: 0xe6ebe7, muted: 0x8d9a92, accent: 0x5fd39a, border: 0x2e3732
+}
+
+pub const DRACULA: Theme = Theme {
+    background: 0x282a36, surface: 0x343746, selection: 0x44475a
+    text: 0xf8f8f2, muted: 0xa9b2d6, accent: 0xbd93f9, border: 0x44475a
+}
+
+pub struct BadTheme { line: u64 }
+
+pub fn preset(name: str) -> Option<Theme> {
+    if name == "light" { return .Some(LIGHT) }
+    if name == "dark" { return .Some(DARK) }
+    if name == "dracula" { return .Some(DRACULA) }
+    .None
+}
+
+/// A preset by name, or a theme file by path.
+pub fn load(name: str) -> Option<Theme> needs { std.sys.Fs } {
+    if preset(name) is .Some(t) { return .Some(t) }
+    try { Option.Some(parse(std.sys.Fs.read_text(name)?)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        BadTheme { .. } => .None,
+    }
+}
+
+fn color(text: str) -> Option<u32> {
+    let d: [u8] = text
+    if d.len != 7 || d[0] != 35 { return .None }
+    let v: u32 = 0
+    for i in 1..7u64 {
+        let c = std.text.ascii_lower(d[i])
+        let digit: u8 = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { return .None }
+        v = v * 16 + digit.to_u32()
+    }
+    .Some(v)
+}
+
+pub fn is_custom(t: Theme) -> bool { t != LIGHT && t != DARK && t != DRACULA }
+
+/// Read a theme file: `base = dark`, then any of the color names set to `#rrggbb`.
+/// Blank lines and lines starting with `;` are skipped. Unset colors keep the base's value.
+pub fn parse(text: str) -> Theme fails { BadTheme } {
+    let t = DARK
+    let line: u64 = 0
+    for raw in text.split("\n") {
+        line = line + 1
+        let row = raw.trim()
+        if row.is_empty() || row.starts_with(";") { continue }
+        let cut = std.text.find(row, "=") ?? fail BadTheme { line }
+        let key = row[0..cut].trim()
+        let value = row[cut + 1..row.len()].trim()
+        if key == "base" {
+            let .Some(base) = preset(value) else { fail BadTheme { line } }
+            t = base
+            continue
+        }
+        let .Some(rgb) = color(value) else { fail BadTheme { line } }
+        if key == "background" { t.background = rgb }
+        else if key == "surface" { t.surface = rgb }
+        else if key == "selection" { t.selection = rgb }
+        else if key == "text" { t.text = rgb }
+        else if key == "muted" { t.muted = rgb }
+        else if key == "accent" { t.accent = rgb }
+        else if key == "border" { t.border = rgb }
+        else { fail BadTheme { line } }
+    }
+    t
+}
+
+test "a theme file overrides only the colors it names" {
+    let t = parse("; mine\r\nbase = dracula\r\n\r\naccent = #FF8800\r\n")?
+    assert t.accent == 0xff8800
+    assert t.background == DRACULA.background
+}
+
+test "bad colors, names and bases report their line" {
+    for bad in ["\naccent = red", "\nacent = #ffffff", "\nbase = neon", "\naccent"] {
+        let line = try { let _ = parse(bad)?; 0u64 } catch { BadTheme { line } => line }
+        assert line == 2
+    }
+}

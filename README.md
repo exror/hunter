@@ -1,0 +1,76 @@
+<img src="assets/hunter.svg" width="96" alt="Hunter icon: a red drop-shaped lens with a dagger handle">
+
+# Hunter
+
+Fast file search for Windows, by bloodtools. Written in [Blood](https://github.com/anomalyco/blood).
+
+Press **Ctrl+Space**, type part of a name, press **Enter**.
+
+> **Early pre-release.** Hunter works, but it isn't finished. See [what's missing](#whats-missing).
+
+## Use it
+
+Download `hunter.exe` from the releases page and run it from a terminal:
+
+```powershell
+hunter --background                 # wait for Ctrl+Space, searching your user folder
+hunter --window                     # open the full search window
+hunter "C:\Program Files" ext:exe   # print matching paths
+hunter --start-at-sign-in on        # run in the background after sign-in ("off" to stop)
+```
+
+`--background` and `--window` also take a folder to search. The first scan of a large folder can take a while.
+
+| Key | Action |
+|---|---|
+| Ctrl+Space | Show or hide quick search |
+| Enter | Open the selected item |
+| Ctrl+Enter | Show it in Explorer |
+| Esc | Hide quick search |
+
+## Search
+
+| Type | To find |
+|---|---|
+| `march report` | names containing both words |
+| `jpg \| png` | names containing either |
+| `!draft` | names without the word |
+| `<a b> \| c` | groups |
+| `"two words"` | exact text |
+| `*.mp3`, `s?ng*` | wildcards, matched against the whole name |
+| `\music\ live` | a backslash searches the full path |
+| `ext:jpg;png` | file types |
+| `size:>10mb`, `size:1mb..5mb` | file sizes |
+| `file:`, `folder:` | only files, or only folders |
+
+## Themes
+
+`light`, `dark` and `dracula` are built in. You can also pass a theme file; [`themes/ember.theme`](themes/ember.theme) is an example.
+
+```powershell
+hunter --window "$HOME" "" themes\ember.theme
+```
+
+## What's missing
+
+- The index is built at startup and doesn't notice later changes. Restart Hunter to refresh it.
+- Direct NTFS indexing is only a timing command so far, and needs an elevated terminal.
+- No regular expressions, date filters, content search, bookmarks or exports.
+- Uppercase and lowercase match only for the letters A to Z.
+- Windows on x64 only. The program isn't signed, so Windows may warn before running it.
+
+## Build it
+
+You need Blood 0.0.21, Clang 16 or newer with `lld-link`, Visual Studio Build Tools and a Windows SDK.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+This runs the tests and writes `dist\hunter.exe`.
+
+## About
+
+Released under the [MIT License](LICENSE). Licenses for the Blood code inside `hunter.exe` are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+Hunter is an independent project with its own code and artwork. It isn't affiliated with or endorsed by voidtools, the makers of Everything.

@@ -1,0 +1,216 @@
+namespace hunter.panel
+
+const HOTKEY: u32 = 1
+const VK_SPACE: u32 = 0x20
+const SHOWN: u64 = 7
+const WIDTH: f32 = 720.0
+const TITLE: str = "Hunter Quick Search"
+/// Search field, divider, hint and padding.
+const FRAME: f32 = 116.0
+const ROW: f32 = 50.0
+const ROW_GAP: f32 = 2.0
+
+pub enum Msg {
+    Toggle
+    Hide
+    Focus { on: bool }
+    Typed { text: str }
+    Move { by: i64 }
+    Pick { row: u64 }
+    Open
+    Reveal
+}
+
+pub struct State {
+    ix: hunter.index.Index
+    places: hunter.places.Places = hunter.places.Places {}
+    theme: hunter.theme.Theme = hunter.theme.DARK
+    visible: bool = false
+    /// Set once the panel has had focus, so losing it can hide the panel.
+    focused: bool = false
+    query: str = ""
+    best: Vec<u32> = []
+    total: u64 = 0
+    selected: u64 = 0
+    notice: str = ""
+}
+
+/// Lower is better: names starting with the text, then names containing it, then the rest; short names first.
+fn score(name: [u8], text: [u8]) -> u64 {
+    let class: u64 = if name.len >= text.len && name[0..text.len] == text { 0 }
+        else if hunter.query.contains(name, text) { 1 }
+        else { 2 }
+    class * 0x1_0000_0000 + name.len
+}
+
+/// The `count` best hits in one pass, without sorting them all.
+fn best_of(ix: hunter.index.Index, hits: Vec<u32>, query: str, count: u64) -> Vec<u32> {
+    let lower = std.text.ascii_lower_str(query)
+    let text: [u8] = lower
+    let top = Vec<(u64, u32)>.new()
+    for id in hits {
+        let rank = score(ix.folded_name(id), text)
+        if top.len() == count && rank >= top[count - 1].0 { continue }
+        top.push((rank, id))
+        let at = top.len() - 1
+        while at > 0 && top[at - 1].0 > top[at].0 {
+            let above = top[at - 1]
+            top[at - 1] = top[at]
+            top[at] = above
+            at = at - 1
+        }
+        if top.len() > count { top.truncate(count) }
+    }
+    let out = Vec<u32>.new()
+    for row in top { out.push(row.1) }
+    out
+}
+
+fn search(mut s: State) needs { std.tasks.Tasks } {
+    s.selected = 0
+    if s.query.trim().is_empty() {
+        s.best = []
+        s.total = 0
+        return
+    }
+    try {
+        let ops = hunter.query.parse(s.query)?
+        let hits = hunter.catalog.find(s.ix, ops)
+        s.total = hits.len()
+        s.best = best_of(s.ix, hits, s.query.trim().clone(), SHOWN)
+    } catch {
+        // Half-typed: keep the last results.
+        hunter.query.Unfinished { .. } => {},
+    }
+}
+
+fn hide(mut s: State) {
+    s.visible = false
+    s.focused = false
+}
+
+fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.tasks.Tasks, hunter.shell.Shell32 } {
+    s.notice = ""
+    match move msg {
+        Msg.Toggle => {
+            if s.visible { hide(mut s) } else {
+                s.visible = true
+                s.query = ""
+                search(mut s)
+                cmds.focus(ui.key("panel").child("query"))
+            }
+        },
+        Msg.Hide => hide(mut s),
+        Msg.Focus { on } => {
+            if on { s.focused = true } else if s.focused { hide(mut s) }
+        },
+        Msg.Typed { text } => {
+            s.query = text
+            search(mut s)
+        },
+        Msg.Move { by } => { s.selected = hunter.window.step(s.selected, s.best.len(), by) },
+        Msg.Pick { row } => { s.selected = row },
+        Msg.Open => act(mut s, false),
+        Msg.Reveal => act(mut s, true),
+    }
+}
+
+fn act(mut s: State, reveal: bool) needs { hunter.shell.Shell32 } {
+    if s.selected >= s.best.len() { return }
+    let path = s.ix.path(s.best[s.selected])
+    let ok = if reveal { hunter.shell.reveal(path) } else { hunter.shell.open(path) }
+    if ok { hide(mut s) } else { s.notice = "Windows couldn't open that item" }
+}
+
+/// Tall enough for the results on screen and no more.
+fn height(rows: u64) -> f32 { FRAME + rows.to_f32() * (ROW + ROW_GAP) }
+
+fn ink(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let page = v.style(ui.Style { bg: ink(t.background), color: ink(t.text), pad: ui.Insets.all(14.0) })
+    let field = v.style(ui.Style { bg: ink(t.background), color: ink(t.text) })
+    let line = v.style(ui.Style { bg: ink(t.border) })
+    let name = v.style(ui.Style { color: ink(t.text), font: ui.Font { size_pt: 15.0 } })
+    let hot = v.style(ui.Style { color: ink(t.accent), font: ui.Font { size_pt: 15.0 } })
+    let small = v.style(ui.Style { color: ink(t.muted), font: ui.Font { size_pt: 12.0 } })
+    let picked = v.style(ui.Style { bg: ink(t.selection), radius: 9.0, pad: ui.Insets.xy(12.0, 6.0), clip_children: true })
+    let normal = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), radius: 9.0, pad: ui.Insets.xy(12.0, 6.0), clip_children: true })
+
+    v.key(.Hotkey { id: HOTKEY }, ui.Mods {}, Msg.Toggle)
+    v.key(.Escape, ui.Mods {}, Msg.Hide)
+    v.key(.Down, ui.Mods {}, Msg.Move { by: 1 })
+    v.key(.Up, ui.Mods {}, Msg.Move { by: -1 })
+    v.key(.Enter, ui.Mods {}, Msg.Open)
+    v.key(.Enter, ui.Mods { cmd: true }, Msg.Reveal)
+
+    v.col("panel", ui.Box { style: page, h: .Fill, gap: 8.0 }) { mut v =>
+        v.field("query", "Find a file", s.query, ui.FieldSpec { h: .Fixed { pt: 46.0 }, font: .Some(ui.Font { size_pt: 22.0 }), style: field }, { move text => Msg.Typed { text } })
+        v.col("line", ui.Box { style: line, h: .Fixed { pt: 1.0 } }) { mut _v => }
+        v.col("rows", ui.Box { h: .Fill, gap: ROW_GAP }) { mut v =>
+            for row in 0..s.best.len() {
+                let id = s.best[row]
+                v.col("r$row", ui.Box { style: if row == s.selected { picked } else { normal }, h: .Fixed { pt: ROW }, gap: 2.0 }) { mut v =>
+                    hunter.window.marked(mut v, s.ix.name(id), s.query, name, hot)
+                    v.text("folder", hunter.window.folder_text(s.places, s.ix.folder(id), row == s.selected, WIDTH - 52.0), small)
+                }
+                v.on_click(Msg.Pick { row })
+            }
+        }
+        let hint = if !s.notice.is_empty() { s.notice.clone() }
+            else if s.query.is_empty() { "${s.ix.len()} items ready" }
+            else if s.best.is_empty() { "Nothing found" }
+            else { "Enter opens   Ctrl+Enter shows in Explorer   ${s.total} found" }
+        v.text("hint", hint, small)
+    }
+}
+
+/// Stay in the background and show the panel on Ctrl+Space. Returns 3 when another app owns the shortcut.
+pub fn run(move ix: hunter.index.Index, move places: hunter.places.Places, theme: hunter.theme.Theme) -> u8 needs { ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop } {
+    let s = State { ix, places, theme }
+    let (screen_w, screen_h) = hunter.shell.screen()
+    let origin = ui.app.Point.new((screen_w - WIDTH) / 2.0, screen_h * 0.2)
+    let raised = false
+    let r = ui.app.Runner.open<u8, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    let registered = false
+    while r.next(
+        mut s,
+        { s, mut sh =>
+            sh.window_with(0, TITLE, ui.app.WindowSpec {
+                kind: .FloatingPanel { size: ui.app.Size.new(WIDTH, height(s.best.len())), origin: .Some(origin), focus: .Activating, close: .Hide, visible: s.visible }
+                theme: hunter.window.chrome(s.theme)
+            })
+            sh.on_change({ info => Msg.Focus { on: info.focused } })
+        },
+        { _id, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }
+    ) {
+        if !registered && r.is_open(0) {
+            // On Windows Blood's `cmd` modifier is the Ctrl key.
+            let _ = r.with_window(0, { mut sh => registered = sh.register_hotkey(HOTKEY, VK_SPACE, ui.Mods { cmd: true }) })
+            if !registered { return 3 }
+        }
+        if s.visible && !raised { let _ = hunter.shell.raise(TITLE) }
+        raised = s.visible
+    }
+    0
+}
+
+test "the panel grows with its results" {
+    assert height(0) == FRAME
+    assert height(SHOWN) - height(SHOWN - 1) == ROW + ROW_GAP
+}
+
+test "best matches put prefixes first, then short names, and stay capped" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    let far = ix.add("old map.txt", root, false)
+    let long = ix.add("map of town.txt", root, false)
+    let short = ix.add("Map.txt", root, false)
+    let hits: Vec<u32> = [far, long, short]
+    assert best_of(ix, hits, "MAP", 7) == [short, long, far]
+    assert best_of(ix, hits, "map", 2) == [short, long]
+}
