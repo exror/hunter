@@ -7,14 +7,14 @@ fn complain(text: str) needs { std.sys.Stdio } {
 }
 
 /// Print every match below a folder. Exit codes: 0 done, 1 unreadable folder or output, 2 unfinished query.
-fn print_matches(root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hunter.scan.Files } {
+fn print_matches(root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hunter.scan.Files, hunter.inside.Reader } {
     try {
         let ops = hunter.query.read(query)?
         // The scan skips folders it can't read, so check the starting folder here.
         for part in root.split("|") { let _ = std.sys.Fs.list(part)? }
         let ix = hunter.scan.folder(root)
         let out = std.bytes.Bytes.new()
-        for id in hunter.catalog.find(ix, ops) {
+        for id in all_hits(ix, ops) {
             out.push_str(ix.path(id))
             out.push_str("\n")
         }
@@ -23,7 +23,7 @@ fn print_matches(root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs,
         0
     } catch {
         hunter.query.Unfinished { .. } => {
-            complain("hunter: that search isn't finished\n")
+            refuse(query)
             2
         },
         std.sys.IoError { .. } => {
@@ -31,6 +31,23 @@ fn print_matches(root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs,
             1
         },
     }
+}
+
+fn refuse(query: str) needs { std.sys.Stdio } {
+    complain(if hunter.query.mixes_content(query) { "hunter: content: can't be combined with | or !\n" } else { "hunter: that search isn't finished\n" })
+}
+
+/// Every match, reading the files themselves when the search asks for it. Says so when some couldn't be read.
+fn all_hits(ix: hunter.index.Index, ops: Vec<hunter.query.Op>) -> Vec<u32> needs { std.sys.Stdio, std.tasks.Tasks, hunter.inside.Reader } {
+    let named = hunter.catalog.find(ix, ops)
+    let words = hunter.query.contents(ops)
+    if words.is_empty() { return named }
+    let job = hunter.inside.Job.over(words, named)
+    let hits = Vec<u32>.new()
+    while job.running() { hits.append_copy(job.run(ix)) }
+    let gap = job.gap_text()
+    if !gap.is_empty() { complain("hunter: results may be incomplete$gap\n") }
+    hits
 }
 
 /// One CSV line. Windows names can hold commas but never quotes, so quoting the path is always enough.
@@ -45,7 +62,7 @@ test "exported lines keep commas inside the path and leave folder sizes blank" {
 }
 
 /// Save every match as CSV. Exit codes: 0 done, 1 unreadable folder or file not written, 2 unfinished query.
-fn export_matches(file: str, root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hunter.scan.Files } {
+fn export_matches(file: str, root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hunter.scan.Files, hunter.inside.Reader } {
     try {
         let ops = hunter.query.read(query)?
         if std.sys.Fs.exists(file)? {
@@ -54,7 +71,7 @@ fn export_matches(file: str, root: str, query: str) -> u8 needs { std.sys.Clock,
         }
         for part in root.split("|") { let _ = std.sys.Fs.list(part)? }
         let ix = hunter.scan.folder(root)
-        let hits = hunter.catalog.find(ix, ops)
+        let hits = all_hits(ix, ops)
         let out = std.bytes.Bytes.new()
         // The mark at the start tells Excel the file is UTF-8.
         out.push_str("\u{feff}Path,Size,Modified\r\n")
@@ -65,7 +82,7 @@ fn export_matches(file: str, root: str, query: str) -> u8 needs { std.sys.Clock,
         0
     } catch {
         hunter.query.Unfinished { .. } => {
-            complain("hunter: that search isn't finished\n")
+            refuse(query)
             2
         },
         std.sys.IoError { .. } => {
@@ -178,7 +195,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             complain(BAD_ROOT)
             return 2
         }
-        return provide { std.tasks.PoolTasks, hunter.scan.Files } { export_matches(file, root, query) }
+        return provide { std.tasks.PoolTasks, hunter.scan.Files, hunter.inside.Reader } { export_matches(file, root, query) }
     }
     if command == "--follow" {
         let root = std.sys.Env.arg(1) ?? "."
@@ -202,7 +219,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         let ix = provide { hunter.scan.Files, hunter.shell.Shell32 } { open_index(root) }
         let places = hunter.places.of_user()
         let exe = std.sys.Process.self_path() ?? ""
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } { hunter.window.open(move ix, move source, move places, query, theme, exe) }
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } { hunter.window.open(move ix, move source, move places, query, theme, exe) }
     }
     if command == "--update-index" {
         let root = std.sys.Env.arg(1) ?? ""
@@ -231,7 +248,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         let source = hunter.store.follow(root)
         let ix = provide { hunter.scan.Files, hunter.shell.Shell32 } { open_index(root) }
         let places = hunter.places.of_user()
-        let code = provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.quick.Events, std.os.Libc } { hunter.panel.run(move ix, move source, move places, theme) }
+        let code = provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, std.os.Libc } { hunter.panel.run(move ix, move source, move places, theme) }
         if code == 3 { complain("hunter: another app already uses Ctrl+Space\n") }
         return code
     }
@@ -243,5 +260,5 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         complain(USAGE)
         return 2
     }
-    provide { std.tasks.PoolTasks, hunter.scan.Files } { print_matches(root, query) }
+    provide { std.tasks.PoolTasks, hunter.scan.Files, hunter.inside.Reader } { print_matches(root, query) }
 }

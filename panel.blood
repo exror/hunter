@@ -37,6 +37,9 @@ pub struct State {
     query: str = ""
     best: Vec<u32> = []
     total: u64 = 0
+    /// Set while the search looks inside files, with everything found so far.
+    job: hunter.inside.Job = hunter.inside.Job {}
+    found: Vec<u32> = []
     selected: u64 = 0
     notice: str = ""
 }
@@ -93,6 +96,7 @@ fn best_of(ix: hunter.index.Index, hits: [u32], query: str, count: u64) -> Vec<u
 fn search(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
     s.selected = 0
     if s.query.trim().is_empty() {
+        s.job = hunter.inside.Job {}
         s.best = []
         s.total = 0
         return
@@ -100,6 +104,13 @@ fn search(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
     try {
         let ops = hunter.query.read(s.query)?
         let hits = hunter.catalog.find(s.ix, ops)
+        s.job = hunter.inside.Job {}
+        let words = hunter.query.contents(ops)
+        if !words.is_empty() {
+            s.job = hunter.inside.Job.over(words, hits)
+            s.found = []
+            hits = []
+        }
         s.total = hits.len()
         s.best = best(s.ix, hits, s.query.trim().clone(), SHOWN)
     } catch {
@@ -111,10 +122,27 @@ fn search(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
 fn hide(mut s: State) {
     s.visible = false
     s.focused = false
+    // Nobody is waiting for the rest.
+    s.job = hunter.inside.Job {}
+}
+
+/// Add files that a content search just found.
+fn absorb(mut s: State, more: Vec<u32>) needs { std.tasks.Tasks } {
+    if more.is_empty() { return }
+    let kept: Option<u32> = if s.selected < s.best.len() { .Some(s.best[s.selected]) } else { .None }
+    s.found.append_copy(more)
+    s.total = s.found.len()
+    s.best = best(s.ix, s.found, s.query.trim().clone(), SHOWN)
+    s.selected = 0
+    for row in 0..s.best.len() {
+        if kept == .Some(s.best[row]) { s.selected = row }
+    }
 }
 
 /// Swap in a newer index, keeping the search and the selected file.
 fn tick(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, hunter.shell.Shell32 } {
+    // A new index has new entry numbers, and would start the content search over.
+    if s.job.active() && !s.ix.is_waiting() { return }
     let newer = s.source.poll(s.ix.scanned_at)
     if !(newer is .Some(_)) { return }
     let kept = selected_path(s)
@@ -221,6 +249,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             else if s.ix.is_waiting() { "Scanning your files for the first time. Results will appear when it's done" }
             else if s.query.is_empty() && s.ix.skipped > 0 { "${s.ix.len()} items ready, ${s.ix.gap_text()}" }
             else if s.query.is_empty() { "${s.ix.len()} items ready" }
+            else if s.job.active() { s.job.text(s.total) }
             else if s.best.is_empty() && s.ix.skipped > 0 { "Nothing found, but ${s.ix.gap_text()}" }
             else if s.best.is_empty() { "Nothing found" }
             else { "Enter opens   Ctrl+Enter shows in Explorer   ${s.total} found" }
@@ -229,7 +258,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 /// Stay in the background and show the panel on Ctrl+Space. Returns 3 when another app owns the shortcut.
-pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, theme: hunter.theme.Theme) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.quick.Events, std.os.Libc } {
+pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, theme: hunter.theme.Theme) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     // Without a watch the regular rescans still pick changes up.
@@ -273,12 +302,18 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
             r.invalidate(0)
         }
         // Before the first scan there is nothing to update; the changes are kept and replayed onto it.
-        let ready = !s.ix.is_waiting()
+        // A content search catches up with changes first, then keeps to what the index held when it started.
+        let ready = !s.ix.is_waiting() && (!s.job.active() || s.job.is_new())
         if s.live.pump(mut w, mut s.ix, mut s.source, ready) {
             // Applying changes never moves an entry, so the selected one can still be named.
             let kept = selected_path(s)
             show_again(mut s, kept)
             r.invalidate(0)
+        }
+        if s.job.running() {
+            if !(ready && s.live.waiting()) { absorb(mut s, s.job.run(s.ix)) }
+            r.invalidate(0)
+            r.wake_now()
         }
         if s.visible && !raised { let _ = hunter.shell.raise(TITLE) }
         raised = s.visible

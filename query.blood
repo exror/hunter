@@ -5,6 +5,8 @@ pub enum Op {
     Text { needle: str, wild: bool, path: bool }
     /// Text compared with exact capitals.
     Case { needle: str, wild: bool }
+    /// Text inside the file. The index can't answer that, so any file passes here and `hunter.inside` decides.
+    Content { needle: str }
     /// A name ending, from a wildcard such as `*.txt`.
     Ends { tail: str }
     /// File extensions, each stored as ".jpg".
@@ -360,6 +362,11 @@ fn parse_text(src: [u8], mut p: Parser) fails { Unfinished } {
         p.ops.push(Op.Case { needle: std.text.from_utf8_lossy(raw.view_of()[5..raw.len()]), wild })
         return
     }
+    if !literal && text.starts_with("content:") {
+        if text.len() == 8 { fail Unfinished { at: open } }
+        p.ops.push(Op.Content { needle: text[8..text.len()].clone() })
+        return
+    }
     if !literal && text.starts_with("path:") {
         if text.len() == 5 { fail Unfinished { at: open } }
         p.ops.push(Op.Text { needle: text[5..text.len()].clone(), wild, path: true })
@@ -390,7 +397,51 @@ fn parse_on(text: str, today: i64) -> Vec<Op> fails { Unfinished } {
         if p.at >= src.len { break }
     }
     let Parser { ops, .. } = move p
+    if !content_is_required(ops) || contents(ops).len() > hunter.inside.MAX_WORDS { fail Unfinished { at: 0 } }
     ops
+}
+
+/// Whether every `content:` term has to hold. Under a `|` or `!` the names alone couldn't pick the candidates.
+fn content_is_required(ops: Vec<Op>) -> bool {
+    let inside = Vec<bool>.new()
+    for op in ops {
+        match op {
+            .Content { .. } => inside.push(true),
+            .Not => { if inside.pop() ?? false { return false } else { inside.push(false) } },
+            .Or => {
+                let b = inside.pop() ?? false
+                let a = inside.pop() ?? false
+                if a || b { return false }
+                inside.push(false)
+            },
+            .And => {
+                let b = inside.pop() ?? false
+                let a = inside.pop() ?? false
+                inside.push(a || b)
+            },
+            _ => inside.push(false),
+        }
+    }
+    true
+}
+
+/// The lowercase words that must be inside each file.
+pub fn contents(ops: Vec<Op>) -> Vec<str> {
+    let words = Vec<str>.new()
+    for op in ops {
+        if op is .Content { needle } { words.push(needle.clone()) }
+    }
+    words
+}
+
+/// Whether a search was probably refused for using `content:` with `|` or `!`.
+pub fn mixes_content(text: str) -> bool {
+    std.text.ascii_lower_str(text).contains("content:") && (text.contains("|") || text.contains("!"))
+}
+
+/// What to tell someone who is still typing.
+pub fn advice(text: str) -> str {
+    if mixes_content(text) { "content: can't be combined with | or !" } else { "Keep typing: that search isn't finished" }
 }
 
 pub fn contains(hay: [u8], needle: [u8]) -> bool {
@@ -547,6 +598,7 @@ pub fn matches_in(ops: Vec<Op>, name: [u8], raw: [u8], path: [u8], inside: [u8],
                 let n: [u8] = needle
                 stack.push(if wild { glob(n, raw) } else { contains(raw, n) })
             },
+            .Content { .. } => stack.push(!facts.dir),
             .Ends { tail } => {
                 let t: [u8] = tail
                 stack.push(name.len >= t.len && name[name.len - t.len..name.len] == t)
@@ -609,6 +661,16 @@ test "not applies to a term or a group" {
 test "searches ignore case in every alphabet" {
     assert hit("\u{c9}T\u{c9}", "c:\\\u{e9}t\u{e9}.txt")?
     assert hit("*\u{416}\u{423}\u{41a}", "c:\\\u{436}\u{443}\u{43a}")?
+}
+
+fn refused(query: str) -> bool { (try parse(query)) is .Err(_) }
+
+test "content: terms are collected and must apply to the whole search" {
+    assert contents(parse("*.txt content:Plan content:\"Two Words\"")?) == ["plan", "two words"]
+    assert contents(parse("<a | b> !c <content:x d>")?) == ["x"]
+    assert hit("*.txt content:x", "c:\\a.txt")? && !hit("*.md content:x", "c:\\a.txt")?
+    assert !hit_with("content:x", "c:\\a", Facts { dir: true })?
+    for text in ["content:", "!content:x", "content:x | b", "!<a content:x>", "<b content:x> | c"] { assert refused(text) }
 }
 
 test "case: keeps capitals and path: looks in folders too" {

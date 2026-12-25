@@ -36,6 +36,11 @@ pub struct LongText { units: [u16; 32768] }
 /// That form is taken literally by Windows, so paths with `..` keep the ordinary one.
 fn set_pattern(mut out: LongText, folder: str) -> bool { set_path(mut out, folder, true) }
 
+/// The same for one exact path.
+pub fn set_exact(mut out: LongText, path: str) -> bool { set_path(mut out, path, false) }
+
+pub fn no_path() -> LongText { LongText { units: [0; 32768] } }
+
 /// The same for one exact path, or with `star` for everything in a folder.
 fn set_path(mut out: LongText, folder: str, star: bool) -> bool {
     let d: [u8] = folder

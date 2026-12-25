@@ -56,6 +56,8 @@ pub struct State {
     flip: bool = false
     query: str = ""
     hits: Vec<u32> = []
+    /// Set while the search looks inside files; `hits` then grows as they are read.
+    job: hunter.inside.Job = hunter.inside.Job {}
     bad_query: bool = false
     selected: u64 = 0
     /// The row at the top of the list.
@@ -78,6 +80,12 @@ fn refresh(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
     try {
         let ops = hunter.query.read(s.query)?
         s.hits = hunter.catalog.find(s.ix, ops)
+        s.job = hunter.inside.Job {}
+        let words = hunter.query.contents(ops)
+        if !words.is_empty() {
+            s.job = hunter.inside.Job.over(words, s.hits)
+            s.hits = []
+        }
         if s.by != .Found { s.hits = hunter.order.arrange(s.order, s.hits) }
         s.selected = 0
         s.first = 0
@@ -91,6 +99,21 @@ fn refresh(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
 pub fn step(selected: u64, count: u64, by: i64) -> u64 {
     if count == 0 { return 0 }
     std.num.clamp(selected.to_i64() + by, 0, count.to_i64() - 1).to_u64()
+}
+
+/// Add files that a content search just found.
+fn absorb(mut s: State, found: Vec<u32>) {
+    if found.is_empty() { return }
+    let first_hits = s.hits.is_empty()
+    let kept = if first_hits { 0 } else { s.hits[s.selected] }
+    s.hits.append_copy(found)
+    if s.by == .Found { return }
+    s.hits = hunter.order.arrange(s.order, s.hits)
+    if first_hits { return }
+    let at: u64 = 0
+    while s.hits[at] != kept { at = at + 1 }
+    s.first = step(s.first, s.hits.len(), at.to_i64() - s.selected.to_i64())
+    s.selected = at
 }
 
 /// The top row that keeps `selected` on screen, moving as little as possible.
@@ -107,6 +130,8 @@ fn next_theme(t: hunter.theme.Theme, own: hunter.theme.Theme) -> hunter.theme.Th
 
 /// Swap in a newer index, keeping the search and the selected file.
 fn tick(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, hunter.shell.Shell32 } {
+    // A new index has new entry numbers, and would start the content search over.
+    if s.job.active() && !s.ix.is_waiting() { return }
     let newer = s.source.poll(s.ix.scanned_at)
     if !(newer is .Some(_)) { return }
     let kept = selected_path(s)
@@ -296,7 +321,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
             ui.InputKind.Wheel { dy, precise, .. } => ui.Reply.Send(Msg.Scroll { dy: if precise { dy } else { dy * NOTCH }, shown }),
             _ => ui.Reply.Pass,
         } })
-        let status = if !s.notice.is_empty() { s.notice.clone() } else if s.ix.is_waiting() { "Scanning your files for the first time. Results will appear when it's done" } else if s.bad_query { "Keep typing: that search isn't finished" } else if s.ix.skipped > 0 { "${s.hits.len()} of ${s.ix.len()} items, ${s.ix.gap_text()}" } else { "${s.hits.len()} of ${s.ix.len()} items" }
+        let status = if !s.notice.is_empty() { s.notice.clone() } else if s.ix.is_waiting() { "Scanning your files for the first time. Results will appear when it's done" } else if s.bad_query { hunter.query.advice(s.query) } else if s.job.active() { s.job.text(s.hits.len()) } else if s.ix.skipped > 0 { "${s.hits.len()} of ${s.ix.len()} items, ${s.ix.gap_text()}" } else { "${s.hits.len()} of ${s.ix.len()} items" }
         v.row("foot", ui.Box { gap: 14.0 }) { mut v =>
             v.text("status", status, quiet)
             v.spacer("gap", .Fill, .Hug)
@@ -305,7 +330,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     }
 }
 
-pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme, exe: str) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } {
+pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme, exe: str) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     // Without a watch the regular rescans still pick changes up.
@@ -352,11 +377,17 @@ pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move 
         }
         let kept = if s.live.waiting() || s.by != .Found { selected_path(s) } else { "" }
         // Before the first scan there is nothing to update; the changes are kept and replayed onto it.
-        let ready = !s.ix.is_waiting() && (s.by == .Found || now - s.applied_ns > SORTED_NS)
+        // A content search catches up with changes first, then keeps to what the index held when it started.
+        let ready = !s.ix.is_waiting() && if s.job.active() { s.job.is_new() } else { s.by == .Found || now - s.applied_ns > SORTED_NS }
         if s.live.pump(mut w, mut s.ix, mut s.source, ready) {
             s.applied_ns = now
             show_again(mut s, if kept.is_empty() { selected_path(s) } else { kept })
             r.invalidate(0)
+        }
+        if s.job.running() {
+            if !(ready && s.live.waiting()) { absorb(mut s, s.job.run(s.ix)) }
+            r.invalidate(0)
+            r.wake_now()
         }
     }
     if r.open_error_count() > 0 { 2 } else { 0 }

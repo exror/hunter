@@ -50,6 +50,7 @@ hunter --start-at-sign-in on        # run in the background after sign-in ("off"
 | `dm:today`, `dm:7d`, `dm:lastmonth` | when it was last modified, in your local time |
 | `dm:2026-12`, `dm:>=2026-12-24`, `dm:2025..2026` | exact days, months, years and ranges |
 | `file:`, `folder:` | only files, or only folders |
+| `ext:txt content:plan` | text inside files, in any case |
 | `regex:^img_\d+` | a regular expression, matched against the name |
 | `regex:"cat\|dog"` | quote patterns that contain spaces, `\|`, `<` or `>` |
 
@@ -66,7 +67,8 @@ hunter --window "$HOME" "" themes\ember.theme
 - Files added while Hunter was closed appear once its first background rescan finishes. Later changes show up within seconds.
 - Folders that need administrator rights, such as `C:\Program Files\WindowsApps`, are skipped. Hunter tells you when that happens.
 - Direct NTFS indexing is only a timing command so far, and needs an elevated terminal.
-- No content search or bookmarks.
+- `content:` reads plain text, so it doesn't look inside zip, Word or PDF files. It can't be combined with `|` or `!`, and skips files that are only online, because reading them would download them. Name some file types first: reading every file on a drive is slow.
+- No bookmarks.
 - Accents count: `resume` doesn't find `résumé`.
 - Windows on x64 only. The program isn't signed, so Windows may warn before running it.
 
