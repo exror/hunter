@@ -1,6 +1,9 @@
 namespace hunter.scan
 
 const INVALID_HANDLE: u64 = 0xffff_ffff_ffff_ffff
+/// The folder was deleted during the scan, so nothing is missing.
+const FILE_NOT_FOUND: u32 = 2
+const PATH_NOT_FOUND: u32 = 3
 const INFO_BASIC: i32 = 1
 const LARGE_FETCH: u32 = 2
 const ATTR_DIRECTORY: u32 = 0x10
@@ -25,10 +28,90 @@ pub struct FindData {
     short_name: [u16; 14]
 }
 
+/// The longest path Windows accepts, NUL-terminated.
+@repr(C)
+pub struct LongText { units: [u16; 32768] }
+
+/// Write a search pattern for a folder. Full paths get the `\\?\` form, which lifts the 260-character limit.
+/// That form is taken literally by Windows, so paths with `..` keep the ordinary one.
+fn set_pattern(mut out: LongText, folder: str) -> bool {
+    let d: [u8] = folder
+    let drive = d.len >= 3 && d[1] == 58 && (d[2] == 92 || d[2] == 47)
+    let network = folder.starts_with("\\\\") && !folder.starts_with("\\\\?\\") && !folder.starts_with("\\\\.\\")
+    let plain = folder.contains("\\..") || folder.contains("/..")
+    let text = if plain { folder.clone() }
+        else if drive { "\\\\?\\$folder" }
+        else if network { "\\\\?\\UNC\\${folder[2..folder.len()]}" }
+        else { folder.clone() }
+    text.push(if text.ends_with("\\") || text.ends_with("/") { "*" } else { "\\*" })
+    let units = std.utf16.utf8_to_utf16(text)
+    if units.len() >= 32768 { return false }
+    for i in 0..units.len() {
+        if units[i] == 0 { return false }
+        out.units[i] = if units[i] == 47 { 92 } else { units[i] }
+    }
+    out.units[units.len()] = 0
+    true
+}
+
+fn pattern_text(folder: str) -> str {
+    let p = LongText { units: [0; 32768] }
+    if !set_pattern(mut p, folder) { return "refused" }
+    let len: u64 = 0
+    while p.units[len] != 0 { len = len + 1 }
+    std.utf16.utf16_to_utf8_lossy(p.units[0..len])
+}
+
+test "folder patterns lift the path length limit where that is safe" {
+    assert pattern_text("C:\\") == "\\\\?\\C:\\*"
+    assert pattern_text("C:/My Files") == "\\\\?\\C:\\My Files\\*"
+    assert pattern_text("\\\\nas\\share") == "\\\\?\\UNC\\nas\\share\\*"
+    assert pattern_text(".") == ".\\*"
+    assert pattern_text("C:\\a\\..\\b") == "C:\\a\\..\\b\\*"
+    let long = "C:\\"
+    for _ in 0..32768u64 { long.push("x") }
+    assert pattern_text(long) == "refused"
+}
+
 pub extern service Files {
-    fn find_first(pattern: hunter.shell.WideText, level: i32, mut data: FindData, search: i32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW";
+    fn find_first(pattern: LongText, level: i32, mut data: FindData, search: i32, filter: u64, flags: u32) -> u64 = "FindFirstFileExW";
     fn find_next(handle: u64, mut data: FindData) -> i32 = "FindNextFileW";
     fn find_close(handle: u64) -> i32 = "FindClose";
+    fn last_error() -> u32 = "GetLastError";
+}
+
+/// TOKEN_PRIVILEGES holding one entry.
+@repr(C) @derive(Copy)
+pub struct Privilege { count: u32, id_low: u32, id_high: u32, attributes: u32 }
+
+/// LUID.
+@repr(C) @derive(Copy)
+pub struct PrivilegeId { low: u32, high: u32 }
+
+pub extern service Rights {
+    fn this_process() -> u64 = "GetCurrentProcess";
+    fn open_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken";
+    fn find_privilege(system: u64, name: hunter.shell.WideText, mut id: PrivilegeId) -> i32 = "LookupPrivilegeValueW";
+    fn adjust(token: u64, disable_all: i32, wanted: Privilege, size: u32, previous: u64, needed: u64) -> i32 = "AdjustTokenPrivileges";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+    fn last_error() -> u32 = "GetLastError";
+}
+
+const TOKEN_ADJUST_AND_QUERY: u32 = 0x28
+const PRIVILEGE_ENABLED: u32 = 2
+
+/// Turn on the backup right, which lets an administrator list every folder. It only affects this process.
+/// False without administrator rights; the scan then skips protected folders and counts them.
+pub fn read_protected() -> bool needs { Rights } {
+    let .Some(name) = hunter.shell.wide("SeBackupPrivilege") else { return false }
+    let token: u64 = 0
+    if Rights.open_token(Rights.this_process(), TOKEN_ADJUST_AND_QUERY, mut token) == 0 { return false }
+    defer Rights.close(token)
+    let id = PrivilegeId { low: 0, high: 0 }
+    if Rights.find_privilege(0, name, mut id) == 0 { return false }
+    let wanted = Privilege { count: 1, id_low: id.low, id_high: id.high, attributes: PRIVILEGE_ENABLED }
+    // The call succeeds even when it grants nothing; only the error code tells the two apart.
+    Rights.adjust(token, 0, wanted, 16, 0, 0) != 0 && Rights.last_error() == 0
 }
 
 fn blank() -> FindData {
@@ -51,19 +134,25 @@ fn enters(attributes: u32, tag: u32) -> bool {
     (attributes & ATTR_REPARSE) == 0 || (tag != TAG_JUNCTION && tag != TAG_SYMLINK)
 }
 
-/// Index a folder tree. Folders that can't be read are listed but stay empty.
+/// Index a folder tree. Folders that can't be read are listed, stay empty and are counted in `skipped`.
 pub fn folder(root: str) -> hunter.index.Index needs { Files } {
     let ix = hunter.index.Index.new()
     let pending = Vec<u32>.new()
     pending.push(ix.add(root, hunter.index.NO_PARENT, true))
     let data = blank()
+    let pattern = LongText { units: [0; 32768] }
     while !pending.is_empty() {
         let dir = pending.pop() ?? break
-        let pattern = ix.path(dir)
-        pattern.push(if pattern.ends_with("\\") { "*" } else { "\\*" })
-        let .Some(wide) = hunter.shell.wide(pattern) else { continue }
-        let handle = Files.find_first(wide, INFO_BASIC, mut data, 0, 0, LARGE_FETCH)
-        if handle == INVALID_HANDLE { continue }
+        if !set_pattern(mut pattern, ix.path(dir)) {
+            ix.skipped = ix.skipped + 1
+            continue
+        }
+        let handle = Files.find_first(pattern, INFO_BASIC, mut data, 0, 0, LARGE_FETCH)
+        if handle == INVALID_HANDLE {
+            let code = Files.last_error()
+            if code != FILE_NOT_FOUND && code != PATH_NOT_FOUND { ix.skipped = ix.skipped + 1 }
+            continue
+        }
         while true {
             let len: u64 = 0
             while len < 260 && data.name[len] != 0 { len = len + 1 }

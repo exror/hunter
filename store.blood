@@ -1,8 +1,8 @@
 namespace hunter.store
 
-/// "HUNTIDX1", read as a little-endian number. Change the last digit when the layout changes.
-const MAGIC: u64 = 0x3158_4449_544e_5548
-const HEADER: u64 = 24
+/// "HUNTIDX2", read as a little-endian number. Change the last digit when the layout changes.
+const MAGIC: u64 = 0x3258_4449_544e_5548
+const HEADER: u64 = 32
 /// Name length, parent, size, time and flags for one entry.
 const PER_ENTRY: u64 = 25
 const FLAG_DIR: u8 = 1
@@ -16,13 +16,14 @@ fn u32_at(d: [u8], at: u64) -> u32 {
 
 fn u64_at(d: [u8], at: u64) -> u64 { u32_at(d, at).to_u64() | (u32_at(d, at + 4).to_u64() << 32) }
 
-/// Layout: magic, entry count, name bytes, then one fixed-size record per entry, then all names.
+/// Layout: magic, entry count, name bytes, unreadable folders, then one fixed-size record per entry, then all names.
 pub fn encode(ix: hunter.index.Index) -> std.bytes.Bytes {
     let count = ix.len()
     let out = std.bytes.Bytes.with_capacity(HEADER + count * PER_ENTRY + ix.names.len())
     out.push_u64_le(MAGIC)
     out.push_u64_le(count)
     out.push_u64_le(ix.names.len())
+    out.push_u64_le(ix.skipped)
     for i in 0..count {
         out.push_u32_le((ix.starts[i + 1] - ix.starts[i]).to_u32())
         out.push_u32_le(ix.parents[i])
@@ -49,6 +50,7 @@ pub fn decode(d: [u8]) -> hunter.index.Index fails { BadIndex } {
         starts: Vec<u64>.with_capacity(count + 1), parents: Vec<u32>.with_capacity(count)
         dirs: Vec<bool>.with_capacity(count), live: Vec<bool>.with_capacity(count)
         sizes: Vec<u64>.with_capacity(count), times: Vec<i64>.with_capacity(count)
+        skipped: u64_at(d, 24)
     }
     let end: u64 = 0
     ix.starts.push(0)
@@ -68,8 +70,17 @@ pub fn decode(d: [u8]) -> hunter.index.Index fails { BadIndex } {
     if end != name_bytes { fail BadIndex {} }
     let names = d[names_at..d.len]
     ix.names.push_bytes(names)
-    for b in names { ix.folded.push(std.text.ascii_lower(b)) }
+    hunter.fold.into(names, mut ix.folded)
     ix
+}
+
+/// Where a folder's index is kept. Only full paths get one: "." means something different in every terminal.
+pub fn path_for(root: str) -> Option<str> needs { std.sys.Env } {
+    let d: [u8] = root
+    if d.len < 3 || d[1] != 58 || d[2] != 92 { return .None }
+    let .Some(base) = std.sys.Env.var("LOCALAPPDATA") else { return .None }
+    let key = std.hash.fnv1a(std.text.ascii_lower_str(root))
+    .Some("$base\\bloodtools\\Hunter\\index-$key.bin")
 }
 
 /// Load a saved index, but only one made for this folder.
@@ -82,6 +93,10 @@ pub fn load(path: str, root: str) -> Option<hunter.index.Index> needs { std.sys.
 
 /// Replace the saved index in one step, so a crash can't leave half a file.
 pub fn save(path: str, ix: hunter.index.Index) -> bool needs { std.sys.Fs } {
+    let d: [u8] = path
+    let cut = d.len
+    while cut > 0 && d[cut - 1] != 92 { cut = cut - 1 }
+    if cut > 1 { let _ = try std.sys.Fs.make_dir_all(path[0..cut - 1]) }
     let data = encode(ix)
     (try std.sys.Fs.write_atomic(path, data.view_of())) is .Ok(_)
 }
@@ -94,6 +109,7 @@ fn sample() -> hunter.index.Index {
     ix.set_facts(file, 5000000000, 946684800000000000)
     let gone = ix.add("old.txt", root, false)
     ix.remove(gone)
+    ix.skipped = 3
     ix
 }
 
@@ -101,11 +117,13 @@ test "a saved index comes back the same" {
     let data = encode(sample())
     let ix = decode(data.view_of())?
     assert ix.len() == 4
+    assert ix.skipped == 3 && ix.gap_text() == "3 folders couldn't be read"
     assert ix.path(2) == "C:\\Home\\Docs\\\u{c9}t\u{e9} Plan.TXT"
     assert ix.size(2) == 5000000000 && ix.modified(2) == 946684800000000000
     assert ix.is_dir(1) && !ix.is_dir(2)
     assert !ix.is_live(3)
     assert ix.search(["plan"]).len() == 1
+    assert ix.search(["\u{c9}T\u{c9}"]).len() == 1
 }
 
 test "damaged files are refused at every length and for bad parents" {

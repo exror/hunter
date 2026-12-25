@@ -11,6 +11,23 @@ pub extern service Shell32 {
     fn execute(window: u64, verb: u64, file: WideText, args: WideText, folder: u64, show: i32) -> u64 = "ShellExecuteW";
 }
 
+const SHOW_HIDDEN: i32 = 0
+
+/// Run a program without a window and don't wait for it.
+pub fn run_hidden(file: str, args: str) -> bool needs { Shell32 } {
+    let .Some(f) = wide(file) else { return false }
+    let .Some(a) = wide(args) else { return false }
+    Shell32.execute(0, 0, f, a, 0, SHOW_HIDDEN) > 32
+}
+
+/// Quote a path as one argument. A final backslash is doubled, or it would escape the closing quote.
+pub fn quoted(path: str) -> str { if path.ends_with("\\") { "\"$path\\\"" } else { "\"$path\"" } }
+
+test "quoted paths survive a final backslash" {
+    assert quoted("C:\\My Files") == "\"C:\\My Files\""
+    assert quoted("C:\\") == "\"C:\\\\\""
+}
+
 pub extern service Desktop {
     fn metric(index: i32) -> i32 = "GetSystemMetrics";
     fn dpi() -> u32 = "GetDpiForSystem";

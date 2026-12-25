@@ -19,6 +19,7 @@ fn print_matches(root: str, query: str) -> u8 needs { std.sys.Fs, std.sys.Stdio,
             out.push_str("\n")
         }
         std.sys.Stdio.write_out(out.view_of())?
+        if ix.skipped > 0 { complain("hunter: ${ix.gap_text()}, so results may be incomplete\n") }
         0
     } catch {
         hunter.query.Unfinished { .. } => {
@@ -28,6 +29,32 @@ fn print_matches(root: str, query: str) -> u8 needs { std.sys.Fs, std.sys.Stdio,
         std.sys.IoError { .. } => {
             complain("hunter: couldn't read that folder or write the results\n")
             1
+        },
+    }
+}
+
+/// Rescan a folder and replace its saved index.
+fn update_index(root: str) -> u8 needs { std.sys.Env, std.sys.Fs, hunter.scan.Files } {
+    let .Some(path) = hunter.store.path_for(root) else { return 2 }
+    // An unreadable folder, such as an unplugged drive, must not wipe a good index.
+    if (try std.sys.Fs.list(root)) is .Err(_) { return 1 }
+    if hunter.store.save(path, hunter.scan.folder(root)) { 0 } else { 1 }
+}
+
+/// Open the saved index at once and refresh it in a separate process, or scan now if there is none.
+fn open_index(root: str) -> hunter.index.Index needs { std.sys.Env, std.sys.Fs, std.sys.Process, hunter.scan.Files, hunter.shell.Shell32 } {
+    let .Some(path) = hunter.store.path_for(root) else { return hunter.scan.folder(root) }
+    let saved = hunter.store.load(path, root)
+    match move saved {
+        .Some(ix) => {
+            let exe = std.sys.Process.self_path() ?? ""
+            if !exe.is_empty() { let _ = hunter.shell.run_hidden(exe, "--update-index ${hunter.shell.quoted(root)}") }
+            ix
+        },
+        .None => {
+            let ix = hunter.scan.folder(root)
+            let _ = hunter.store.save(path, ix)
+            ix
         },
     }
 }
@@ -78,9 +105,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
             complain("hunter: unknown theme or invalid theme file\n")
             return 2
         }
-        let ix = provide { hunter.scan.Files } { hunter.scan.folder(root) }
+        let ix = provide { hunter.scan.Files, hunter.shell.Shell32 } { open_index(root) }
         let places = hunter.places.of_user()
         return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop } { hunter.window.open(move ix, move places, query, theme) }
+    }
+    if command == "--update-index" {
+        let root = std.sys.Env.arg(1) ?? ""
+        provide { hunter.startup.Priority } { hunter.startup.yield_to_others() }
+        let full = provide { hunter.scan.Rights } { hunter.scan.read_protected() }
+        if !full { complain("hunter: no administrator rights, so protected folders will be skipped\n") }
+        return provide { hunter.scan.Files } { update_index(root) }
     }
     if command == "--start-at-sign-in" {
         let choice = std.sys.Env.arg(1) ?? ""
@@ -96,7 +130,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
             complain("hunter: unknown theme or invalid theme file\n")
             return 2
         }
-        let ix = provide { hunter.scan.Files } { hunter.scan.folder(root) }
+        let ix = provide { hunter.scan.Files, hunter.shell.Shell32 } { open_index(root) }
         let places = hunter.places.of_user()
         let code = provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop } { hunter.panel.run(move ix, move places, theme) }
         if code == 3 { complain("hunter: another app already uses Ctrl+Space\n") }

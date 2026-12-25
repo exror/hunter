@@ -192,7 +192,7 @@ fn parse_text(src: [u8], mut p: Parser) fails { Unfinished } {
         p.at = p.at + 1
     }
     if quoted { fail Unfinished { at: open } }
-    let text = std.text.from_utf8_lossy(out.view_of())
+    let text = hunter.fold.text(std.text.from_utf8_lossy(out.view_of()))
     if literal {
         p.ops.push(Op.Text { needle: text, wild, path })
     } else {
@@ -406,6 +406,11 @@ test "not applies to a term or a group" {
     assert !hit("!draft", "c:\\draft.txt")?
     assert hit("!<draft old>", "c:\\draft new.txt")?
     assert !hit("!<draft old>", "c:\\old draft.txt")?
+}
+
+test "searches ignore case in every alphabet" {
+    assert hit("\u{c9}T\u{c9}", "c:\\\u{e9}t\u{e9}.txt")?
+    assert hit("*\u{416}\u{423}\u{41a}", "c:\\\u{436}\u{443}\u{43a}")?
 }
 
 test "quotes keep spaces and operators literal" {

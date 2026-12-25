@@ -95,7 +95,7 @@ fn Checker.passes(mut c: Checker, ix: hunter.index.Index, ops: Vec<hunter.query.
         return hunter.query.matches(ops, name, name, facts, mut c.stack)
     }
     if !c.has_folder || parent != c.folder {
-        let path = std.text.ascii_lower_str(ix.path(parent))
+        let path = hunter.fold.text(ix.path(parent))
         c.path.clear()
         c.path.push_bytes(path)
         if !path.is_empty() && !path.ends_with("\\") { c.path.push(92) }
@@ -275,7 +275,7 @@ test "folder searches see every item's real path, in any order" {
         let stack = Vec<bool>.new()
         for i in 0..ix.len() {
             let id = i.to_u32()
-            let path = std.text.ascii_lower_str(ix.path(id))
+            let path = hunter.fold.text(ix.path(id))
             let facts = hunter.query.Facts { dir: ix.is_dir(id) }
             if hunter.query.matches(ops, ix.folded_name(id), path, facts, mut stack) { want.push(id) }
         }

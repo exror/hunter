@@ -1,0 +1,37 @@
+namespace hunter.fold
+
+/// Append the lowercase form of some UTF-8 text, always exactly as many bytes as it came in.
+/// The index keeps names and their lowercase forms side by side at the same offsets, so the few letters
+/// whose lowercase form has another length, such as the Kelvin sign, are kept as they are.
+pub fn into(d: [u8], mut out: Vec<u8>) {
+    let at: u64 = 0
+    while at < d.len {
+        if d[at] < 128 {
+            out.push(std.text.ascii_lower(d[at]))
+            at = at + 1
+            continue
+        }
+        let next = at + 1
+        while next < d.len && d[next] >= 128 && d[next] < 192 { next = next + 1 }
+        let lower = std.text.lower(std.text.from_utf8_lossy(d[at..next]))
+        let l: [u8] = lower
+        if l.len == next - at { out.push_bytes(l) } else { out.push_bytes(d[at..next]) }
+        at = next
+    }
+}
+
+pub fn text(s: str) -> str {
+    let d: [u8] = s
+    if std.bytes.find_non_ascii(d, 0, d.len) == d.len { return std.text.ascii_lower_str(s) }
+    let out = Vec<u8>.with_capacity(d.len)
+    into(d, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "letters fold in any alphabet without changing length" {
+    assert text("R\u{c9}SUM\u{c9}.TXT") == "r\u{e9}sum\u{e9}.txt"
+    assert text("\u{416}\u{423}\u{41a}") == "\u{436}\u{443}\u{43a}"
+    assert text("\u{65e5}\u{672c} \u{1f600}") == "\u{65e5}\u{672c} \u{1f600}"
+    // Kelvin sign: its lowercase is the one-byte k.
+    for s in ["\u{212a}", "\u{130}x", "A\u{c9}"] { assert text(s).len() == s.len() }
+}

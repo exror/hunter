@@ -95,8 +95,8 @@ fn ink(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
 
 /// Where the first plain search word sits in a name, as byte offsets. Terms with operators are skipped.
 fn match_in(name: str, query: str) -> Option<(u64, u64)> {
-    let low = std.text.ascii_lower_str(name)
-    let words = std.text.ascii_lower_str(query)
+    let low = hunter.fold.text(name)
+    let words = hunter.fold.text(query)
     for word in words.split(" ") {
         if word.is_empty() { continue }
         let plain = true
@@ -192,7 +192,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 v.on_click(Msg.Pick { row })
             }
         }
-        let status = if !s.notice.is_empty() { s.notice.clone() } else if s.bad_query { "Keep typing: that search isn't finished" } else { "${s.hits.len()} of ${s.ix.len()} items" }
+        let status = if !s.notice.is_empty() { s.notice.clone() } else if s.bad_query { "Keep typing: that search isn't finished" } else if s.ix.skipped > 0 { "${s.hits.len()} of ${s.ix.len()} items, ${s.ix.gap_text()}" } else { "${s.hits.len()} of ${s.ix.len()} items" }
         v.row("foot", ui.Box { gap: 14.0 }) { mut v =>
             v.text("status", status, quiet)
             v.spacer("gap", .Fill, .Hug)

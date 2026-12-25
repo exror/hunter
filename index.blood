@@ -13,16 +13,23 @@ pub struct Index {
     live: Vec<bool> = []
     sizes: Vec<u64> = []
     times: Vec<i64> = []
+    /// Folders that couldn't be read, so whatever they hold is missing here.
+    skipped: u64 = 0
 }
 
 pub fn Index.new() -> Index { Index {} }
 
 pub fn Index.len(ix: Index) -> u64 { ix.parents.len() }
 
+/// A warning to show with results, or nothing when every folder was read.
+pub fn Index.gap_text(ix: Index) -> str {
+    if ix.skipped == 0 { "" } else if ix.skipped == 1 { "1 folder couldn't be read" } else { "${ix.skipped} folders couldn't be read" }
+}
+
 /// Append an entry and return its id. `folded` holds the lowercase form used for matching.
 pub fn Index.add(mut ix: Index, name: str, parent: u32, dir: bool) -> u32 {
     let id = ix.parents.len().to_u32()
-    let lower = std.text.ascii_lower_str(name)
+    let lower = hunter.fold.text(name)
     let raw: [u8] = name
     let low: [u8] = lower
     for b in raw { ix.names.push(b) }
@@ -106,7 +113,7 @@ fn contains(hay: [u8], needle: [u8]) -> bool {
 /// Ids of live entries whose names contain every term, ignoring ASCII case.
 pub fn Index.search(ix: Index, terms: Vec<str>) -> Vec<u32> {
     let folded = Vec<str>.new()
-    for t in terms { folded.push(std.text.ascii_lower_str(t)) }
+    for t in terms { folded.push(hunter.fold.text(t)) }
     let hits = Vec<u32>.new()
     for i in 0..ix.len() {
         if !ix.live[i] { continue }

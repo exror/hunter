@@ -24,7 +24,7 @@ fn folder_ranks(ix: hunter.index.Index, hits: Vec<u32>) -> Map<u32, u64> {
         let parent = ix.parent(id)
         if seen.lookup(parent) is .None {
             seen.insert(parent, 0)
-            rows.push((std.text.ascii_lower_str(ix.folder(id)), parent))
+            rows.push((hunter.fold.text(ix.folder(id)), parent))
         }
     }
     rows.sort_by({ a, b => std.text.cmp(a.0, b.0) })

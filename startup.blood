@@ -15,6 +15,18 @@ pub extern service Console {
     fn detach() -> i32 = "FreeConsole";
 }
 
+pub extern service Priority {
+    fn this_process() -> u64 = "GetCurrentProcess";
+    fn set(process: u64, class: u32) -> i32 = "SetPriorityClass";
+}
+
+const BELOW_NORMAL: u32 = 0x4000
+
+/// Give way to whatever else the computer is doing.
+pub fn yield_to_others() needs { Priority } {
+    let _ = Priority.set(Priority.this_process(), BELOW_NORMAL)
+}
+
 fn command_line(exe: str) -> str { "\"$exe\" --sign-in" }
 
 /// Start Hunter's background process whenever this user signs in.

@@ -63,7 +63,7 @@ pub fn best(ix: hunter.index.Index, hits: Vec<u32>, query: str, count: u64) -> V
 
 /// One pass over some hits, without sorting them all. Ties keep their order.
 fn best_of(ix: hunter.index.Index, hits: [u32], query: str, count: u64) -> Vec<u32> {
-    let lower = std.text.ascii_lower_str(query)
+    let lower = hunter.fold.text(query)
     let text: [u8] = lower
     let top = Vec<(u64, u32)>.new()
     for id in hits {
@@ -177,7 +177,9 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             }
         }
         let hint = if !s.notice.is_empty() { s.notice.clone() }
+            else if s.query.is_empty() && s.ix.skipped > 0 { "${s.ix.len()} items ready, ${s.ix.gap_text()}" }
             else if s.query.is_empty() { "${s.ix.len()} items ready" }
+            else if s.best.is_empty() && s.ix.skipped > 0 { "Nothing found, but ${s.ix.gap_text()}" }
             else if s.best.is_empty() { "Nothing found" }
             else { "Enter opens   Ctrl+Enter shows in Explorer   ${s.total} found" }
         v.text("hint", hint, small)
