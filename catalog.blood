@@ -185,6 +185,20 @@ fn bench_nested() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoErr
     }
 }
 
+/// The same search with no shortcuts: every entry's full path is built and tested. Slow, and the standard `find` is held to.
+fn find_plainly(ix: hunter.index.Index, ops: Vec<hunter.query.Op>) -> Vec<u32> {
+    let hits = Vec<u32>.new()
+    let stack = Vec<bool>.new()
+    for i in 0..ix.len() {
+        let id = i.to_u32()
+        if !ix.is_live(id) { continue }
+        let path = hunter.fold.text(ix.path(id))
+        let facts = hunter.query.Facts { size: ix.size(id), dir: ix.is_dir(id) }
+        if hunter.query.matches(ops, ix.folded_name(id), path, facts, mut stack) { hits.push(id) }
+    }
+    hits
+}
+
 /// Times searches over a real index, including picking the seven best. Rotates through them so none is simply repeated.
 pub fn time_searches(ix: hunter.index.Index, queries: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
     try {
@@ -209,6 +223,16 @@ pub fn time_searches(ix: hunter.index.Index, queries: Vec<str>) -> u8 needs { st
             times[q].sort_u64()
             std.sys.Stdio.write_out("${queries[q]}: ${counts[q]} hits, first $first us, median ${times[q][7]} us, best ${times[q][0]} us\n")?
         }
+        let wrong: u64 = 0
+        for text in queries {
+            let ops = hunter.query.parse(text)?
+            if find(ix, ops) != find_plainly(ix, ops) {
+                wrong = wrong + 1
+                std.sys.Stdio.write_out("WRONG RESULTS for $text\n")?
+            }
+        }
+        std.sys.Stdio.write_out("checked against a plain search: ${queries.len() - wrong} of ${queries.len()} identical\n")?
+        if wrong > 0 { return 1 }
         0
     } catch {
         hunter.query.Unfinished { .. } => 3,
