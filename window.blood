@@ -3,19 +3,25 @@ namespace hunter.window
 const ROW: f32 = 30.0
 /// Space taken by the search row, status row and padding.
 const CHROME: f32 = 160.0
+/// One wheel notch arrives as 24 points; scroll three rows for it, as most Windows lists do.
+const NOTCH: f32 = 3.0 * ROW / 24.0
 const SIZE_W: f32 = 84.0
 const TIME_W: f32 = 132.0
 
 pub enum Msg {
     Typed { text: str }
-    Move { by: i64 }
-    Pick { row: u64 }
+    /// `shown` is how many rows fit on screen, so the selection can be kept in view.
+    Move { by: i64, shown: u64 }
+    Pick { row: u64, open: bool }
+    /// The wheel moved by `dy` points, positive towards the end of the list.
+    Scroll { dy: f32, shown: u64 }
     NextTheme
     Open
     Reveal
     Sort { by: hunter.order.By }
     Tick
     Copy
+    Quick
 }
 
 pub const TICK: std.time.Duration = std.time.Duration { ns: 1000000000 }
@@ -45,10 +51,17 @@ pub struct State {
     applied_ns: u64 = 0
     /// A path waiting to go on the clipboard, which only the window itself can reach.
     copy: str = ""
+    quick: hunter.quick.Switch = hunter.quick.Switch {}
+    /// The quick search button was pressed; the main loop carries it out.
+    flip: bool = false
     query: str = ""
     hits: Vec<u32> = []
     bad_query: bool = false
     selected: u64 = 0
+    /// The row at the top of the list.
+    first: u64 = 0
+    /// Wheel movement smaller than a row, kept for the next event.
+    rest: f32 = 0.0
     by: hunter.order.By = hunter.order.By.Found
     down: bool = false
     /// The whole index in the chosen order; empty for `Found`.
@@ -67,6 +80,7 @@ fn refresh(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
         s.hits = hunter.catalog.find(s.ix, ops)
         if s.by != .Found { s.hits = hunter.order.arrange(s.order, s.hits) }
         s.selected = 0
+        s.first = 0
         s.bad_query = false
     } catch {
         hunter.query.Unfinished { .. } => { s.bad_query = true },
@@ -77,6 +91,11 @@ fn refresh(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
 pub fn step(selected: u64, count: u64, by: i64) -> u64 {
     if count == 0 { return 0 }
     std.num.clamp(selected.to_i64() + by, 0, count.to_i64() - 1).to_u64()
+}
+
+/// The top row that keeps `selected` on screen, moving as little as possible.
+fn reach(first: u64, selected: u64, shown: u64) -> u64 {
+    if selected < first { selected } else if selected >= first + shown { selected + 1 - shown } else { first }
 }
 
 fn next_theme(t: hunter.theme.Theme, own: hunter.theme.Theme) -> hunter.theme.Theme {
@@ -103,10 +122,13 @@ fn selected_path(s: State) -> str { if s.selected < s.hits.len() { s.ix.path(s.h
 
 /// Search again after the index changed. Old hits may point at entries that are gone, so none are kept.
 fn show_again(mut s: State, kept: str) needs { std.sys.Clock, std.tasks.Tasks } {
+    let below = s.first.to_i64() - s.selected.to_i64()
     s.hits = []
     if s.by != .Found { s.order = hunter.order.all(s.ix, s.by, s.down) }
     refresh(mut s)
     s.selected = row_of(s.ix, s.hits, kept)
+    // The list stays where the user left it, even when rows were added above.
+    s.first = step(s.selected, s.hits.len(), below)
 }
 
 fn update(mut s: State, move msg: Msg) needs { std.sys.Clock, std.tasks.Tasks, hunter.shell.Shell32 } {
@@ -126,8 +148,23 @@ fn update(mut s: State, move msg: Msg) needs { std.sys.Clock, std.tasks.Tasks, h
             s.query = text
             refresh(mut s)
         },
-        Msg.Move { by } => { s.selected = step(s.selected, s.hits.len(), by) },
-        Msg.Pick { row } => { s.selected = row },
+        Msg.Move { by, shown } => {
+            s.selected = step(s.selected, s.hits.len(), by)
+            s.first = reach(s.first, s.selected, shown)
+        },
+        Msg.Pick { row, open } => {
+            s.selected = row
+            if open && row < s.hits.len() && !hunter.shell.open(s.ix.path(s.hits[row])) {
+                s.notice = "Windows couldn't open that item"
+            }
+        },
+        Msg.Scroll { dy, shown } => {
+            let rows = (s.rest + dy) / ROW
+            let whole = rows.to_i64()
+            s.rest = (rows - whole.to_f32()) * ROW
+            let most = if s.hits.len() > shown { s.hits.len() - shown } else { 0 }
+            s.first = step(s.first, most + 1, whole)
+        },
         Msg.Sort { by } => {
             // The same header again flips direction.
             s.down = s.by == by && !s.down
@@ -135,9 +172,11 @@ fn update(mut s: State, move msg: Msg) needs { std.sys.Clock, std.tasks.Tasks, h
             s.order = hunter.order.all(s.ix, s.by, s.down)
             s.hits = hunter.order.arrange(s.order, s.hits)
             s.selected = 0
+            s.first = 0
         },
         Msg.Tick => {},
         Msg.Copy => { s.copy = selected_path(s) },
+        Msg.Quick => { s.flip = true },
         Msg.NextTheme => { s.theme = next_theme(s.theme, s.own) },
     }
 }
@@ -208,23 +247,25 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     let folder_w = v.width() - name_w - SIZE_W - TIME_W - 82.0
     let head = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), color: ink(t.muted), hover_color: ink(t.text), radius: 5.0, pad: ui.Insets.xy(8.0, 3.0) })
     let shown = std.num.max(((v.height() - CHROME) / ROW).to_i64(), 1).to_u64()
-    let first = s.selected / shown * shown
+    // A taller window may leave fewer rows below than fit.
+    let first = if s.hits.len() > shown { std.num.min(s.first, s.hits.len() - shown) } else { 0 }
     let last = std.num.min(first + shown, s.hits.len())
 
-    v.key(.Down, ui.Mods {}, Msg.Move { by: 1 })
-    v.key(.Up, ui.Mods {}, Msg.Move { by: -1 })
+    v.key(.Down, ui.Mods {}, Msg.Move { by: 1, shown })
+    v.key(.Up, ui.Mods {}, Msg.Move { by: -1, shown })
     v.key(.Enter, ui.Mods {}, Msg.Open)
     // On Windows Blood's `cmd` modifier is the Ctrl key.
     v.key(.Enter, ui.Mods { cmd: true }, Msg.Reveal)
     // Shift can arrive as a capital letter.
     v.key(.Char { ch: 99 }, ui.Mods { cmd: true, shift: true }, Msg.Copy)
     v.key(.Char { ch: 67 }, ui.Mods { cmd: true, shift: true }, Msg.Copy)
-    v.key(.PageDown, ui.Mods {}, Msg.Move { by: shown.to_i64() })
-    v.key(.PageUp, ui.Mods {}, Msg.Move { by: -shown.to_i64() })
+    v.key(.PageDown, ui.Mods {}, Msg.Move { by: shown.to_i64(), shown })
+    v.key(.PageUp, ui.Mods {}, Msg.Move { by: -shown.to_i64(), shown })
 
     v.col("page", ui.Box { style: page, h: .Fill, gap: 8.0 }) { mut v =>
         v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.field("query", "Hunt for a file or folder", s.query, ui.FieldSpec { h: .Fixed { pt: 44.0 }, font: .Some(ui.Font { size_pt: 17.0 }), style: box_style }, { move text => Msg.Typed { text } })
+            v.button_styled("quick", s.quick.label(), chip, Msg.Quick)
             v.button_styled("theme", "Theme", chip, Msg.NextTheme)
         }
         v.row("heads", ui.Box { gap: 14.0, align: .Center }) { mut v =>
@@ -239,13 +280,22 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
                 let style = if row == s.selected { picked } else { normal }
                 v.row("r${row - first}", ui.Box { style, h: .Fixed { pt: ROW }, gap: 14.0, align: .Center }) { mut v =>
                     v.col("name", ui.Box { style: cell, w: .Fixed { pt: name_w } }) { mut v => marked(mut v, s.ix.name(id), s.query, plain, hot) }
-                    v.col("folder", ui.Box { style: cell }) { mut v => v.text("t", folder_text(s.places, s.ix.folder(id), row == s.selected, folder_w), quiet) }
+                    v.col("folder", ui.Box { style: cell }) { mut v => v.text_box("t", folder_text(s.places, s.ix.folder(id), row == s.selected, folder_w), .Fixed { pt: 6000.0 }, .Hug, quiet) }
                     v.col("size", ui.Box { w: .Fixed { pt: SIZE_W } }) { mut v => v.text("t", if s.ix.is_dir(id) { "" } else { hunter.order.size_text(s.ix.size(id)) }, quiet) }
                     v.col("time", ui.Box { w: .Fixed { pt: TIME_W } }) { mut v => v.text("t", hunter.order.local_text(s.ix.modified(id)), quiet) }
                 }
-                v.on_click(Msg.Pick { row })
+                v.on_input({ move ev => match ev.kind {
+                    ui.InputKind.Down { button: .Left, clicks } => ui.Reply.Send(Msg.Pick { row, open: clicks == 2 }),
+                    // Only the innermost handler gets the wheel, so rows can't leave it to the list.
+                    ui.InputKind.Wheel { dy, precise, .. } => ui.Reply.Send(Msg.Scroll { dy: if precise { dy } else { dy * NOTCH }, shown }),
+                    _ => ui.Reply.Pass,
+                } })
             }
         }
+        v.on_input({ move ev => match ev.kind {
+            ui.InputKind.Wheel { dy, precise, .. } => ui.Reply.Send(Msg.Scroll { dy: if precise { dy } else { dy * NOTCH }, shown }),
+            _ => ui.Reply.Pass,
+        } })
         let status = if !s.notice.is_empty() { s.notice.clone() } else if s.ix.is_waiting() { "Scanning your files for the first time. Results will appear when it's done" } else if s.bad_query { "Keep typing: that search isn't finished" } else if s.ix.skipped > 0 { "${s.hits.len()} of ${s.ix.len()} items, ${s.ix.gap_text()}" } else { "${s.hits.len()} of ${s.ix.len()} items" }
         v.row("foot", ui.Box { gap: 14.0 }) { mut v =>
             v.text("status", status, quiet)
@@ -255,7 +305,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     }
 }
 
-pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, std.os.Libc } {
+pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme, exe: str) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     // Without a watch the regular rescans still pick changes up.
@@ -272,7 +322,11 @@ pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move 
             sh.every("refresh", TICK, Msg.Tick)
         },
         { _id, s, mut v => draw(s, mut v) },
-        { mut s, move msg, mut _cmds => if msg is .Tick { tick(mut s) } else { update(mut s, move msg) } }
+        { mut s, move msg, mut cmds =>
+            // Clicking a row must not stop the user from typing on.
+            if msg is .Pick { .. } { cmds.focus(ui.key("page").child("top").child("query")) }
+            if msg is .Tick { tick(mut s) } else { update(mut s, move msg) }
+        }
     ) {
         if !has_icon && r.is_open(0) {
             hunter.shell.set_icon("Hunter")
@@ -287,6 +341,15 @@ pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move 
             r.invalidate(0)
         }
         let now = std.perf.now_ns()
+        if s.flip {
+            s.flip = false
+            s.notice = s.quick.flip(exe, now)
+            r.invalidate(0)
+        }
+        if s.quick.check(exe, now) is .Some(news) {
+            if !news.is_empty() { s.notice = news.clone() }
+            r.invalidate(0)
+        }
         let kept = if s.live.waiting() || s.by != .Found { selected_path(s) } else { "" }
         // Before the first scan there is nothing to update; the changes are kept and replayed onto it.
         let ready = !s.ix.is_waiting() && (s.by == .Found || now - s.applied_ns > SORTED_NS)
@@ -323,6 +386,29 @@ test "the selected file is found again in a new index" {
     let hits: Vec<u32> = [ix.add("Same.txt", a, false), ix.add("Same.txt", b, false)]
     assert row_of(ix, hits, "C:\\b\\Same.txt") == 1
     assert row_of(ix, hits, "C:\\c\\Same.txt") == 0
+}
+
+test "the wheel scrolls whole rows and stops at both ends" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    for i in 0..29u64 { let _ = ix.add("f$i", root, false) }
+    let s = State { ix }
+    provide { std.tasks.PoolTasks, hunter.shell.Shell32, std.sys.Clock.Fixed } {
+        update(mut s, Msg.Typed { text: "" })
+        update(mut s, Msg.Scroll { dy: ROW * 0.6, shown: 10 })
+        assert s.first == 0
+        update(mut s, Msg.Scroll { dy: ROW * 0.6, shown: 10 })
+        assert s.first == 1 && s.selected == 0
+        update(mut s, Msg.Scroll { dy: ROW * 500.0, shown: 10 })
+        assert s.first == 20
+        // The arrow keys bring the selection back into view.
+        update(mut s, Msg.Move { by: 1, shown: 10 })
+        assert s.first == 1 && s.selected == 1
+        update(mut s, Msg.Move { by: 10, shown: 10 })
+        assert s.first == 2 && s.selected == 11
+        update(mut s, Msg.Scroll { dy: ROW * -500.0, shown: 10 })
+        assert s.first == 0
+    }
 }
 
 test "selection stays inside the list" {

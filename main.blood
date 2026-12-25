@@ -201,7 +201,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         let source = hunter.store.follow(root)
         let ix = provide { hunter.scan.Files, hunter.shell.Shell32 } { open_index(root) }
         let places = hunter.places.of_user()
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, std.os.Libc } { hunter.window.open(move ix, move source, move places, query, theme) }
+        let exe = std.sys.Process.self_path() ?? ""
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } { hunter.window.open(move ix, move source, move places, query, theme, exe) }
     }
     if command == "--update-index" {
         let root = std.sys.Env.arg(1) ?? ""
@@ -230,7 +231,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         let source = hunter.store.follow(root)
         let ix = provide { hunter.scan.Files, hunter.shell.Shell32 } { open_index(root) }
         let places = hunter.places.of_user()
-        let code = provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, std.os.Libc } { hunter.panel.run(move ix, move source, move places, theme) }
+        let code = provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.quick.Events, std.os.Libc } { hunter.panel.run(move ix, move source, move places, theme) }
         if code == 3 { complain("hunter: another app already uses Ctrl+Space\n") }
         return code
     }

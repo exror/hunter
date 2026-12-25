@@ -1,0 +1,93 @@
+/// Whether quick search is running, and a way to stop it, shared between Hunter's processes.
+/// The background process holds a named Windows event for as long as Ctrl+Space works.
+namespace hunter.quick
+
+const NAME: str = "Local\\bloodtools.Hunter.QuickSearch"
+/// EVENT_MODIFY_STATE and SYNCHRONIZE.
+const ACCESS: u32 = 0x0010_0002
+/// Opening the saved index can take a few seconds on a busy computer.
+const PATIENCE_NS: u64 = 15000000000
+
+pub extern service Events {
+    fn create(security: u64, manual_reset: i32, set: i32, name: hunter.shell.WideText) -> u64 = "CreateEventW";
+    fn open(access: u32, inherit: i32, name: hunter.shell.WideText) -> u64 = "OpenEventW";
+    fn signal(event: u64) -> i32 = "SetEvent";
+    fn wait(event: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn close(event: u64) -> i32 = "CloseHandle";
+}
+
+/// Announce that Ctrl+Space works. Windows withdraws it when this process ends. 0 on failure.
+pub fn announce() -> u64 needs { Events } {
+    let .Some(name) = hunter.shell.wide(NAME) else { return 0 }
+    Events.create(0, 1, 0, name)
+}
+
+/// Whether someone switched quick search off.
+pub fn asked_to_stop(event: u64) -> bool needs { Events } { event != 0 && Events.wait(event, 0) == 0 }
+
+pub fn is_running() -> bool needs { Events } {
+    let .Some(name) = hunter.shell.wide(NAME) else { return false }
+    let event = Events.open(ACCESS, 0, name)
+    if event == 0 { return false }
+    let _ = Events.close(event)
+    true
+}
+
+fn stop() needs { Events } {
+    let .Some(name) = hunter.shell.wide(NAME) else { return }
+    let event = Events.open(ACCESS, 0, name)
+    if event == 0 { return }
+    let _ = Events.signal(event)
+    let _ = Events.close(event)
+}
+
+/// The window's on/off switch. `on` is what is true now, not what was asked for.
+pub struct Switch {
+    pub on: bool = false
+    pub pending: bool = false
+    target: bool = false
+    asked_ns: u64 = 0
+}
+
+/// Flip quick search, now and at sign-in. Returns what to tell the user.
+pub fn Switch.flip(mut w: Switch, exe: str, now: u64) -> str needs { Events, hunter.shell.Shell32, hunter.startup.Registry } {
+    if w.pending { return "" }
+    w.target = !w.on
+    if w.target {
+        // Windows runs a program opened inside a zip from a temporary copy, which won't last until the next sign-in.
+        if hunter.fold.text(exe).contains("\\appdata\\local\\temp\\") { return "Extract Hunter from the zip first, then turn on quick search" }
+        if !hunter.shell.run_hidden(exe, "--sign-in") { return "Couldn't start quick search" }
+    } else {
+        stop()
+        if !hunter.startup.disable() {
+            w.pending = true
+            w.asked_ns = now
+            return "Quick search is off, but Windows may start it again when you sign in"
+        }
+    }
+    w.pending = true
+    w.asked_ns = now
+    ""
+}
+
+/// Notice what really happened. `None` when nothing changed.
+pub fn Switch.check(mut w: Switch, exe: str, now: u64) -> Option<str> needs { Events, hunter.startup.Registry } {
+    let was = w.on
+    w.on = is_running()
+    if w.pending && w.on == w.target {
+        w.pending = false
+        if !w.on { return .Some("Quick search is off") }
+        // Only after it works: another app may own Ctrl+Space.
+        return .Some(if hunter.startup.enable(exe) { "Press Ctrl+Space anywhere. Quick search also starts when you sign in" }
+            else { "Press Ctrl+Space anywhere. Hunter couldn't set it to start when you sign in" })
+    }
+    if w.pending && now - w.asked_ns > PATIENCE_NS {
+        w.pending = false
+        return .Some(if w.target { "Couldn't turn on quick search. Another app may be using Ctrl+Space" } else { "Couldn't turn off quick search" })
+    }
+    if was != w.on { .Some("") } else { .None }
+}
+
+pub fn Switch.label(w: Switch) -> str {
+    if w.pending { "Quick search: ..." } else if w.on { "Quick search: on" } else { "Quick search: off" }
+}

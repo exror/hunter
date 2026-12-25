@@ -16,7 +16,7 @@ pub enum Msg {
     Focus { on: bool }
     Typed { text: str }
     Move { by: i64 }
-    Pick { row: u64 }
+    Pick { row: u64, open: bool }
     Open
     Reveal
     Tick
@@ -156,7 +156,11 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.C
             search(mut s)
         },
         Msg.Move { by } => { s.selected = hunter.window.step(s.selected, s.best.len(), by) },
-        Msg.Pick { row } => { s.selected = row },
+        Msg.Pick { row, open } => {
+            s.selected = row
+            // Clicking a row must not stop the user from typing on.
+            if open { act(mut s, false) } else { cmds.focus(ui.key("panel").child("query")) }
+        },
         Msg.Tick => {},
         Msg.Copy => { s.copy = selected_path(s) },
         Msg.Open => act(mut s, false),
@@ -207,7 +211,10 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     hunter.window.marked(mut v, s.ix.name(id), s.query, name, hot)
                     v.text("folder", hunter.window.folder_text(s.places, s.ix.folder(id), row == s.selected, WIDTH - 52.0), small)
                 }
-                v.on_click(Msg.Pick { row })
+                v.on_input({ move ev => match ev.kind {
+                    ui.InputKind.Down { button: .Left, clicks } => ui.Reply.Send(Msg.Pick { row, open: clicks == 2 }),
+                    _ => ui.Reply.Pass,
+                } })
             }
         }
         let hint = if !s.notice.is_empty() { s.notice.clone() }
@@ -222,7 +229,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 /// Stay in the background and show the panel on Ctrl+Space. Returns 3 when another app owns the shortcut.
-pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, theme: hunter.theme.Theme) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, std.os.Libc } {
+pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, theme: hunter.theme.Theme) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.quick.Events, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     // Without a watch the regular rescans still pick changes up.
@@ -235,6 +242,7 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
     defer r.close()
     r.set_quit_policy(.Explicit)
     let registered = false
+    let event: u64 = 0
     while r.next(
         mut s,
         { s, mut sh =>
@@ -252,7 +260,10 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
             // On Windows Blood's `cmd` modifier is the Ctrl key.
             let _ = r.with_window(0, { mut sh => registered = sh.register_hotkey(HOTKEY, VK_SPACE, ui.Mods { cmd: true }) })
             if !registered { return 3 }
+            event = hunter.quick.announce()
         }
+        // Checked at least once a second, because the refresh timer wakes this loop.
+        if hunter.quick.asked_to_stop(event) { return 0 }
         if !s.copy.is_empty() {
             let path = s.copy.clone()
             let copied = false

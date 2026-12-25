@@ -10,7 +10,9 @@ Press **Ctrl+Space**, type part of a name, press **Enter**.
 
 ## Use it
 
-Download the zip from the releases page, extract it and double-click `hunter.exe` to open the search window. For quick search with Ctrl+Space, and everything else, use a terminal:
+Download the zip from the releases page, extract it and double-click `hunter.exe` to open the search window. Press **Quick search: off** there to turn on Ctrl+Space, now and each time you sign in. Press it again to turn it off.
+
+You can also use a terminal:
 
 ```powershell
 hunter --background                 # wait for Ctrl+Space, searching every built-in drive
@@ -25,7 +27,7 @@ hunter --start-at-sign-in on        # run in the background after sign-in ("off"
 | Key | Action |
 |---|---|
 | Ctrl+Space | Show or hide quick search |
-| Enter | Open the selected item |
+| Enter or double-click | Open the selected item |
 | Ctrl+Enter | Show it in Explorer |
 | Ctrl+Shift+C | Copy its full path |
 | Esc | Hide quick search |
