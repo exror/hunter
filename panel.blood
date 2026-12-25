@@ -86,7 +86,7 @@ fn best_of(ix: hunter.index.Index, hits: [u32], query: str, count: u64) -> Vec<u
     out
 }
 
-fn search(mut s: State) needs { std.tasks.Tasks } {
+fn search(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
     s.selected = 0
     if s.query.trim().is_empty() {
         s.best = []
@@ -94,7 +94,7 @@ fn search(mut s: State) needs { std.tasks.Tasks } {
         return
     }
     try {
-        let ops = hunter.query.parse(s.query)?
+        let ops = hunter.query.read(s.query)?
         let hits = hunter.catalog.find(s.ix, ops)
         s.total = hits.len()
         s.best = best(s.ix, hits, s.query.trim().clone(), SHOWN)
@@ -110,7 +110,7 @@ fn hide(mut s: State) {
 }
 
 /// Swap in a newer index, keeping the search and the selected file.
-fn tick(mut s: State) needs { std.sys.Fs, std.tasks.Tasks, hunter.shell.Shell32 } {
+fn tick(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, hunter.shell.Shell32 } {
     let newer = s.source.poll()
     if !(newer is .Some(_)) { return }
     let kept = if s.selected < s.best.len() { s.ix.path(s.best[s.selected]) } else { "" }
@@ -125,7 +125,7 @@ fn tick(mut s: State) needs { std.sys.Fs, std.tasks.Tasks, hunter.shell.Shell32 
     s.selected = hunter.window.row_of(s.ix, s.best, kept)
 }
 
-fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.tasks.Tasks, hunter.shell.Shell32 } {
+fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.tasks.Tasks, hunter.shell.Shell32 } {
     s.notice = ""
     match move msg {
         Msg.Toggle => {
@@ -206,7 +206,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 /// Stay in the background and show the panel on Ctrl+Space. Returns 3 when another app owns the shortcut.
-pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, theme: hunter.theme.Theme) -> u8 needs { std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop } {
+pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, theme: hunter.theme.Theme) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop } {
     let s = State { ix, source, places, theme }
     let (screen_w, screen_h) = hunter.shell.screen()
     let origin = ui.app.Point.new((screen_w - WIDTH) / 2.0, screen_h * 0.2)

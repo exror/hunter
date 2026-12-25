@@ -7,9 +7,9 @@ fn complain(text: str) needs { std.sys.Stdio } {
 }
 
 /// Print every match below a folder. Exit codes: 0 done, 1 unreadable folder or output, 2 unfinished query.
-fn print_matches(root: str, query: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hunter.scan.Files } {
+fn print_matches(root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hunter.scan.Files } {
     try {
-        let ops = hunter.query.parse(query)?
+        let ops = hunter.query.read(query)?
         // The scan skips folders it can't read, so check the starting folder here.
         let _ = std.sys.Fs.list(root)?
         let ix = hunter.scan.folder(root)
@@ -75,7 +75,7 @@ fn set_startup(choice: str) -> u8 needs { std.sys.Process, std.sys.Stdio, hunter
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let .Some(command) = std.sys.Env.arg(0) else {
         complain(USAGE)
         return 2

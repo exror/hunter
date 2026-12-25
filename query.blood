@@ -10,6 +10,8 @@ pub enum Op {
     /// File size in bytes, both ends included.
     Size { low: u64, high: u64 }
     Kind { dir: bool }
+    /// Modified time in nanoseconds since 1970, both ends included.
+    Modified { low: i64, high: i64 }
     /// A regular expression, matched anywhere in the name.
     Regex { matcher: regex.Matcher }
     Not
@@ -21,9 +23,136 @@ pub struct Unfinished { at: u64 }
 
 /// What a query can ask about an entry besides its name.
 @derive(Copy)
-pub struct Facts { size: u64 = 0, dir: bool = false }
+pub struct Facts { size: u64 = 0, dir: bool = false, modified: i64 = 0 }
 
-struct Parser { at: u64 = 0, ops: Vec<Op> = [] }
+struct Parser { at: u64 = 0, ops: Vec<Op> = [], today: i64 = -1 }
+
+const DAY_NS: i64 = 86400000000000
+const EARLIEST: i64 = -9223372036854775807
+const LATEST: i64 = 9223372036854775807
+
+/// Days since 1970-01-01, for years from 1970 on.
+fn day_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// First day of the month `by` months away from the one holding `day`.
+fn month_start(day: i64, by: i64) -> i64 {
+    let year: i64 = 1970
+    while day_of(year + 1, 1, 1) <= day { year = year + 1 }
+    let month: i64 = 1
+    while month < 12 && day_of(year, month + 1, 1) <= day { month = month + 1 }
+    let index = year * 12 + month - 1 + by
+    day_of(index / 12, index % 12 + 1, 1)
+}
+
+fn year_start(day: i64, by: i64) -> i64 {
+    let year: i64 = 1970
+    while day_of(year + 1, 1, 1) <= day { year = year + 1 }
+    day_of(year + by, 1, 1)
+}
+
+fn number(d: [u8]) -> Option<i64> {
+    if d.len == 0 || d.len > 4 { return .None }
+    let n: i64 = 0
+    for b in d {
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b - 48).to_i64()
+    }
+    .Some(n)
+}
+
+/// The days a date word covers, as first day and the day after the last.
+fn days_in(text: str, today: i64) -> Option<(i64, i64)> {
+    let d: [u8] = text
+    if today >= 0 {
+        if text == "today" { return .Some((today, today + 1)) }
+        if text == "yesterday" { return .Some((today - 1, today)) }
+        if text == "thismonth" { return .Some((month_start(today, 0), month_start(today, 1))) }
+        if text == "lastmonth" { return .Some((month_start(today, -1), month_start(today, 0))) }
+        if text == "thisyear" { return .Some((year_start(today, 0), year_start(today, 1))) }
+        if text == "lastyear" { return .Some((year_start(today, -1), year_start(today, 0))) }
+        if d.len > 1 && d[d.len - 1] == 100 {
+            let n = number(d[0..d.len - 1]) ?? return .None
+            // "7d" is today and the six days before it.
+            return if n > 0 { .Some((today + 1 - n, today + 1)) } else { .None }
+        }
+    }
+    if d.len != 4 && d.len != 7 && d.len != 10 { return .None }
+    let year = number(d[0..4]) ?? return .None
+    if year < 1971 || year > 2260 { return .None }
+    if d.len == 4 { return .Some((day_of(year, 1, 1), day_of(year + 1, 1, 1))) }
+    if d[4] != 45 { return .None }
+    let month = number(d[5..7]) ?? return .None
+    if month < 1 || month > 12 { return .None }
+    let first = day_of(year, month, 1)
+    let next = if month == 12 { day_of(year + 1, 1, 1) } else { day_of(year, month + 1, 1) }
+    if d.len == 7 { return .Some((first, next)) }
+    if d[7] != 45 { return .None }
+    let day = number(d[8..10]) ?? return .None
+    if day < 1 || first + day > next { return .None }
+    .Some((first + day - 1, first + day))
+}
+
+/// "today", ">2026-12", "<=2026-12-24" or "2025..2026-06", as a span of local time.
+fn date_op(text: str, today: i64) -> Option<Op> {
+    if text.starts_with(">=") {
+        let span = days_in(text[2..text.len()], today) ?? return .None
+        return .Some(Op.Modified { low: span.0 * DAY_NS, high: LATEST })
+    }
+    if text.starts_with("<=") {
+        let span = days_in(text[2..text.len()], today) ?? return .None
+        return .Some(Op.Modified { low: EARLIEST, high: span.1 * DAY_NS - 1 })
+    }
+    if text.starts_with(">") {
+        let span = days_in(text[1..text.len()], today) ?? return .None
+        return .Some(Op.Modified { low: span.1 * DAY_NS, high: LATEST })
+    }
+    if text.starts_with("<") {
+        let span = days_in(text[1..text.len()], today) ?? return .None
+        return .Some(Op.Modified { low: EARLIEST, high: span.0 * DAY_NS - 1 })
+    }
+    if (try std.text.find(text, "..")) is .Ok(cut) {
+        let from = days_in(text[0..cut], today) ?? return .None
+        let to = days_in(text[cut + 2..text.len()], today) ?? return .None
+        return .Some(Op.Modified { low: from.0 * DAY_NS, high: to.1 * DAY_NS - 1 })
+    }
+    let span = days_in(text, today) ?? return .None
+    .Some(Op.Modified { low: span.0 * DAY_NS, high: span.1 * DAY_NS - 1 })
+}
+
+/// The moment a local clock showed `local`, using the offset in force on that date.
+fn to_utc(local: i64) -> i64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let guess = local - std.sys.Clock.zone_offset(std.time.Timestamp { ns: local })? * 1000000000
+    local - std.sys.Clock.zone_offset(std.time.Timestamp { ns: guess })? * 1000000000
+}
+
+/// Parse a search as typed by the user: words such as `today` and all dates mean this computer's local time.
+pub fn read(text: str) -> Vec<Op> needs { std.sys.Clock } fails { Unfinished } {
+    if !std.text.ascii_lower_str(text).contains("dm:") { return parse(text)? }
+    try {
+        let now = std.sys.Clock.wall()
+        let today = (now.ns / 1000000000 + std.sys.Clock.zone_offset(now)?) / 86400
+        let ops = parse_on(text, today)?
+        for i in 0..ops.len() {
+            let span: Option<(i64, i64)> = match ops[i] { .Modified { low, high } => .Some((low, high)), _ => .None }
+            if span is .Some(s) {
+                let low = if s.0 == EARLIEST { s.0 } else { to_utc(s.0)? }
+                let high = if s.1 == LATEST { s.1 } else { to_utc(s.1 + 1)? - 1 }
+                ops[i] = Op.Modified { low, high }
+            }
+        }
+        ops
+    } catch {
+        // Without a time zone the dates would be wrong, and files silently left out.
+        std.sys.IoError { .. } => fail Unfinished { at: 0 },
+        Unfinished { at } => fail Unfinished { at },
+    }
+}
 
 const NO_LIMIT: u64 = 0xffff_ffff_ffff_ffff
 
@@ -82,6 +211,11 @@ fn size_op(text: str) -> Option<Op> {
 fn push_term(mut p: Parser, text: str, wild: bool, path: bool, at: u64) fails { Unfinished } {
     if text.starts_with("size:") {
         let .Some(op) = size_op(text[5..text.len()]) else { fail Unfinished { at } }
+        p.ops.push(move op)
+        return
+    }
+    if text.starts_with("dm:") {
+        let .Some(op) = date_op(text[3..text.len()], p.today) else { fail Unfinished { at } }
         p.ops.push(move op)
         return
     }
@@ -176,10 +310,11 @@ fn parse_text(src: [u8], mut p: Parser) fails { Unfinished } {
     // A term that starts with a quote is always plain text.
     let literal = at_byte(src, p, 34)
     let size_prefix: [u8] = "size:"
+    let date_prefix: [u8] = "dm:"
     while p.at < src.len {
         let b = src[p.at]
         // `size:>5mb` and `size:<5mb`: here the brackets compare instead of grouping.
-        if (b == 60 || b == 62) && !literal && !quoted && out.view_of() == size_prefix {
+        if (b == 60 || b == 62) && !literal && !quoted && (out.view_of() == size_prefix || out.view_of() == date_prefix) {
             out.push(b)
             p.at = p.at + 1
             continue
@@ -215,9 +350,12 @@ fn parse_text(src: [u8], mut p: Parser) fails { Unfinished } {
     }
 }
 
-pub fn parse(text: str) -> Vec<Op> fails { Unfinished } {
+pub fn parse(text: str) -> Vec<Op> fails { Unfinished } { parse_on(text, -1)? }
+
+/// `today` counts days since 1970; without it, words such as `today` are refused.
+fn parse_on(text: str, today: i64) -> Vec<Op> fails { Unfinished } {
     let src: [u8] = text
-    let p = Parser {}
+    let p = Parser { today }
     while true {
         parse_and(src, mut p)?
         if p.at >= src.len { break }
@@ -307,6 +445,14 @@ pub fn uses_size(ops: Vec<Op>) -> bool {
     false
 }
 
+/// Whether any term asks about the modified date.
+pub fn uses_date(ops: Vec<Op>) -> bool {
+    for op in ops {
+        if op is .Modified { .. } { return true }
+    }
+    false
+}
+
 /// Whether any wildcard has to be matched against the full path.
 pub fn uses_wild_path(ops: Vec<Op>) -> bool {
     for op in ops {
@@ -381,6 +527,8 @@ pub fn matches_in(ops: Vec<Op>, name: [u8], path: [u8], inside: [u8], facts: Fac
             },
             .Size { low, high } => stack.push(!facts.dir && facts.size >= low && facts.size <= high),
             .Kind { dir } => stack.push(facts.dir == dir),
+            // 0 means the date is unknown.
+            .Modified { low, high } => stack.push(facts.modified != 0 && facts.modified >= low && facts.modified <= high),
             .Regex { matcher } => stack.push(regex.is_match_bytes(matcher, name)),
             .Not => {
                 let a = stack.pop() ?? false
@@ -485,6 +633,41 @@ test "size compares, takes ranges and still works inside a group" {
     assert hit_with("size:1mb..2mb", "c:\\a", f)?
     assert !hit_with("size:<2mb", "c:\\a", f)?
     assert hit_with("<size:>1mb a> | zzz", "c:\\a", f)?
+}
+
+fn dated(query: str, today: i64, day: i64) -> bool fails { Unfinished } {
+    let stack = Vec<bool>.new()
+    let ops = parse_on(query, today)?
+    // The last nanosecond of the day, which an off-by-one would lose.
+    matches(ops, "a", "a", Facts { modified: day * DAY_NS + DAY_NS - 1 }, mut stack)
+}
+
+test "dates cover whole days, months and years" {
+    let day = day_of(2026, 12, 25)
+    assert day == 20812
+    assert day_of(2000, 2, 29) == 11016
+    assert dated("dm:2026-12-25", -1, day)? && !dated("dm:2026-12-25", -1, day + 1)?
+    assert dated("dm:2026-12", -1, day_of(2026, 12, 31))? && !dated("dm:2026-12", -1, day_of(2027, 1, 1))?
+    assert dated("dm:2024-02-29", -1, day_of(2024, 2, 29))?
+    assert dated("dm:2025..2026-01", -1, day_of(2026, 1, 31))?
+    assert !dated("dm:>2026-12-24", -1, day - 1)? && dated("dm:>2026-12-24", -1, day)?
+    assert dated("dm:<=2026-12-25", -1, day)? && !dated("dm:<2026-12-25", -1, day)?
+}
+
+test "date words follow the calendar" {
+    let today = day_of(2026, 1, 15)
+    assert dated("dm:today", today, today)? && dated("dm:yesterday", today, today - 1)?
+    assert dated("dm:7d", today, today - 6)? && !dated("dm:7d", today, today - 7)?
+    assert dated("dm:lastmonth", today, day_of(2025, 12, 1))? && !dated("dm:lastmonth", today, day_of(2026, 1, 1))?
+    assert dated("dm:thismonth", today, day_of(2026, 1, 31))?
+    assert dated("dm:lastyear", today, day_of(2025, 12, 31))? && !dated("dm:thisyear", today, day_of(2025, 12, 31))?
+}
+
+test "impossible dates are unfinished" {
+    for bad in ["dm:", "dm:>", "dm:2026-13", "dm:2026-02-29", "dm:2026-1", "dm:soon", "dm:0d", "dm:today"] {
+        let failed = try { let _ = parse(bad)?; false } catch { Unfinished { .. } => true }
+        assert failed
+    }
 }
 
 test "file and folder filter by kind, with or without text" {

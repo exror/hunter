@@ -67,6 +67,7 @@ struct Checker {
     on_path: bool
     wild_path: bool
     sized: bool
+    dated: bool
     stack: Vec<bool> = []
     has_folder: bool = false
     folder: u32 = 0
@@ -82,13 +83,14 @@ fn Checker.of(ops: Vec<hunter.query.Op>) -> Checker {
         wild_path: hunter.query.uses_wild_path(ops)
         // Sizes live in their own column; leave it out of the cache unless the search needs it.
         sized: hunter.query.uses_size(ops)
+        dated: hunter.query.uses_date(ops)
     }
 }
 
 fn Checker.passes(mut c: Checker, ix: hunter.index.Index, ops: Vec<hunter.query.Op>, id: u32) -> bool {
     if !ix.is_live(id) { return false }
     let name = ix.folded_name(id)
-    let facts = hunter.query.Facts { size: if c.sized { ix.size(id) } else { 0 }, dir: ix.is_dir(id) }
+    let facts = hunter.query.Facts { size: if c.sized { ix.size(id) } else { 0 }, dir: ix.is_dir(id), modified: if c.dated { ix.modified(id) } else { 0 } }
     let parent = ix.parent(id)
     // A root's name is its whole path.
     if !c.on_path || parent == hunter.index.NO_PARENT {
@@ -193,14 +195,14 @@ fn find_plainly(ix: hunter.index.Index, ops: Vec<hunter.query.Op>) -> Vec<u32> {
         let id = i.to_u32()
         if !ix.is_live(id) { continue }
         let path = hunter.fold.text(ix.path(id))
-        let facts = hunter.query.Facts { size: ix.size(id), dir: ix.is_dir(id) }
+        let facts = hunter.query.Facts { size: ix.size(id), dir: ix.is_dir(id), modified: ix.modified(id) }
         if hunter.query.matches(ops, ix.folded_name(id), path, facts, mut stack) { hits.push(id) }
     }
     hits
 }
 
 /// Times searches over a real index, including picking the seven best. Rotates through them so none is simply repeated.
-pub fn time_searches(ix: hunter.index.Index, queries: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+pub fn time_searches(ix: hunter.index.Index, queries: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     try {
         std.sys.Stdio.write_out("Hunter holds ${ix.len()} items\n")?
         let times = Vec<Vec<u64>>.new()
@@ -212,7 +214,7 @@ pub fn time_searches(ix: hunter.index.Index, queries: Vec<str>) -> u8 needs { st
         for _ in 0..15u64 {
             for q in 0..queries.len() {
                 let start = std.perf.now_ns()
-                let hits = find(ix, hunter.query.parse(queries[q])?)
+                let hits = find(ix, hunter.query.read(queries[q])?)
                 let _ = hunter.panel.best(ix, hits, queries[q], 7).len().black_box()
                 times[q].push((std.perf.now_ns() - start) / 1000)
                 counts[q] = hits.len()
@@ -225,7 +227,7 @@ pub fn time_searches(ix: hunter.index.Index, queries: Vec<str>) -> u8 needs { st
         }
         let wrong: u64 = 0
         for text in queries {
-            let ops = hunter.query.parse(text)?
+            let ops = hunter.query.read(text)?
             if find(ix, ops) != find_plainly(ix, ops) {
                 wrong = wrong + 1
                 std.sys.Stdio.write_out("WRONG RESULTS for $text\n")?

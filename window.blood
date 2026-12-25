@@ -54,9 +54,9 @@ pub struct State {
 }
 
 /// Rerun the search. An unfinished group or quote keeps the last results on screen.
-fn refresh(mut s: State) needs { std.tasks.Tasks } {
+fn refresh(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
     try {
-        let ops = hunter.query.parse(s.query)?
+        let ops = hunter.query.read(s.query)?
         s.hits = hunter.catalog.find(s.ix, ops)
         if s.by != .Found { s.hits = hunter.order.arrange(s.order, s.hits) }
         s.selected = 0
@@ -80,7 +80,7 @@ fn next_theme(t: hunter.theme.Theme, own: hunter.theme.Theme) -> hunter.theme.Th
 }
 
 /// Swap in a newer index, keeping the search and the selected file.
-fn tick(mut s: State) needs { std.sys.Fs, std.tasks.Tasks, hunter.shell.Shell32 } {
+fn tick(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, hunter.shell.Shell32 } {
     let newer = s.source.poll()
     if !(newer is .Some(_)) { return }
     let kept = if s.selected < s.hits.len() { s.ix.path(s.hits[s.selected]) } else { "" }
@@ -95,7 +95,7 @@ fn tick(mut s: State) needs { std.sys.Fs, std.tasks.Tasks, hunter.shell.Shell32 
     s.selected = row_of(s.ix, s.hits, kept)
 }
 
-fn update(mut s: State, move msg: Msg) needs { std.tasks.Tasks, hunter.shell.Shell32 } {
+fn update(mut s: State, move msg: Msg) needs { std.sys.Clock, std.tasks.Tasks, hunter.shell.Shell32 } {
     s.notice = ""
     match move msg {
         Msg.Open => {
@@ -178,7 +178,7 @@ pub fn chrome(t: hunter.theme.Theme) -> ui.tokens.Theme {
     if sum > 384 { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
 }
 
-fn draw(s: State, mut v: ui.View<Msg>) {
+fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     let t = s.theme
     let page = v.style(ui.Style { bg: ink(t.background), color: ink(t.text), pad: ui.Insets.all(12.0) })
     let box_style = v.style(ui.Style { bg: ink(t.surface), color: ink(t.text), border: ink(t.border), border_w: 1.0, radius: 8.0 })
@@ -223,7 +223,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     v.col("name", ui.Box { style: cell, w: .Fixed { pt: name_w } }) { mut v => marked(mut v, s.ix.name(id), s.query, plain, hot) }
                     v.col("folder", ui.Box { style: cell }) { mut v => v.text("t", folder_text(s.places, s.ix.folder(id), row == s.selected, folder_w), quiet) }
                     v.col("size", ui.Box { w: .Fixed { pt: SIZE_W } }) { mut v => v.text("t", if s.ix.is_dir(id) { "" } else { hunter.order.size_text(s.ix.size(id)) }, quiet) }
-                    v.col("time", ui.Box { w: .Fixed { pt: TIME_W } }) { mut v => v.text("t", hunter.order.time_text(s.ix.modified(id)), quiet) }
+                    v.col("time", ui.Box { w: .Fixed { pt: TIME_W } }) { mut v => v.text("t", hunter.order.local_text(s.ix.modified(id)), quiet) }
                 }
                 v.on_click(Msg.Pick { row })
             }
@@ -237,7 +237,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme) -> u8 needs { std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop } {
+pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop } {
     let s = State { ix, source, places, query: query.clone(), theme, own: theme }
     refresh(mut s)
     let has_icon = false
@@ -297,7 +297,7 @@ test "typing searches, and an open quote keeps the last results" {
     let root = ix.add("C:", hunter.index.NO_PARENT, true)
     let _ = ix.add("fox.txt", root, false)
     let s = State { ix }
-    provide { std.tasks.PoolTasks, hunter.shell.Shell32 } {
+    provide { std.tasks.PoolTasks, hunter.shell.Shell32, std.sys.Clock.Fixed } {
         update(mut s, Msg.Typed { text: "fox" })
         assert s.hits.len() == 1 && !s.bad_query
         update(mut s, Msg.Sort { by: .Name })

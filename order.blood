@@ -108,6 +108,13 @@ pub fn time_text(ns: i64) -> str {
     "$year-${two(month)}-${two(day)} ${two(minutes / 60 % 24)}:${two(minutes % 60)}"
 }
 
+/// Like `time_text`, on this computer's clock. Empty when unknown.
+pub fn local_text(ns: i64) -> str needs { std.sys.Clock } {
+    if ns <= 0 { return "" }
+    let offset = std.sys.Clock.zone_offset(std.time.Timestamp { ns }) ?? return ""
+    time_text(ns + offset * 1000000000)
+}
+
 test "each order sorts both ways and ties keep index order" {
     let ix = hunter.index.Index.new()
     let root = ix.add("C:", hunter.index.NO_PARENT, true)
