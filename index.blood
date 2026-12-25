@@ -17,6 +17,8 @@ pub struct Index {
     skipped: u64 = 0
     /// When the scan began, in nanoseconds since 1970. Changes after this may not be in it.
     scanned_at: i64 = 0
+    /// Entries without a parent: the drives or folders being searched.
+    roots: Vec<u32> = []
 }
 
 pub fn Index.new() -> Index { Index {} }
@@ -42,6 +44,7 @@ pub fn Index.add(mut ix: Index, name: str, parent: u32, dir: bool) -> u32 {
     ix.live.push(true)
     ix.sizes.push(0)
     ix.times.push(0)
+    if parent == NO_PARENT { ix.roots.push(id) }
     id
 }
 

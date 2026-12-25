@@ -4,17 +4,25 @@ namespace hunter.live
 /// `created` means a folder may be new or replaced, so its contents are read again: Windows reports a folder
 /// that was moved in, but not the files that came with it.
 pub fn refresh(mut ix: hunter.index.Index, path: str, created: bool) needs { hunter.scan.Files } {
-    let here = ix.name(0)
-    while here.ends_with("\\") { here = here[0..here.len() - 1].clone() }
     let low = hunter.fold.text(path)
-    let base = hunter.fold.text(here)
-    base.push("\\")
-    if !low.starts_with(base) || low.len() == base.len() { return }
-    let rest = path[base.len()..path.len()].clone()
+    let here = ""
+    let at: u32 = hunter.index.NO_PARENT
+    for root in ix.roots {
+        let name = ix.name(root)
+        while name.ends_with("\\") { name = name[0..name.len() - 1].clone() }
+        let base = hunter.fold.text(name)
+        base.push("\\")
+        if low.starts_with(base) && low.len() > base.len() {
+            here = name
+            at = root
+            break
+        }
+    }
+    if at == hunter.index.NO_PARENT { return }
+    let rest = path[here.len() + 1..path.len()].clone()
     let parts = Vec<str>.new()
     for part in rest.split("\\") { if !part.is_empty() { parts.push(part.clone()) } }
 
-    let at: u32 = 0
     for i in 0..parts.len() {
         let last = i + 1 == parts.len()
         here.push("\\")
@@ -134,6 +142,15 @@ test "only changes since the scan began are replayed" {
     assert t.queue[0].path == "C:\\3"
 }
 
+/// Watch every folder in a `|` list. One that can't be watched is still covered by the regular rescans.
+pub fn attach(mut w: watch.Watch, roots: str) -> bool needs { std.sys.Fs } {
+    let all = !roots.is_empty()
+    for root in roots.split("|") {
+        if !root.is_empty() && w.attach(root) is .None { all = false }
+    }
+    all
+}
+
 pub fn config() -> watch.Config { watch.Config { ignore: [], coalesce_ms: 50, gitignore: false } }
 
 fn live_paths(ix: hunter.index.Index) -> Vec<str> {
@@ -155,7 +172,7 @@ fn compare(root: str, seconds: u64) -> u8 needs { hunter.scan.Files, std.os.Libc
     let w = watch.Watch.open(config())?
     defer watch.Watch.close(move w)
     // Listen before scanning, so nothing can change unseen in between.
-    if w.attach(root) is .None { return 4 }
+    if !attach(mut w, root) { return 4 }
     let ix = hunter.scan.folder(root)
     std.sys.Stdio.write_out("following ${ix.len()} items\n")?
     let until = std.perf.now_ns() + seconds * 1000000000

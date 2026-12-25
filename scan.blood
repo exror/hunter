@@ -169,12 +169,39 @@ pub fn look(path: str) -> Look needs { Files } {
     .There { found: found_in(data) }
 }
 
-/// Index a folder tree. Folders that can't be read are listed, stay empty and are counted in `skipped`.
+/// Index one folder tree, or several separated by `|`, which no Windows path can contain.
+/// Folders that can't be read are listed, stay empty and are counted in `skipped`.
 pub fn folder(root: str) -> hunter.index.Index needs { Files } {
     let ix = hunter.index.Index.new()
-    let top = ix.add(root, hunter.index.NO_PARENT, true)
-    fill(mut ix, top)
+    for part in root.split("|") {
+        if part.is_empty() { continue }
+        let top = ix.add(part, hunter.index.NO_PARENT, true)
+        fill(mut ix, top)
+    }
     ix
+}
+
+pub extern service Drives {
+    fn present() -> u32 = "GetLogicalDrives";
+    fn kind(root: hunter.shell.WideText) -> u32 = "GetDriveTypeW";
+}
+
+const DRIVE_FIXED: u32 = 3
+
+/// Every built-in drive, as "C:\|E:\". Network, optical and removable drives are left out.
+pub fn fixed_drives() -> str needs { Drives } {
+    let mask = Drives.present()
+    let letters: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let out = ""
+    for i in 0..26u64 {
+        if (mask >> i.to_u32()) & 1 == 0 { continue }
+        let root = "${std.text.from_utf8_lossy(letters[i..i + 1])}:\\"
+        let .Some(wide) = hunter.shell.wide(root) else { continue }
+        if Drives.kind(wide) != DRIVE_FIXED { continue }
+        if !out.is_empty() { out.push("|") }
+        out.push(root)
+    }
+    out
 }
 
 /// Add everything below a folder that is already in the index.

@@ -252,7 +252,7 @@ pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move 
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     // Without a watch the regular rescans still pick changes up.
-    if !source.root.is_empty() { let _ = w.attach(source.root) }
+    let _ = hunter.live.attach(mut w, source.root)
     let s = State { ix, source, places, query: query.clone(), theme, own: theme }
     refresh(mut s)
     let has_icon = false

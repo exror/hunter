@@ -11,7 +11,7 @@ fn print_matches(root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs,
     try {
         let ops = hunter.query.read(query)?
         // The scan skips folders it can't read, so check the starting folder here.
-        let _ = std.sys.Fs.list(root)?
+        for part in root.split("|") { let _ = std.sys.Fs.list(part)? }
         let ix = hunter.scan.folder(root)
         let out = std.bytes.Bytes.new()
         for id in hunter.catalog.find(ix, ops) {
@@ -33,11 +33,19 @@ fn print_matches(root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs,
     }
 }
 
+/// What to search when no folder was given: every built-in drive.
+fn default_root() -> str needs { std.sys.Env, hunter.scan.Drives } {
+    let drives = hunter.scan.fixed_drives()
+    if drives.is_empty() { std.sys.home_dir() ?? "." } else { drives }
+}
+
 /// Rescan a folder and replace its saved index.
 fn update_index(root: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Files } {
     let .Some(path) = hunter.store.path_for(root) else { return 2 }
     // An unreadable folder, such as an unplugged drive, must not wipe a good index.
-    if (try std.sys.Fs.list(root)) is .Err(_) { return 1 }
+    for part in root.split("|") {
+        if (try std.sys.Fs.list(part)) is .Err(_) { return 1 }
+    }
     if hunter.store.save(path, scan_now(root)) { 0 } else { 1 }
 }
 
@@ -106,7 +114,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         return provide { hunter.volume.Win32 } { hunter.volume.report(drive) }
     }
     if command == "--window" {
-        let root = std.sys.Env.arg(1) ?? std.sys.home_dir() ?? "."
+        let root = std.sys.Env.arg(1) ?? provide { hunter.scan.Drives } { default_root() }
         let query = std.sys.Env.arg(2) ?? ""
         let .Some(theme) = hunter.theme.load(std.sys.Env.arg(3) ?? "dark") else {
             complain("hunter: unknown theme or invalid theme file\n")
@@ -133,7 +141,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         if command == "--sign-in" {
             let _ = provide { hunter.startup.Console } { hunter.startup.Console.detach() }
         }
-        let root = std.sys.Env.arg(1) ?? std.sys.home_dir() ?? "."
+        let root = std.sys.Env.arg(1) ?? provide { hunter.scan.Drives } { default_root() }
         let .Some(theme) = hunter.theme.load(std.sys.Env.arg(2) ?? "dark") else {
             complain("hunter: unknown theme or invalid theme file\n")
             return 2

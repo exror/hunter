@@ -218,7 +218,7 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     // Without a watch the regular rescans still pick changes up.
-    if !source.root.is_empty() { let _ = w.attach(source.root) }
+    let _ = hunter.live.attach(mut w, source.root)
     let s = State { ix, source, places, theme }
     let (screen_w, screen_h) = hunter.shell.screen()
     let origin = ui.app.Point.new((screen_w - WIDTH) / 2.0, screen_h * 0.2)

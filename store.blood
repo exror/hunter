@@ -64,6 +64,7 @@ pub fn decode(d: [u8]) -> hunter.index.Index fails { BadIndex } {
         if end > name_bytes || (parent != hunter.index.NO_PARENT && parent.to_u64() >= i) { fail BadIndex {} }
         ix.starts.push(end)
         ix.parents.push(parent)
+        if parent == hunter.index.NO_PARENT { ix.roots.push(i.to_u32()) }
         ix.sizes.push(u64_at(d, at + 8))
         ix.times.push(u64_at(d, at + 16).to_i64())
         ix.dirs.push((d[at + 24] & FLAG_DIR) != 0)
@@ -89,7 +90,12 @@ pub fn path_for(root: str) -> Option<str> needs { std.sys.Env } {
 pub fn load(path: str, root: str) -> Option<hunter.index.Index> needs { std.sys.Fs } {
     let data = std.sys.Fs.read(path) ?? return .None
     let ix = decode(data.view_of()) ?? return .None
-    if ix.len() == 0 || std.text.ascii_lower_str(ix.name(0)) != std.text.ascii_lower_str(root) { return .None }
+    let made_for = ""
+    for id in ix.roots {
+        if !made_for.is_empty() { made_for.push("|") }
+        made_for.push(ix.name(id))
+    }
+    if made_for.is_empty() || std.text.ascii_lower_str(made_for) != std.text.ascii_lower_str(root) { return .None }
     .Some(ix)
 }
 
@@ -177,6 +183,7 @@ test "a saved index comes back the same" {
     assert ix.size(2) == 5000000000 && ix.modified(2) == 946684800000000000
     assert ix.is_dir(1) && !ix.is_dir(2)
     assert !ix.is_live(3)
+    assert ix.roots == [0]
     assert ix.search(["plan"]).len() == 1
     assert ix.search(["\u{c9}T\u{c9}"]).len() == 1
 }
