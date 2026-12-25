@@ -36,6 +36,8 @@ pub struct Settings {
     remember: bool = true
     /// Place in `SHORTCUTS`.
     shortcut: u64 = 0
+    /// Draw with the graphics card. Read when Hunter starts.
+    graphics_card: bool = false
 }
 
 fn yes(on: bool) -> str { if on { "yes" } else { "no" } }
@@ -51,6 +53,7 @@ fn print(s: Settings) -> str {
     out.push("usual names = ${yes(s.usual_names)}\n")
     out.push("remember searches = ${yes(s.remember)}\n")
     out.push("shortcut = ${SHORTCUTS[s.shortcut]}\n")
+    out.push("draw with graphics card = ${yes(s.graphics_card)}\n")
     out
 }
 
@@ -76,6 +79,7 @@ fn parse(text: str) -> Settings {
         else if key == "full paths" { s.full_paths = value == "yes" }
         else if key == "usual names" { s.usual_names = value == "yes" }
         else if key == "remember searches" { s.remember = value == "yes" }
+        else if key == "draw with graphics card" { s.graphics_card = value == "yes" }
         else if key == "shortcut" {
             for i in 0..SHORTCUTS.len { if value == SHORTCUTS[i] { s.shortcut = i } }
         }
@@ -236,7 +240,7 @@ fn why(text: str) -> str { try { let _ = clean_folder(text)?; "" } catch { Refus
 
 test "settings survive being written and read, and junk lines are skipped" {
     let s = Settings {
-        theme: "My = theme", skipped: ["E:\\"], folders: ["\\\\nas\\my music", "D:\\Work"], full_paths: true, usual_names: false, remember: false, shortcut: 2
+        theme: "My = theme", skipped: ["E:\\"], folders: ["\\\\nas\\my music", "D:\\Work"], full_paths: true, usual_names: false, remember: false, shortcut: 2, graphics_card: true
         names: [Name { folder: "C:\\my stuff", label: "my stuff > all" }], left_out: ["node_modules", "D:\\Old = new"]
     }
     assert parse(print(s)) == s

@@ -13,21 +13,22 @@ Press **Ctrl+Space**, type part of a name, press **Enter**.
 Download the zip from the releases page, extract it and double-click `hunter.exe`. The search window opens, and Hunter's icon appears by the clock. From then on:
 
 - **Ctrl+Space** opens quick search anywhere.
-- **Click the icon** to open the search window. Closing that window leaves quick search running.
+- **Click the icon** to open the search window. Closing that window leaves quick search running. Both search the same index, so it is only in memory once.
 - **Right-click the icon** to choose whether Hunter starts when you sign in, or to quit. Windows may tuck the icon under the **^** arrow; drag it out to keep it in view.
 
 Hunter starts when you sign in unless you turn that off. If another app already uses Ctrl+Space, Hunter says so and takes the shortcut once it's free.
 
 ## Settings
 
-Click the gear in the search window, or press **Ctrl+,**. Changes reach quick search within a second or so.
+Click the gear in the search window, or press **Ctrl+,**. Quick search follows the same settings.
 
 - **Theme:** start from one of eleven themes, change any color, and save the result under a name of your own.
 - **Folders to search:** switch drives off, and add folders or network shares such as `\\server\share`.
 - **Folders to leave out:** hide every folder with some name, such as `node_modules` or `build-*`, or a single folder such as `D:\Backups`, with everything in it.
 - **How folders are shown:** show full paths, or give folders your own names, so `C:\my stuff\photos` reads `my stuff\photos`. Names only change what you see: opening, copying and searching use the real path.
-- **Quick search:** turn the background app off altogether, choose other keys than Ctrl+Space, and choose whether Hunter starts when you sign in.
+- **Quick search:** turn it off, so Hunter ends when you close the window, choose other keys than Ctrl+Space, and choose whether Hunter starts when you sign in.
 - **History:** stop remembering recent searches.
+- **Drawing:** use the graphics card. This is off by default, because some graphics drivers keep the processor busy while Hunter does nothing.
 
 ### Network folders
 
@@ -43,7 +44,7 @@ hunter --export big.csv "D:" "size:>1gb"   # save matches as a CSV file
 hunter --start-at-sign-in off       # don't start when you sign in ("on" to start)
 ```
 
-`--background` and `--window` also take a folder to search instead of the ones in Settings, or several separated by `|`, as in `"D:\Work|E:"`. Leave off a drive's final backslash: Windows misreads `\"`. Network and removable drives are searched only when you add them. The first scan can take a minute or more on large drives; Hunter opens right away and shows each drive's files as soon as that drive is done. After that, it opens from saved indexes in `%LOCALAPPDATA%\bloodtools\Hunter`, which holds file names, sizes and dates, never file contents.
+`--background` and `--window` also take a folder to search instead of the ones in Settings, or several separated by `|`, as in `"D:\Work|E:"`. A window opened with `--window` runs on its own, with its own copy of the index. Leave off a drive's final backslash: Windows misreads `\"`. Network and removable drives are searched only when you add them. The first scan can take a minute or more on large drives; Hunter opens right away and shows each drive's files as soon as that drive is done. After that, it opens from saved indexes in `%LOCALAPPDATA%\bloodtools\Hunter`, which holds file names, sizes and dates, never file contents.
 
 ## Keys
 

@@ -1,0 +1,239 @@
+/// The running program: one index, kept up to date in one place, shown in the search window and in quick search.
+namespace hunter.app
+
+const PANEL: u8 = 0
+const WINDOW: u8 = 1
+const TITLE: str = "Hunter"
+/// How often the window takes in changes from the disk. Something always changes somewhere, and every time means
+/// searching again; sorting the whole index takes longer still.
+const CHANGES_NS: u64 = 1000000000
+const SORTED_NS: u64 = 5000000000
+
+/// The shortcut for quick search and the icon by the clock, as they are right now.
+struct Clock {
+    /// The icon is there and the panel can be asked for the shortcut.
+    ready: bool = false
+    /// Since when this shortcut has been asked for, and which one it is.
+    since: u64 = 0
+    bound: u64 = 0
+    registered: bool = false
+    next_try: u64 = 0
+    /// Tells other programs that the shortcut works; 0 while it doesn't.
+    event: u64 = 0
+}
+
+/// Follow the switch and the chosen keys. True when there is something new to show.
+fn Clock.follow(mut c: Clock, mut s: hunter.window.State, mut r: ui.app.Runner<u8, hunter.window.Msg>) -> bool needs { ui.WindowHost, hunter.menu.Menus, hunter.quick.Events, hunter.shell.Desktop, hunter.startup.Registry, hunter.tray.Tray } {
+    let now = std.perf.now_ns()
+    let keys = hunter.settings.SHORTCUTS[s.prefs.now.shortcut].clone()
+    let wanted = s.quick.on && r.is_open(PANEL)
+    let changed = false
+    if c.ready && (!wanted || c.bound != s.prefs.now.shortcut) {
+        if c.registered { let _ = r.with_window(PANEL, { mut sh => let _ = sh.unregister_hotkey(hunter.tray.QUICK) }) }
+        hunter.quick.withdraw(c.event)
+        if !wanted { hunter.tray.hide() }
+        c = Clock {}
+        changed = true
+    }
+    if wanted && !c.ready {
+        hunter.menu.attach(hunter.panel.TITLE)
+        c = Clock { ready: true, since: now, bound: s.prefs.now.shortcut }
+        hunter.tray.show(false, keys)
+    }
+    if c.ready && !c.registered && now >= c.next_try {
+        let ok = false
+        let _ = r.with_window(PANEL, { mut sh => ok = sh.register_hotkey(hunter.tray.QUICK, hunter.panel.VK_SPACE, hunter.settings.keys_of(c.bound)) })
+        c.registered = ok
+        c.next_try = now + hunter.panel.RETRY_NS
+        if ok { hunter.tray.show(true, keys) }
+    }
+    if c.registered && c.event == 0 { c.event = hunter.quick.announce() }
+    let blocked = c.ready && !c.registered && now - c.since > hunter.quick.HOTKEY_NS
+    if blocked != s.quick.blocked {
+        s.quick.blocked = blocked
+        changed = true
+    }
+    if s.greet && (c.registered || blocked) {
+        s.greet = false
+        s.notice = s.quick.news(hunter.startup.is_on())
+        changed = true
+    }
+    changed
+}
+
+/// Put text on the clipboard. Returns what to tell the user.
+fn copy(mut r: ui.app.Runner<u8, hunter.window.Msg>, from: u8, text: str) -> str needs { ui.WindowHost } {
+    let copied = false
+    let _ = r.with_window(from, { mut sh => copied = sh.clipboard_write(text) })
+    if copied { "Path copied" } else { "Couldn't copy the path" }
+}
+
+/// Everything that is up to the user, in either window.
+fn on(mut s: hunter.window.State, move msg: hunter.window.Msg, mut cmds: ui.Cmds<hunter.window.Msg>, exe: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives, hunter.shell.Shell32, hunter.startup.Registry } {
+    let query = ui.key("page").child("top").child("query")
+    // Clicking must not stop the user from typing on.
+    if msg is .Ready | .Pick { .. } | .Kind { .. } | .Shelf | .Save | .Recall { .. } | .Forget { cmds.focus(query) }
+    match move msg {
+        .Panel { act } => hunter.panel.update(mut s, move act, mut cmds),
+        .Page { act } => {
+            hunter.window.turn(mut s, move act, exe)
+            if !s.page.open { cmds.focus(query) }
+        },
+        other => {
+            let editing = !s.renaming.is_empty()
+            hunter.window.update(mut s, move other)
+            if !editing && !s.renaming.is_empty() {
+                cmds.focus(ui.key("page").child("rows").child("r${s.selected - s.first}").child("name").child("rename"))
+            } else if editing && s.renaming.is_empty() {
+                cmds.focus(query)
+            }
+        },
+    }
+}
+
+/// Run until the user quits. `claim` makes this the one Hunter that others ask; 0 for a window on its own.
+pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } {
+    let w = watch.Watch.open(hunter.live.config()) ?? return 4
+    defer watch.Watch.close(move w)
+    s.sources.watch(mut w)
+    if s.shown { hunter.window.refresh(mut s) }
+    let (screen_w, screen_h) = hunter.shell.screen()
+    let origin = ui.app.Point.new((screen_w - hunter.panel.WIDTH) / 2.0, screen_h * 0.2)
+    let clock = Clock {}
+    // Whether the window has its icon, menu and focus.
+    let settled = false
+    let raised = false
+    // Which windows were open when others were last told where to send their requests.
+    let aimed = (false, false)
+    let r = ui.app.Runner.open<u8, hunter.window.Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    // Wakes the loop for `tick`. A timer would send a message, and every message draws the windows again.
+    r.set_idle_wait_ms(CHANGES_NS / 1000000)
+    let ticked: u64 = 0
+    defer hunter.tray.hide()
+    while r.next(
+        mut s,
+        { s, mut sh =>
+            if s.quick.on {
+                sh.window_with(PANEL, hunter.panel.TITLE, ui.app.WindowSpec {
+                    kind: .FloatingPanel { size: ui.app.Size.new(hunter.panel.WIDTH, hunter.panel.height(s.panel.best.len())), origin: .Some(origin), focus: .Activating, close: .Hide, visible: s.panel.visible }
+                    theme: hunter.window.chrome(s.theme)
+                })
+                sh.on_change({ info => hunter.window.Msg.Panel { act: hunter.panel.Msg.Focus { on: info.focused } } })
+            }
+            if s.shown {
+                sh.window_with(WINDOW, TITLE, ui.app.WindowSpec { theme: hunter.window.chrome(s.theme), ..ui.app.WindowSpec.standard(1080.0, 660.0) })
+                sh.on_close(hunter.window.Msg.Close)
+            }
+        },
+        { id, s, mut v => if id == PANEL { hunter.panel.draw(s, mut v) } else { hunter.window.draw(s, mut v) } },
+        { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, exe) }
+    ) {
+        // A window that can't be opened would leave nothing to click on.
+        if r.open_error_count() > 0 { return 2 }
+        s.sources.watch(mut w)
+        let open = (r.is_open(PANEL), r.is_open(WINDOW))
+        if claim != 0 {
+            if open != aimed {
+                let title = if open.0 { hunter.panel.TITLE } else { TITLE }
+                hunter.tray.target(if open.0 || open.1 { hunter.shell.own_window(title) ?? 0 } else { 0 })
+                aimed = open
+            }
+            if clock.follow(mut s, mut r) { r.invalidate_all() }
+            // Checked at least once a second, because this loop never sleeps longer.
+            if hunter.quick.asked_to_stop(claim) || hunter.quick.asked_to_stop(clock.event) { return 0 }
+        }
+        if !open.1 { settled = false } else if !settled {
+            settled = true
+            hunter.shell.set_icon(TITLE)
+            hunter.menu.attach(TITLE)
+            hunter.shell.show_own(TITLE)
+            let _ = r.send(mut s, WINDOW, hunter.window.Msg.Ready, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, exe) })
+        }
+        if s.page.browse != .None {
+            let into = s.page.browse
+            s.page.browse = .None
+            if hunter.page.browse(TITLE) is .Some(folder) { hunter.page.chose(mut s, into, folder) }
+            r.invalidate_all()
+        }
+        let errand = std.mem.replace(mut s.errand, hunter.window.Errand.None)
+        match move errand {
+            .None => {},
+            .Quit => return 0,
+            .Show => { if open.1 { hunter.shell.show_own(TITLE) } else { hunter.window.reopen(mut s) } },
+            .SignIn => {
+                let _ = if hunter.startup.is_on() { hunter.startup.disable() } else { hunter.startup.enable(exe) }
+                hunter.startup.remember_choice()
+                s.page.starts = hunter.startup.is_on()
+            },
+            other => {
+                hunter.window.run_errand(mut s, move other)
+                r.invalidate_all()
+                // The menu waits until its item has been drawn as selected.
+                r.wake_now()
+            },
+        }
+        if hunter.panel.open_menu(mut s) {
+            r.invalidate_all()
+            r.wake_now()
+        }
+        if !s.panel.remember.is_empty() {
+            let text = std.mem.replace(mut s.panel.remember, "")
+            if s.prefs.now.remember { s.searches.remember(text) }
+        }
+        if !s.panel.copy.is_empty() {
+            let path = std.mem.replace(mut s.panel.copy, "")
+            s.panel.notice = copy(mut r, PANEL, path)
+            r.invalidate_all()
+        }
+        if !s.copy.is_empty() {
+            let path = std.mem.replace(mut s.copy, "")
+            s.notice = copy(mut r, WINDOW, path)
+            r.invalidate_all()
+        }
+
+        let now = std.perf.now_ns()
+        if now - ticked >= CHANGES_NS {
+            ticked = now
+            if hunter.window.tick(mut s) { r.invalidate_all() }
+        }
+        // Before the first scan there is nothing to update; the changes are kept and replayed onto it.
+        // Applying changes never moves an entry, so whatever is on screen stays valid until it is searched again.
+        if s.live.pump(mut w, mut s.ix, mut s.sources, !s.ix.is_waiting()) {
+            s.stale = true
+            s.panel.stale = true
+        }
+        // A content search catches up with changes first, then keeps to what the index held when it started.
+        if s.panel.visible && s.panel.stale && (!s.panel.job.active() || s.panel.job.is_new()) {
+            let kept = hunter.panel.selected_path(s)
+            hunter.panel.show_again(mut s, kept)
+            r.invalidate_all()
+        }
+        if s.shown && s.stale && if s.job.active() { s.job.is_new() } else { now - s.applied_ns > if s.by == .Found { CHANGES_NS } else { SORTED_NS } } {
+            s.applied_ns = now
+            let kept = hunter.window.selected_path(s)
+            hunter.window.show_again(mut s, kept)
+            r.invalidate_all()
+        }
+        if s.panel.job.running() {
+            if !(s.panel.job.is_new() && s.live.waiting()) {
+                let found = s.panel.job.run(s.ix)
+                hunter.panel.absorb(mut s, found)
+            }
+            r.invalidate_all()
+            r.wake_now()
+        }
+        if s.job.running() {
+            if !(s.job.is_new() && s.live.waiting()) {
+                let found = s.job.run(s.ix)
+                hunter.window.absorb(mut s, found)
+            }
+            r.invalidate_all()
+            r.wake_now()
+        }
+        if s.panel.visible && !raised { let _ = hunter.shell.raise(hunter.panel.TITLE) }
+        raised = s.panel.visible
+    }
+    0
+}

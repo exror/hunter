@@ -56,7 +56,10 @@ pub enum Act {
     FullPaths
     UsualNames
     Remember
+    GraphicsCard
     Shortcut { at: u64 }
+    /// Turn quick search on or off.
+    Quick
     SignIn
 }
 
@@ -269,10 +272,30 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> Change needs
             if !s.prefs.now.remember { let _ = s.searches.forget_recent() }
             keep(mut s)
         },
+        Act.GraphicsCard => {
+            s.prefs.now.graphics_card = !s.prefs.now.graphics_card
+            s.notice = "That applies the next time Hunter starts"
+            keep(mut s)
+        },
         Act.Shortcut { at } => {
             s.prefs.now.shortcut = at
             s.quick.keys = hunter.settings.SHORTCUTS[at].clone()
             keep(mut s)
+        },
+        Act.Quick => {
+            if !s.quick.on && hunter.quick.is_temporary(exe) {
+                s.notice = "Extract Hunter from the zip first, then turn on quick search"
+                return .Nothing
+            }
+            s.quick.on = !s.quick.on
+            s.greet = s.quick.on
+            hunter.startup.remember_choice()
+            if s.quick.on {
+                let _ = hunter.startup.enable(exe)
+            } else {
+                s.notice = if hunter.startup.disable() { "Hunter now ends when you close this window" } else { "Quick search is off, but Windows may start it again when you sign in" }
+            }
+            s.page.starts = hunter.startup.is_on()
         },
         Act.SignIn => {
             let ok = if s.page.starts { hunter.startup.disable() } else { hunter.startup.enable(exe) }
@@ -517,13 +540,17 @@ fn draw_names(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: L
 }
 
 fn draw_quick(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: Look) {
+    if s.quick.apart {
+        v.text("apart", "This window was opened on its own, so it leaves quick search as it is. Open Hunter normally to change it.", look.quiet)
+        return
+    }
     let keys = hunter.settings.SHORTCUTS[s.prefs.now.shortcut]
     v.row("quick", ui.Box { gap: 14.0, align: .Center }) { mut v =>
         v.col("words", ui.Box { gap: 2.0 }) { mut v =>
             v.text("label", "Quick search", look.plain)
-            v.text("note", if s.quick.is_blocked() { "Another app is using $keys. Choose other keys, or Hunter takes them once they're free" } else { "Hunter stays by the clock, and $keys searches from anywhere" }, look.quiet)
+            v.text("note", if s.quick.blocked { "Another app is using $keys. Choose other keys, or Hunter takes them once they're free" } else { "Hunter stays by the clock, and $keys searches from anywhere" }, look.quiet)
         }
-        v.button_styled("switch", if s.quick.pending { "..." } else if s.quick.on { "On" } else { "Off" }, if s.quick.on { look.lit } else { look.button }, hunter.window.Msg.Quick)
+        v.button_styled("switch", if s.quick.on { "On" } else { "Off" }, if s.quick.on { look.lit } else { look.button }, say(Act.Quick))
     }
     v.row("keys", ui.Box { gap: GAP, align: .Center }) { mut v =>
         v.text("label", "Keys", look.plain)
@@ -575,6 +602,10 @@ pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
             v.col("history", ui.Box { gap: 12.0 }) { mut v =>
                 v.text("title", "History", look.title)
                 switch(mut v, look, "remember", "Remember recent searches", "Only on this computer. Turning this off also clears the list", s.prefs.now.remember, Act.Remember)
+            }
+            v.col("drawing", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("title", "Drawing", look.title)
+                switch(mut v, look, "card", "Use the graphics card", "Off is right for almost everyone: some graphics drivers keep the processor busy while Hunter does nothing", s.prefs.now.graphics_card, Act.GraphicsCard)
             }
         }
     }

@@ -1,4 +1,4 @@
-/// Whether Hunter's background app is running, and a way to stop it, shared between Hunter's processes.
+/// Keeps one Hunter running at a time, and lets another copy ask it to stop or to show its window.
 /// It holds one named Windows event while it runs, and a second one for as long as its shortcut works.
 namespace hunter.quick
 
@@ -7,10 +7,12 @@ const HOTKEY: str = "Local\\bloodtools.Hunter.QuickSearch"
 /// EVENT_MODIFY_STATE and SYNCHRONIZE.
 const ACCESS: u32 = 0x0010_0002
 const ALREADY_EXISTS: u32 = 183
-/// Opening the saved index can take a few seconds on a busy computer.
-const PATIENCE_NS: u64 = 15000000000
-/// How long the background app may take to get its shortcut before another app is blamed.
-const HOTKEY_NS: u64 = 3000000000
+const PAUSE: std.time.Duration = std.time.Duration { ns: 50000000 }
+/// How many pauses to give a copy that is starting before taking it for a broken one, and to wait in all.
+const STARTING: u64 = 60
+const PATIENCE: u64 = 160
+/// How long to try for the shortcut before another app is blamed.
+pub const HOTKEY_NS: u64 = 3000000000
 
 pub extern service Events {
     fn create(security: u64, manual_reset: i32, set: i32, name: hunter.shell.WideText) -> u64 = "CreateEventW";
@@ -21,32 +23,21 @@ pub extern service Events {
     fn last_error() -> u32 = "GetLastError";
 }
 
-/// Become the background app. Windows withdraws the claim when this process ends. 0 when another copy keeps running.
-pub fn claim() -> u64 needs { Events, std.tasks.Tasks } {
-    let .Some(name) = hunter.shell.wide(APP) else { return 0 }
-    // A copy that was just told to stop needs a moment to finish.
-    for _ in 0..50u64 {
-        let event = Events.create(0, 1, 0, name)
-        if event == 0 { return 0 }
-        if Events.last_error() != ALREADY_EXISTS { return event }
-        let _ = Events.close(event)
-        let _ = try std.tasks.sleep(std.time.Duration { ns: 100000000 })
-    }
-    0
-}
-
-/// Take back what `announce` said, because the shortcut is changing.
-pub fn withdraw(event: u64) needs { Events } { if event != 0 { let _ = Events.close(event) } }
-
-/// Announce that the shortcut works. 0 when that isn't possible yet: an older copy on its way out may still hold
-/// the event, and taking it over would mean obeying its request to stop.
-pub fn announce() -> u64 needs { Events } {
-    let .Some(name) = hunter.shell.wide(HOTKEY) else { return 0 }
+/// The event with this name, unless another copy already has it. An older copy on its way out may still hold one
+/// that is set, and sharing it would mean obeying a request to stop that wasn't meant for this copy.
+fn own(event_name: str) -> u64 needs { Events } {
+    let .Some(name) = hunter.shell.wide(event_name) else { return 0 }
     let event = Events.create(0, 1, 0, name)
     if event == 0 || Events.last_error() != ALREADY_EXISTS { return event }
     let _ = Events.close(event)
     0
 }
+
+/// Announce that the shortcut works. 0 when that isn't possible yet.
+pub fn announce() -> u64 needs { Events } { own(HOTKEY) }
+
+/// Take back what `announce` said, because the shortcut is changing.
+pub fn withdraw(event: u64) needs { Events } { if event != 0 { let _ = Events.close(event) } }
 
 /// Note that this process is scanning `root`, until it ends. False when another one already is.
 pub fn is_only_scan(root: str) -> bool needs { Events } {
@@ -55,110 +46,67 @@ pub fn is_only_scan(root: str) -> bool needs { Events } {
     Events.create(0, 1, 0, name) == 0 || Events.last_error() != ALREADY_EXISTS
 }
 
-/// Whether someone switched the background app off.
+/// Whether another copy asked this one to end.
 pub fn asked_to_stop(event: u64) -> bool needs { Events } { event != 0 && Events.wait(event, 0) == 0 }
 
-fn exists(event_name: str) -> bool needs { Events } {
-    let .Some(name) = hunter.shell.wide(event_name) else { return false }
+/// Ask the copy that holds this event to end.
+fn stop(event_name: str) needs { Events } {
+    let .Some(name) = hunter.shell.wide(event_name) else { return }
     let event = Events.open(ACCESS, 0, name)
-    if event == 0 { return false }
+    if event == 0 { return }
+    let _ = Events.signal(event)
     let _ = Events.close(event)
-    true
 }
 
-/// Versions before 0.0.12 only hold the second event.
-fn is_running() -> bool needs { Events } { exists(APP) || exists(HOTKEY) }
+pub enum Claim {
+    /// This is the one Hunter now, until the process ends.
+    Won { event: u64 }
+    /// This same program is already running, and shows its window.
+    Shown
+    /// Another copy runs and doesn't make way.
+    Refused
+}
 
-fn stop() needs { Events } {
-    for text in [APP, HOTKEY] {
-        let .Some(name) = hunter.shell.wide(text) else { continue }
-        let event = Events.open(ACCESS, 0, name)
-        if event == 0 { continue }
-        let _ = Events.signal(event)
-        let _ = Events.close(event)
+/// Become the one running Hunter. When the user opened it, a copy of the same program shows its window instead,
+/// and any other copy, such as the version before this one, makes way.
+pub fn claim(exe: str, by_user: bool) -> Claim needs { Events, hunter.tray.Tray, std.tasks.Tasks } {
+    for round in 0..PATIENCE {
+        let event = own(APP)
+        if event != 0 {
+            // Versions before 0.0.12 only hold the event for the shortcut.
+            if by_user { stop(HOTKEY) }
+            return .Won { event }
+        }
+        if by_user {
+            let who = hunter.tray.ask_to_open(exe)
+            if who == .Same { return .Shown }
+            if who == .Other || round >= STARTING { stop(APP) }
+        } else if round >= PATIENCE / 2 { return .Refused }
+        let _ = try std.tasks.sleep(PAUSE)
     }
+    .Refused
 }
 
 /// Windows runs a program opened inside a zip from a temporary copy, which won't last until the next sign-in.
-fn is_temporary(exe: str) -> bool { hunter.fold.text(exe).contains("\\appdata\\local\\temp\\") }
+pub fn is_temporary(exe: str) -> bool { hunter.fold.text(exe).contains("\\appdata\\local\\temp\\") }
 
-/// The window's on/off switch. `on` is what is true now, not what was asked for.
+/// Whether Hunter stays by the clock, as shown to the user and followed by the main loop.
 pub struct Switch {
     /// The shortcut as shown to the user.
     pub keys: str = "Ctrl+Space"
     pub on: bool = false
-    pub pending: bool = false
-    /// Running, but another app owns the shortcut.
-    blocked: bool = false
-    target: bool = false
-    /// Hunter started this by itself and the user has seen it before, so success needs no message.
-    quiet: bool = false
-    asked_ns: u64 = 0
+    /// On, but another app owns the shortcut.
+    pub blocked: bool = false
+    /// This window was opened for certain folders only, so it leaves the background app alone.
+    pub apart: bool = false
 }
 
-fn Switch.ask(mut w: Switch, target: bool, now: u64) {
-    w.target = target
-    w.pending = true
-    w.asked_ns = now
+/// What to tell someone once quick search works, or can't get its keys.
+pub fn Switch.news(w: Switch, kept: bool) -> str {
+    if w.blocked { "Hunter is by the clock, but another app is using ${w.keys}" }
+        else if kept { "Press ${w.keys} anywhere. Hunter stays by the clock and starts when you sign in" }
+        else { "Press ${w.keys} anywhere. Hunter couldn't set itself to start when you sign in" }
 }
-
-/// The user opened Hunter. Make sure this copy's background app runs, unless they turned it off before.
-/// Returns what to tell them.
-pub fn Switch.begin(mut w: Switch, exe: str, now: u64) -> str needs { Events, hunter.shell.Shell32, hunter.startup.Registry } {
-    let first = !hunter.startup.has_chosen()
-    if !first && !hunter.startup.is_on() { return "" }
-    let running = is_running()
-    if running && hunter.startup.starts(exe) { return "" }
-    if is_temporary(exe) { return if first { "Extract Hunter from the zip to keep it by the clock and search with ${w.keys}" } else { "" } }
-    // Another copy, such as the version before this one, makes way.
-    if running { stop() }
-    if !hunter.shell.run_hidden(exe, "--sign-in") { return "Couldn't start Hunter in the background" }
-    w.quiet = !first
-    w.ask(true, now)
-    ""
-}
-
-/// Switch the background app on or off, now and at sign-in. Returns what to tell the user.
-pub fn Switch.flip(mut w: Switch, exe: str, now: u64) -> str needs { Events, hunter.shell.Shell32, hunter.startup.Registry } {
-    if w.pending { return "" }
-    w.quiet = false
-    if !w.on {
-        if is_temporary(exe) { return "Extract Hunter from the zip first, then turn on quick search" }
-        if !hunter.shell.run_hidden(exe, "--sign-in") { return "Couldn't start quick search" }
-        w.ask(true, now)
-        return ""
-    }
-    stop()
-    w.ask(false, now)
-    hunter.startup.remember_choice()
-    if hunter.startup.disable() { "" } else { "Quick search is off, but Windows may start it again when you sign in" }
-}
-
-/// Notice what really happened. `None` when nothing changed.
-pub fn Switch.check(mut w: Switch, exe: str, now: u64) -> Option<str> needs { Events, hunter.startup.Registry } {
-    let was_on = w.on
-    let was_blocked = w.blocked
-    w.on = is_running()
-    w.blocked = w.on && !exists(HOTKEY)
-    let waited = now - w.asked_ns
-    if w.pending && w.on == w.target && (!w.blocked || waited > HOTKEY_NS) {
-        w.pending = false
-        if !w.on { return .Some("Hunter no longer runs in the background") }
-        let kept = hunter.startup.enable(exe)
-        hunter.startup.remember_choice()
-        if w.blocked { return .Some("Hunter is by the clock, but another app is using ${w.keys}") }
-        if w.quiet { return .Some("") }
-        return .Some(if kept { "Press ${w.keys} anywhere. Hunter stays by the clock and starts when you sign in" }
-            else { "Press ${w.keys} anywhere. Hunter couldn't set itself to start when you sign in" })
-    }
-    if w.pending && waited > PATIENCE_NS {
-        w.pending = false
-        return .Some(if w.target { "Couldn't start Hunter in the background" } else { "Couldn't turn off quick search" })
-    }
-    if was_on != w.on || was_blocked != w.blocked { .Some("") } else { .None }
-}
-
-pub fn Switch.is_blocked(w: Switch) -> bool { w.blocked && !w.pending }
 
 test "only copies in the temporary folder are refused" {
     assert is_temporary("C:\\Users\\Me\\AppData\\Local\\Temp\\hunter.zip\\hunter.exe")

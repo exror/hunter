@@ -1,5 +1,6 @@
-// Hunter's icon next to the clock, and its menu. Windows sends clicks on it straight to a window procedure,
-// which is why this part is C. Choices are posted to the quick search panel as hotkeys, which also wakes its loop.
+// Hunter's icon next to the clock, its menu, and the unseen window through which another copy of Hunter asks this one
+// to show itself. Windows sends all of these straight to a window procedure, which is why this part is C.
+// Choices are posted to one of Hunter's own windows as hotkeys, which also wakes its loop.
 #include <windows.h>
 #include <shellapi.h>
 #include <windowsx.h>
@@ -9,9 +10,13 @@
 enum { QUICK = 1, OPEN = 2, SIGN_IN = 3, QUIT = 4 };
 
 #define WM_TRAY (WM_APP + 1)
+#define WM_SHOW_YOURSELF (WM_APP + 2)
 #define RETRY_TIMER 1
 
-static HWND g_window, g_panel;
+static const WCHAR CLASS_NAME[] = L"bloodtools.Hunter.Tray";
+// Posted to `g_target`, or kept in `g_waiting` until there is one.
+static HWND g_window, g_target;
+static WPARAM g_waiting;
 static UINT g_taskbar_created;
 static BOOL g_added, g_hotkey_works;
 // The shortcut as shown to the user, such as "Ctrl+Space".
@@ -46,7 +51,10 @@ static void put_icon(void) {
     }
 }
 
-static void choose(WPARAM what) { PostMessageW(g_panel, WM_HOTKEY, what, 0); }
+static void choose(WPARAM what) {
+    if (g_target) PostMessageW(g_target, WM_HOTKEY, what, 0);
+    else g_waiting = what;
+}
 
 static void show_menu(int x, int y) {
     HMENU menu = CreatePopupMenu();
@@ -78,41 +86,76 @@ static LRESULT CALLBACK on_message(HWND window, UINT message, WPARAM w, LPARAM l
         }
         return 0;
     }
+    if (message == WM_SHOW_YOURSELF) {
+        choose(OPEN);
+        return 0;
+    }
     if (message == WM_TIMER && w == RETRY_TIMER) {
         put_icon();
         return 0;
     }
     if (message == g_taskbar_created && g_taskbar_created) {
         // Explorer restarted and forgot every icon.
-        g_added = FALSE;
-        put_icon();
+        if (g_added) {
+            g_added = FALSE;
+            put_icon();
+        }
         return 0;
     }
     return DefWindowProcW(window, message, w, l);
 }
 
-// Show the icon, or update it. Call it on the thread that runs the panel. 0 on failure.
-uint32_t hunter_tray_show(uint64_t panel, uint32_t hotkey_works, const uint16_t *keys) {
-    g_panel = (HWND)(uintptr_t)panel;
-    g_hotkey_works = hotkey_works != 0;
-    lstrcpynW(g_keys, (const WCHAR *)keys, ARRAYSIZE(g_keys));
-    if (!g_window) {
-        WNDCLASSEXW c = { .cbSize = sizeof c, .lpfnWndProc = on_message, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"bloodtools.Hunter.Tray" };
-        if (!RegisterClassExW(&c)) return 0;
-        g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
-        // An ordinary window that is never shown: message-only ones don't hear about a new taskbar.
-        g_window = CreateWindowExW(WS_EX_TOOLWINDOW, c.lpszClassName, L"Hunter tray", WS_POPUP, 0, 0, 0, 0, NULL, NULL, c.hInstance, NULL);
-        if (!g_window) return 0;
-    }
-    put_icon();
-    return 1;
+// Become the copy that others ask. Call this and the functions below on the thread that runs Hunter's windows.
+void hunter_host_start(void) {
+    if (g_window) return;
+    WNDCLASSEXW c = { .cbSize = sizeof c, .lpfnWndProc = on_message, .hInstance = GetModuleHandleW(NULL), .lpszClassName = CLASS_NAME };
+    if (!RegisterClassExW(&c)) return;
+    g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    // An ordinary window that is never shown: message-only ones don't hear about a new taskbar.
+    g_window = CreateWindowExW(WS_EX_TOOLWINDOW, CLASS_NAME, L"Hunter tray", WS_POPUP, 0, 0, 0, 0, NULL, NULL, c.hInstance, NULL);
 }
 
-void hunter_tray_remove(void) {
+// Send choices to this window from now on.
+void hunter_host_target(uint64_t window) {
+    g_target = (HWND)(uintptr_t)window;
+    if (g_target && g_waiting) {
+        choose(g_waiting);
+        g_waiting = 0;
+    }
+}
+
+// Ask a running copy to show its window. 0: none answers. 1: it was this same program. 2: it is another copy, which wasn't asked.
+uint32_t hunter_host_ask(const uint16_t *exe) {
+    uint32_t found = 0;
+    for (HWND w = NULL; (w = FindWindowExW(NULL, w, CLASS_NAME, NULL));) {
+        DWORD process = 0;
+        GetWindowThreadProcessId(w, &process);
+        if (process == GetCurrentProcessId()) continue;
+        static WCHAR path[32768];
+        DWORD length = ARRAYSIZE(path);
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process);
+        BOOL known = h && QueryFullProcessImageNameW(h, 0, path, &length);
+        if (h) CloseHandle(h);
+        found = 2;
+        if (!known || lstrcmpiW(path, (const WCHAR *)exe)) continue;
+        // The user started this process, so only it may let the other one come to the front.
+        AllowSetForegroundWindow(process);
+        if (PostMessageW(w, WM_SHOW_YOURSELF, 0, 0)) return 1;
+    }
+    return found;
+}
+
+// Show the icon, or update it.
+void hunter_tray_show(uint32_t hotkey_works, const uint16_t *keys) {
+    g_hotkey_works = hotkey_works != 0;
+    lstrcpynW(g_keys, (const WCHAR *)keys, ARRAYSIZE(g_keys));
+    if (g_window) put_icon();
+}
+
+void hunter_tray_hide(void) {
     if (!g_window) return;
     NOTIFYICONDATAW d = { .cbSize = sizeof d, .hWnd = g_window, .uID = 1 };
+    KillTimer(g_window, RETRY_TIMER);
     if (g_added) Shell_NotifyIconW(NIM_DELETE, &d);
     g_added = FALSE;
-    DestroyWindow(g_window);
-    g_window = NULL;
 }

@@ -1,18 +1,12 @@
+/// Quick search: a small panel that opens over everything when its shortcut is pressed.
 namespace hunter.panel
 
-const HOTKEY: u32 = 1
-/// Choices in the tray menu arrive as hotkeys. The same numbers as in native/tray.c.
-const TRAY_WINDOW: u32 = 2
-const TRAY_SIGN_IN: u32 = 3
-const TRAY_QUIT: u32 = 4
-/// A window that was just started needs this long to appear. Until then a second click, as in a double-click, is ignored.
-const OPENING_NS: u64 = 5000000000
 /// How often to ask for the shortcut again while another app, or an older Hunter on its way out, holds it.
-const RETRY_NS: u64 = 1000000000
-const VK_SPACE: u32 = 0x20
+pub const RETRY_NS: u64 = 1000000000
+pub const VK_SPACE: u32 = 0x20
 const SHOWN: u64 = 7
-const WIDTH: f32 = 720.0
-const TITLE: str = "Hunter Quick Search"
+pub const WIDTH: f32 = 720.0
+pub const TITLE: str = "Hunter Quick Search"
 /// Search field, divider, hint and padding.
 const FRAME: f32 = 116.0
 const ROW: f32 = 50.0
@@ -27,33 +21,15 @@ pub enum Msg {
     Pick { row: u64, open: bool }
     Open
     Reveal
-    Tick
     Copy
-    Window
-    SignIn
-    Quit
     /// The mouse moved onto a row, or off it.
     Over { row: u64, on: bool }
     /// Show the menu of the result under the mouse, or else of the selected one.
     Menu { pointed: bool }
 }
 
-/// Something for the main loop to do that `update` can't reach.
-enum Errand { None, Window, SignIn, Quit, Menu { pointed: bool } }
-
-pub struct State {
-    ix: hunter.index.Index
-    /// Names shown for folders, and the usual ones they build on.
-    places: hunter.places.Places = hunter.places.Places {}
-    usual: hunter.places.Places = hunter.places.Places {}
-    prefs: hunter.settings.Store = hunter.settings.Store {}
-    /// The theme was named on the command line, so the one in Settings doesn't count.
-    fixed_theme: bool = false
-    sources: hunter.store.Sources = hunter.store.Sources {}
-    live: hunter.live.Tracker = hunter.live.Tracker {}
-    /// A path waiting to go on the clipboard, which only the window itself can reach.
-    copy: str = ""
-    theme: hunter.theme.Theme = hunter.theme.DARK
+/// What the panel shows. It searches the same index as the window.
+pub struct Panel {
     visible: bool = false
     /// Set once the panel has had focus, so losing it can hide the panel.
     focused: bool = false
@@ -63,11 +39,17 @@ pub struct State {
     /// Set while the search looks inside files, with everything found so far.
     job: hunter.inside.Job = hunter.inside.Job {}
     found: Vec<u32> = []
+    /// The index changed since the last search.
+    stale: bool = false
     selected: u64 = 0
     over: Option<u64> = .None
+    /// A path waiting to go on the clipboard, which only a window itself can reach.
+    copy: str = ""
     /// A search that led somewhere, waiting to go in the history.
     remember: str = ""
-    errand: Errand = Errand.None
+    /// The menu was asked for, at the mouse or else at the selected row; and for which item once that has been drawn.
+    menu: Option<bool> = .None
+    menu_for: str = ""
     notice: str = ""
 }
 
@@ -120,155 +102,161 @@ fn best_of(ix: hunter.index.Index, hits: [u32], query: str, count: u64) -> Vec<u
     out
 }
 
-fn search(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
-    s.selected = 0
-    if s.query.trim().is_empty() {
-        s.job = hunter.inside.Job {}
-        s.best = []
-        s.total = 0
+fn search(mut s: hunter.window.State) needs { std.sys.Clock, std.tasks.Tasks } {
+    s.panel.selected = 0
+    s.panel.stale = false
+    if s.panel.query.trim().is_empty() {
+        s.panel.job = hunter.inside.Job {}
+        s.panel.best = []
+        s.panel.total = 0
         return
     }
     try {
-        let ops = hunter.query.read(s.query)?
+        let ops = hunter.query.read(s.panel.query)?
         let hits = hunter.catalog.find(s.ix, ops)
-        s.job = hunter.inside.Job {}
+        s.panel.job = hunter.inside.Job {}
         let words = hunter.query.contents(ops)
         if !words.is_empty() {
-            s.job = hunter.inside.Job.over(words, hits)
-            s.found = []
+            s.panel.job = hunter.inside.Job.over(words, hits)
+            s.panel.found = []
             hits = []
         }
-        s.total = hits.len()
-        s.best = best(s.ix, hits, s.query.trim().clone(), SHOWN)
+        s.panel.total = hits.len()
+        s.panel.best = best(s.ix, hits, s.panel.query.trim().clone(), SHOWN)
     } catch {
         // Half-typed: keep the last results.
         hunter.query.Unfinished { .. } => {},
     }
 }
 
-fn hide(mut s: State) {
-    s.visible = false
-    s.focused = false
+fn hide(mut p: Panel) {
+    p.visible = false
+    p.focused = false
     // Nobody is waiting for the rest.
-    s.job = hunter.inside.Job {}
+    p.job = hunter.inside.Job {}
+    p.found = []
 }
 
 /// Add files that a content search just found.
-fn absorb(mut s: State, more: Vec<u32>) needs { std.tasks.Tasks } {
+pub fn absorb(mut s: hunter.window.State, more: Vec<u32>) needs { std.tasks.Tasks } {
     if more.is_empty() { return }
-    let kept: Option<u32> = if s.selected < s.best.len() { .Some(s.best[s.selected]) } else { .None }
-    s.found.append_copy(more)
-    s.total = s.found.len()
-    s.best = best(s.ix, s.found, s.query.trim().clone(), SHOWN)
-    s.selected = 0
-    for row in 0..s.best.len() {
-        if kept == .Some(s.best[row]) { s.selected = row }
+    let kept: Option<u32> = if s.panel.selected < s.panel.best.len() { .Some(s.panel.best[s.panel.selected]) } else { .None }
+    s.panel.found.append_copy(more)
+    s.panel.total = s.panel.found.len()
+    s.panel.best = best(s.ix, s.panel.found, s.panel.query.trim().clone(), SHOWN)
+    s.panel.selected = 0
+    for row in 0..s.panel.best.len() {
+        if kept == .Some(s.panel.best[row]) { s.panel.selected = row }
     }
 }
 
-/// Take over settings changed in the window.
-fn follow_prefs(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives } {
-    if !s.prefs.changed() { return }
-    s.places = hunter.places.chosen(s.usual, s.prefs.now)
-    if !s.fixed_theme && hunter.theme.load(s.prefs.now.theme, s.prefs.themes()) is .Some(t) { s.theme = t }
-    let kept = selected_path(s)
-    let fewer = s.sources.leave_out(s.prefs.now.left_out, mut s.ix)
-    let roots = s.prefs.roots()
-    let same = s.sources.are(roots)
-    if same && !fewer { return }
-    if !same { s.ix = s.sources.choose(roots, s.ix) }
-    show_again(mut s, kept)
-}
-
-/// Swap in a newer index, keeping the search and the selected file.
-fn tick(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives, hunter.shell.Shell32 } {
-    follow_prefs(mut s)
-    // A new index has new entry numbers, and would start the content search over.
-    if s.job.active() && !s.ix.is_waiting() { return }
-    let newer = s.sources.poll(s.ix)
-    if !(newer is .Some(_)) { return }
-    let kept = selected_path(s)
-    match move newer {
-        .Some(ix) => { s.ix = ix },
-        .None => {},
-    }
-    s.live.replay(s.sources.arrived, s.sources.oldest_scan())
-    show_again(mut s, kept)
-}
-
-fn selected_path(s: State) -> str { if s.selected < s.best.len() { s.ix.path(s.best[s.selected]) } else { "" } }
+pub fn selected_path(s: hunter.window.State) -> str { if s.panel.selected < s.panel.best.len() { s.ix.path(s.panel.best[s.panel.selected]) } else { "" } }
 
 /// Search again after the index changed. Old results may point at entries that are gone, so none are kept.
-fn show_again(mut s: State, kept: str) needs { std.sys.Clock, std.tasks.Tasks } {
-    s.best = []
-    s.total = 0
+pub fn show_again(mut s: hunter.window.State, kept: str) needs { std.sys.Clock, std.tasks.Tasks } {
+    s.panel.best = []
+    s.panel.total = 0
+    if !s.panel.visible { return }
     search(mut s)
-    s.selected = hunter.window.row_of(s.ix, s.best, kept)
+    s.panel.selected = hunter.window.row_of(s.ix, s.panel.best, kept)
 }
 
-fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock, std.tasks.Tasks, hunter.shell.Shell32 } {
+pub fn update(mut s: hunter.window.State, move msg: Msg, mut cmds: ui.Cmds<hunter.window.Msg>) needs { std.sys.Clock, std.tasks.Tasks, hunter.shell.Shell32 } {
     if msg is .Over { row, on } {
-        if on { s.over = .Some(row) } else if s.over == .Some(row) { s.over = .None }
+        if on { s.panel.over = .Some(row) } else if s.panel.over == .Some(row) { s.panel.over = .None }
         return
     }
-    s.notice = ""
+    s.panel.notice = ""
     match move msg {
         Msg.Over { .. } => {},
         Msg.Menu { pointed } => {
             if pointed {
-                let .Some(row) = s.over else { return }
-                s.selected = row
+                let .Some(row) = s.panel.over else { return }
+                s.panel.selected = row
             }
-            if s.selected < s.best.len() { s.errand = .Menu { pointed } }
+            if s.panel.selected < s.panel.best.len() { s.panel.menu = .Some(pointed) }
         },
         Msg.Toggle => {
-            if s.visible { hide(mut s) } else {
-                s.visible = true
-                s.query = ""
+            if s.panel.visible { hide(mut s.panel) } else {
+                s.panel.visible = true
+                s.panel.query = ""
                 search(mut s)
                 cmds.focus(ui.key("panel").child("query"))
             }
         },
-        Msg.Hide => hide(mut s),
+        Msg.Hide => hide(mut s.panel),
         Msg.Focus { on } => {
-            if on { s.focused = true } else if s.focused { hide(mut s) }
+            if on { s.panel.focused = true } else if s.panel.focused { hide(mut s.panel) }
         },
         Msg.Typed { text } => {
-            s.query = text
+            s.panel.query = text
             search(mut s)
         },
-        Msg.Move { by } => { s.selected = hunter.window.step(s.selected, s.best.len(), by) },
+        Msg.Move { by } => { s.panel.selected = hunter.window.step(s.panel.selected, s.panel.best.len(), by) },
         Msg.Pick { row, open } => {
-            s.selected = row
+            s.panel.selected = row
             // Clicking a row must not stop the user from typing on.
             if open { act(mut s, false) } else { cmds.focus(ui.key("panel").child("query")) }
         },
-        Msg.Tick => {},
-        Msg.Copy => { s.copy = selected_path(s) },
-        Msg.Window => { s.errand = .Window },
-        Msg.SignIn => { s.errand = .SignIn },
-        Msg.Quit => { s.errand = .Quit },
+        Msg.Copy => { s.panel.copy = selected_path(s) },
         Msg.Open => act(mut s, false),
         Msg.Reveal => act(mut s, true),
     }
 }
 
-fn act(mut s: State, reveal: bool) needs { hunter.shell.Shell32 } {
-    if s.selected >= s.best.len() { return }
-    let path = s.ix.path(s.best[s.selected])
+fn act(mut s: hunter.window.State, reveal: bool) needs { hunter.shell.Shell32 } {
+    let path = selected_path(s)
+    if path.is_empty() { return }
     let ok = if reveal { hunter.shell.reveal(path) } else { hunter.shell.open(path) }
     if ok {
-        s.remember = s.query.trim().clone()
-        hide(mut s)
-    } else { s.notice = "Windows couldn't open that item" }
+        s.panel.remember = s.panel.query.trim().clone()
+        hide(mut s.panel)
+    } else { s.panel.notice = "Windows couldn't open that item" }
+}
+
+/// Show the menu of the selected item once that has been drawn, and carry out the choice. True when there is something to draw.
+pub fn open_menu(mut s: hunter.window.State) -> bool needs { std.sys.Clock, std.tasks.Tasks, hunter.menu.Menus, hunter.scan.Files, hunter.shell.Shell32, hunter.shell.Desktop } {
+    let .Some(pointed) = s.panel.menu else { return false }
+    if s.panel.menu_for.is_empty() {
+        // Draw the selection first, so it's clear which item the menu is about.
+        s.panel.menu_for = selected_path(s)
+        return true
+    }
+    s.panel.menu = .None
+    let path = std.mem.replace(mut s.panel.menu_for, "")
+    // The list changed in between: better no menu than one for something else.
+    if selected_path(s) != path { return false }
+    // Below the selected row, about where its name starts.
+    let at: Option<(f32, f32)> = if pointed { .None } else { .Some((40.0, FRAME - 38.0 + (s.panel.selected + 1).to_f32() * (ROW + ROW_GAP))) }
+    match hunter.menu.show(TITLE, path, at, false) {
+        .Nothing => {},
+        .Reveal => act(mut s, true),
+        .CopyPath => { s.panel.copy = path },
+        .Done => {
+            let row = s.panel.selected
+            hunter.live.refresh(mut s.ix, path, false, s.sources.rules)
+            s.stale = true
+            show_again(mut s, path)
+            if selected_path(s) != path { s.panel.selected = hunter.window.step(row, s.panel.best.len(), 0) }
+        },
+        .Gone => {
+            hunter.live.refresh(mut s.ix, path, false, s.sources.rules)
+            s.stale = true
+            show_again(mut s, "")
+            s.panel.notice = "That item isn't there any more"
+        },
+    }
+    true
 }
 
 /// Tall enough for the results on screen and no more.
-fn height(rows: u64) -> f32 { FRAME + rows.to_f32() * (ROW + ROW_GAP) }
+pub fn height(rows: u64) -> f32 { FRAME + rows.to_f32() * (ROW + ROW_GAP) }
+
+fn say(move act: Msg) -> hunter.window.Msg { hunter.window.Msg.Panel { act } }
 
 fn ink(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
 
-fn draw(s: State, mut v: ui.View<Msg>) {
+pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
     let t = s.theme
     let page = v.style(ui.Style { bg: ink(t.background), color: ink(t.text), pad: ui.Insets.all(14.0) })
     let field = v.style(ui.Style { bg: ink(t.background), color: ink(t.text) })
@@ -279,193 +267,70 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let picked = v.style(ui.Style { bg: ink(t.selection), radius: 9.0, pad: ui.Insets.xy(12.0, 6.0), clip_children: true })
     let normal = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), radius: 9.0, pad: ui.Insets.xy(12.0, 6.0), clip_children: true })
 
-    v.key(.Hotkey { id: HOTKEY }, ui.Mods {}, Msg.Toggle)
-    v.key(.Hotkey { id: TRAY_WINDOW }, ui.Mods {}, Msg.Window)
-    v.key(.Hotkey { id: TRAY_SIGN_IN }, ui.Mods {}, Msg.SignIn)
-    v.key(.Hotkey { id: TRAY_QUIT }, ui.Mods {}, Msg.Quit)
-    v.key(.Hotkey { id: hunter.menu.POINTED }, ui.Mods {}, Msg.Menu { pointed: true })
-    v.key(.Hotkey { id: hunter.menu.SELECTED }, ui.Mods {}, Msg.Menu { pointed: false })
-    v.key(.Escape, ui.Mods {}, Msg.Hide)
-    v.key(.Down, ui.Mods {}, Msg.Move { by: 1 })
-    v.key(.Up, ui.Mods {}, Msg.Move { by: -1 })
-    v.key(.Enter, ui.Mods {}, Msg.Open)
-    v.key(.Enter, ui.Mods { cmd: true }, Msg.Reveal)
+    hunter.window.tray_keys(mut v)
+    v.key(.Hotkey { id: hunter.tray.QUICK }, ui.Mods {}, say(Msg.Toggle))
+    v.key(.Hotkey { id: hunter.menu.POINTED }, ui.Mods {}, say(Msg.Menu { pointed: true }))
+    v.key(.Hotkey { id: hunter.menu.SELECTED }, ui.Mods {}, say(Msg.Menu { pointed: false }))
+    v.key(.Escape, ui.Mods {}, say(Msg.Hide))
+    v.key(.Down, ui.Mods {}, say(Msg.Move { by: 1 }))
+    v.key(.Up, ui.Mods {}, say(Msg.Move { by: -1 }))
+    v.key(.Enter, ui.Mods {}, say(Msg.Open))
+    v.key(.Enter, ui.Mods { cmd: true }, say(Msg.Reveal))
     // Shift can arrive as a capital letter.
-    v.key(.Char { ch: 99 }, ui.Mods { cmd: true, shift: true }, Msg.Copy)
-    v.key(.Char { ch: 67 }, ui.Mods { cmd: true, shift: true }, Msg.Copy)
+    v.key(.Char { ch: 99 }, ui.Mods { cmd: true, shift: true }, say(Msg.Copy))
+    v.key(.Char { ch: 67 }, ui.Mods { cmd: true, shift: true }, say(Msg.Copy))
 
+    let p = s.panel
     v.col("panel", ui.Box { style: page, h: .Fill, gap: 8.0 }) { mut v =>
-        v.field("query", "Find a file", s.query, ui.FieldSpec { h: .Fixed { pt: 46.0 }, font: .Some(ui.Font { size_pt: 22.0 }), style: field }, { move text => Msg.Typed { text } })
+        v.field("query", "Find a file", p.query, ui.FieldSpec { h: .Fixed { pt: 46.0 }, font: .Some(ui.Font { size_pt: 22.0 }), style: field }, { move text => say(Msg.Typed { text }) })
         v.col("line", ui.Box { style: line, h: .Fixed { pt: 1.0 } }) { mut _v => }
         v.col("rows", ui.Box { h: .Fill, gap: ROW_GAP }) { mut v =>
-            for row in 0..s.best.len() {
-                let id = s.best[row]
-                v.col("r$row", ui.Box { style: if row == s.selected { picked } else { normal }, h: .Fixed { pt: ROW }, gap: 2.0 }) { mut v =>
-                    hunter.window.marked(mut v, s.ix.name(id), s.query, name, hot)
-                    v.text("folder", hunter.window.folder_text(s.places, s.ix.folder(id), row == s.selected, WIDTH - 52.0), small)
+            for row in 0..p.best.len() {
+                let id = p.best[row]
+                v.col("r$row", ui.Box { style: if row == p.selected { picked } else { normal }, h: .Fixed { pt: ROW }, gap: 2.0 }) { mut v =>
+                    hunter.window.marked(mut v, s.ix.name(id), p.query, name, hot)
+                    v.text("folder", hunter.window.folder_text(s.places, s.ix.folder(id), row == p.selected, WIDTH - 52.0), small)
                 }
                 v.on_input({ move ev => match ev.kind {
-                    ui.InputKind.Down { button: .Left, clicks } => ui.Reply.Send(Msg.Pick { row, open: clicks == 2 }),
-                    ui.InputKind.Move => if s.over == .Some(row) { ui.Reply.Pass } else { ui.Reply.Send(Msg.Over { row, on: true }) },
-                    ui.InputKind.Leave => ui.Reply.Send(Msg.Over { row, on: false }),
+                    ui.InputKind.Down { button: .Left, clicks } => ui.Reply.Send(say(Msg.Pick { row, open: clicks == 2 })),
+                    ui.InputKind.Move => if p.over == .Some(row) { ui.Reply.Pass } else { ui.Reply.Send(say(Msg.Over { row, on: true })) },
+                    ui.InputKind.Leave => ui.Reply.Send(say(Msg.Over { row, on: false })),
                     _ => ui.Reply.Pass,
                 } })
             }
         }
-        let hint = if !s.notice.is_empty() { s.notice.clone() }
+        let hint = if !p.notice.is_empty() { p.notice.clone() }
             else if s.ix.is_waiting() { s.sources.waiting_text() }
-            else if s.query.is_empty() && s.ix.skipped > 0 { "${s.ix.len()} items ready, ${s.ix.gap_text()}${s.sources.gap_text()}" }
-            else if s.query.is_empty() { "${s.ix.len()} items ready${s.sources.gap_text()}" }
-            else if s.job.active() { s.job.text(s.total) }
-            else if s.best.is_empty() && s.ix.skipped > 0 { "Nothing found, but ${s.ix.gap_text()}${s.sources.gap_text()}" }
-            else if s.best.is_empty() { "Nothing found${s.sources.gap_text()}" }
-            else { "Enter opens   Ctrl+Enter shows in Explorer   ${s.total} found" }
+            else if p.query.is_empty() && s.ix.skipped > 0 { "${s.ix.len()} items ready, ${s.ix.gap_text()}${s.sources.gap_text()}" }
+            else if p.query.is_empty() { "${s.ix.len()} items ready${s.sources.gap_text()}" }
+            else if p.job.active() { p.job.text(p.total) }
+            else if p.best.is_empty() && s.ix.skipped > 0 { "Nothing found, but ${s.ix.gap_text()}${s.sources.gap_text()}" }
+            else if p.best.is_empty() { "Nothing found${s.sources.gap_text()}" }
+            else { "Enter opens   Ctrl+Enter shows in Explorer   ${p.total} found" }
         v.text("hint", hint, small)
     }
-}
-
-/// Stay by the clock and show the panel when its shortcut is pressed. Ends at once when another copy is already there.
-pub fn run(move ix: hunter.index.Index, move sources: hunter.store.Sources, move usual: hunter.places.Places, move prefs: hunter.settings.Store, theme: hunter.theme.Theme, fixed_theme: bool, exe: str, move searches: hunter.searches.Searches) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Drives, hunter.menu.Menus, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } {
-    let w = watch.Watch.open(hunter.live.config()) ?? return 4
-    defer watch.Watch.close(move w)
-    let s = State { ix, sources, usual, prefs, theme, fixed_theme }
-    s.places = hunter.places.chosen(s.usual, s.prefs.now)
-    s.sources.watch(mut w)
-    let (screen_w, screen_h) = hunter.shell.screen()
-    let origin = ui.app.Point.new((screen_w - WIDTH) / 2.0, screen_h * 0.2)
-    let raised = false
-    let r = ui.app.Runner.open<u8, Msg>()
-    defer r.close()
-    r.set_quit_policy(.Explicit)
-    let menu_for = ""
-    let registered = false
-    // Which shortcut that is.
-    let bound: u64 = 0
-    let next_try: u64 = 0
-    let next_open: u64 = 0
-    let claim: u64 = 0
-    let event: u64 = 0
-    defer hunter.tray.remove()
-    while r.next(
-        mut s,
-        { s, mut sh =>
-            sh.window_with(0, TITLE, ui.app.WindowSpec {
-                kind: .FloatingPanel { size: ui.app.Size.new(WIDTH, height(s.best.len())), origin: .Some(origin), focus: .Activating, close: .Hide, visible: s.visible }
-                theme: hunter.window.chrome(s.theme)
-            })
-            sh.on_change({ info => Msg.Focus { on: info.focused } })
-            sh.every("refresh", hunter.window.TICK, Msg.Tick)
-        },
-        { _id, s, mut v => draw(s, mut v) },
-        { mut s, move msg, mut cmds => if msg is .Tick { tick(mut s) } else { update(mut s, move msg, mut cmds) } }
-    ) {
-        s.sources.watch(mut w)
-        let keys = hunter.settings.SHORTCUTS[s.prefs.now.shortcut].clone()
-        if claim == 0 && r.is_open(0) {
-            claim = hunter.quick.claim()
-            if claim == 0 { return 0 }
-            hunter.menu.attach(TITLE)
-            bound = s.prefs.now.shortcut
-            hunter.tray.show(TITLE, false, keys)
-        }
-        if claim != 0 && bound != s.prefs.now.shortcut {
-            bound = s.prefs.now.shortcut
-            if registered { let _ = r.with_window(0, { mut sh => let _ = sh.unregister_hotkey(HOTKEY) }) }
-            registered = false
-            hunter.quick.withdraw(event)
-            event = 0
-            next_try = 0
-            hunter.tray.show(TITLE, false, keys)
-        }
-        if claim != 0 && !registered && std.perf.now_ns() >= next_try {
-            let _ = r.with_window(0, { mut sh => registered = sh.register_hotkey(HOTKEY, VK_SPACE, hunter.settings.keys_of(bound)) })
-            if registered { hunter.tray.show(TITLE, true, keys) }
-            next_try = std.perf.now_ns() + RETRY_NS
-        }
-        if registered && event == 0 { event = hunter.quick.announce() }
-        // Checked at least once a second, because the refresh timer wakes this loop.
-        if hunter.quick.asked_to_stop(claim) || hunter.quick.asked_to_stop(event) { return 0 }
-        let errand = std.mem.replace(mut s.errand, Errand.None)
-        match move errand {
-            .None => {},
-            .Menu { pointed } if menu_for.is_empty() => {
-                // Draw the selection first, so it's clear which item the menu is about.
-                s.errand = .Menu { pointed }
-                menu_for = selected_path(s)
-                r.invalidate(0)
-                r.wake_now()
-            },
-            .Menu { pointed } => {
-                let path = std.mem.replace(mut menu_for, "")
-                // The list changed in between: better no menu than one for something else.
-                if selected_path(s) != path { continue }
-                // Below the selected row, about where its name starts.
-                let at: Option<(f32, f32)> = if pointed { .None } else { .Some((40.0, FRAME - 38.0 + (s.selected + 1).to_f32() * (ROW + ROW_GAP))) }
-                match hunter.menu.show(TITLE, path, at, false) {
-                    .Nothing => {},
-                    .Reveal => act(mut s, true),
-                    .CopyPath => { s.copy = path },
-                    .Done => {
-                        let row = s.selected
-                        hunter.live.refresh(mut s.ix, path, false, s.sources.rules)
-                        show_again(mut s, path)
-                        if selected_path(s) != path { s.selected = hunter.window.step(row, s.best.len(), 0) }
-                    },
-                    .Gone => {
-                        hunter.live.refresh(mut s.ix, path, false, s.sources.rules)
-                        show_again(mut s, "")
-                        s.notice = "That item isn't there any more"
-                    },
-                }
-                r.invalidate(0)
-            },
-            .Window => {
-                if !hunter.shell.show_main() && std.perf.now_ns() >= next_open {
-                    next_open = std.perf.now_ns() + OPENING_NS
-                    let _ = hunter.shell.execute(exe, if s.prefs.only.is_empty() { "" } else { "--window ${hunter.shell.quoted(std.text.join(s.prefs.only, "|"))}" })
-                }
-            },
-            .SignIn => {
-                let _ = if hunter.startup.is_on() { hunter.startup.disable() } else { hunter.startup.enable(exe) }
-                hunter.startup.remember_choice()
-            },
-            .Quit => return 0,
-        }
-        if !s.remember.is_empty() {
-            if s.prefs.now.remember { searches.remember(s.remember) }
-            s.remember = ""
-        }
-        if !s.copy.is_empty() {
-            let path = s.copy.clone()
-            let copied = false
-            let _ = r.with_window(0, { mut sh => copied = sh.clipboard_write(path) })
-            s.copy = ""
-            s.notice = if copied { "Path copied" } else { "Couldn't copy the path" }
-            r.invalidate(0)
-        }
-        // Before the first scan there is nothing to update; the changes are kept and replayed onto it.
-        // A content search catches up with changes first, then keeps to what the index held when it started.
-        let ready = !s.ix.is_waiting() && (!s.job.active() || s.job.is_new())
-        if s.live.pump(mut w, mut s.ix, mut s.sources, ready) {
-            // Applying changes never moves an entry, so the selected one can still be named.
-            let kept = selected_path(s)
-            show_again(mut s, kept)
-            r.invalidate(0)
-        }
-        if s.job.running() {
-            if !(ready && s.live.waiting()) { absorb(mut s, s.job.run(s.ix)) }
-            r.invalidate(0)
-            r.wake_now()
-        }
-        if s.visible && !raised { let _ = hunter.shell.raise(TITLE) }
-        raised = s.visible
-    }
-    0
 }
 
 test "the panel grows with its results" {
     assert height(0) == FRAME
     assert height(SHOWN) - height(SHOWN - 1) == ROW + ROW_GAP
+}
+
+test "a hidden panel keeps nothing from an index that was replaced" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    let _ = ix.add("fox.txt", root, false)
+    let s = hunter.window.State { ix }
+    let cmds = ui.Cmds.new<hunter.window.Msg>()
+    provide { std.tasks.PoolTasks, hunter.shell.Shell32, std.sys.Clock.Fixed } {
+        update(mut s, Msg.Toggle, mut cmds)
+        update(mut s, Msg.Typed { text: "fox" }, mut cmds)
+        assert s.panel.best.len() == 1
+        update(mut s, Msg.Hide, mut cmds)
+        s.ix = hunter.index.Index.new()
+        show_again(mut s, "C:\\fox.txt")
+        assert s.panel.best.is_empty()
+    }
 }
 
 test "best matches put prefixes first, then short names, and stay capped" {

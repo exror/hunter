@@ -169,6 +169,71 @@ fn set_startup(choice: str) -> u8 needs { std.sys.Process, std.sys.Stdio, hunter
     }
 }
 
+/// How Hunter was started.
+struct Launch {
+    /// Drives and folders to search instead of the chosen ones, separated by `|`.
+    folder: str = ""
+    query: str = ""
+    theme: str = ""
+    /// Open the window right away.
+    window: bool = false
+    /// The user simply opened Hunter, which also sets up quick search the first time.
+    by_user: bool = false
+    /// Stay by the clock.
+    stay: bool = false
+    console: bool = true
+}
+
+/// Open Hunter's windows. Exit codes: 0 done, 2 bad folder or theme, 4 couldn't watch for changes.
+fn show(how: Launch) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, std.os.Libc } {
+    let .Some(prefs) = settings_for(how.folder) else {
+        complain(BAD_ROOT)
+        return 2
+    }
+    let .Some(theme) = theme_for(how.theme, prefs) else {
+        complain("hunter: unknown theme or invalid theme file\n")
+        return 2
+    }
+    // Nothing is printed from here on.
+    if !how.console { let _ = hunter.startup.Console.detach() }
+    if !prefs.now.graphics_card { hunter.shell.draw_in_software() }
+    let exe = std.sys.Process.self_path() ?? ""
+    let quick = hunter.quick.Switch { keys: hunter.settings.SHORTCUTS[prefs.now.shortcut].clone(), on: how.stay, apart: !how.by_user && !how.stay }
+    let notice = ""
+    let greet = false
+    let claim: u64 = 0
+    if !quick.apart {
+        match hunter.quick.claim(exe, how.by_user) {
+            .Won { event } => { claim = event },
+            .Shown => return 0,
+            .Refused => {
+                if !how.window { return 0 }
+                quick.apart = true
+                notice = "Another copy of Hunter is still running, so quick search stays with that one"
+            },
+        }
+        if claim != 0 { hunter.tray.Tray.start() }
+    }
+    if how.by_user && claim != 0 {
+        let first = !hunter.startup.has_chosen()
+        if first && hunter.quick.is_temporary(exe) {
+            notice = "Extract Hunter from the zip to keep it by the clock and search with ${quick.keys}"
+        } else if (first || hunter.startup.is_on()) && !hunter.quick.is_temporary(exe) {
+            quick.on = true
+            greet = first
+            // The version before this one may have been started from another folder.
+            if !hunter.startup.starts(exe) { let _ = hunter.startup.enable(exe) }
+            hunter.startup.remember_choice()
+        }
+    }
+    let sources = hunter.store.follow(prefs.roots(), prefs.now.left_out, exe)
+    let ix = sources.open()
+    let s = hunter.window.State { ix, sources, usual: hunter.places.of_user(), prefs, theme, fixed_theme: !how.theme.is_empty(), query: how.query.clone(), searches: hunter.searches.load(hunter.searches.path()), shown: how.window, quick, greet, notice }
+    s.page.base = theme
+    s.rename_places()
+    hunter.app.run(move s, exe, claim)
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     // Double-clicked: open the window, and let go of the console Windows made for it.
     let by_user = std.sys.Env.arg(0) is .None
@@ -209,24 +274,14 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         let drive = std.sys.Env.arg(1) ?? "C"
         return provide { hunter.volume.Win32 } { hunter.volume.report(drive) }
     }
-    if command == "--window" {
-        let .Some(prefs) = provide { hunter.scan.Drives } { settings_for(std.sys.Env.arg(1) ?? "") } else {
-            complain(BAD_ROOT)
-            return 2
+    if command == "--window" || command == "--background" || command == "--sign-in" {
+        let how = if command == "--window" {
+            Launch { folder: std.sys.Env.arg(1) ?? "", query: std.sys.Env.arg(2) ?? "", theme: std.sys.Env.arg(3) ?? "", window: true, by_user, console: by_user }
+        } else {
+            // Started by Windows at sign-in: nobody needs the console window.
+            Launch { folder: std.sys.Env.arg(1) ?? "", theme: std.sys.Env.arg(2) ?? "", stay: true, console: command != "--sign-in" }
         }
-        let query = std.sys.Env.arg(2) ?? ""
-        let .Some(theme) = theme_for(std.sys.Env.arg(3) ?? "", prefs) else {
-            complain("hunter: unknown theme or invalid theme file\n")
-            return 2
-        }
-        // Nothing is printed from here on, and the tray icon opens this window without a terminal.
-        if !by_user { let _ = provide { hunter.startup.Console } { hunter.startup.Console.detach() } }
-        let exe = std.sys.Process.self_path() ?? ""
-        let sources = provide { hunter.scan.Drives } { hunter.store.follow(prefs.roots(), prefs.now.left_out, exe) }
-        let ix = provide { std.tasks.PoolTasks, hunter.scan.Files } { sources.open() }
-        let usual = hunter.places.of_user()
-        let searches = hunter.searches.load(hunter.searches.path())
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } { hunter.window.open(move ix, move sources, move usual, move prefs, query, theme, exe, move searches, by_user) }
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, std.os.Libc } { show(how) }
     }
     if command == "--update-index" {
         let root = std.sys.Env.arg(1) ?? ""
@@ -240,27 +295,6 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
     if command == "--start-at-sign-in" {
         let choice = std.sys.Env.arg(1) ?? ""
         return provide { hunter.startup.Registry } { set_startup(choice) }
-    }
-    if command == "--background" || command == "--sign-in" {
-        // Started by Windows at sign-in: nobody needs the console window.
-        if command == "--sign-in" {
-            let _ = provide { hunter.startup.Console } { hunter.startup.Console.detach() }
-        }
-        let .Some(prefs) = provide { hunter.scan.Drives } { settings_for(std.sys.Env.arg(1) ?? "") } else {
-            complain(BAD_ROOT)
-            return 2
-        }
-        let named = std.sys.Env.arg(2) ?? ""
-        let .Some(theme) = theme_for(named, prefs) else {
-            complain("hunter: unknown theme or invalid theme file\n")
-            return 2
-        }
-        let exe = std.sys.Process.self_path() ?? ""
-        let sources = provide { hunter.scan.Drives } { hunter.store.follow(prefs.roots(), prefs.now.left_out, exe) }
-        let ix = provide { std.tasks.PoolTasks, hunter.scan.Files } { sources.open() }
-        let usual = hunter.places.of_user()
-        let searches = hunter.searches.load(hunter.searches.path())
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.menu.Menus, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } { hunter.panel.run(move ix, move sources, move usual, move prefs, theme, !named.is_empty(), exe, move searches) }
     }
     let .Some(root) = clean_root(command) else {
         complain(BAD_ROOT)

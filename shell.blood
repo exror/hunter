@@ -39,10 +39,21 @@ pub extern service Desktop {
     fn send(window: u64, message: u32, w: u64, l: u64) -> i64 = "SendMessageW";
     fn set_foreground(window: u64) -> i32 = "SetForegroundWindow";
     fn set_attribute(window: u64, attribute: u32, mut value: u32, size: u32) -> i32 = "DwmSetWindowAttribute";
-    fn mark(window: u64, name: WideText, value: u64) -> i32 = "SetPropW";
-    fn marked(window: u64, name: WideText) -> u64 = "GetPropW";
     fn is_minimized(window: u64) -> i32 = "IsIconic";
     fn show(window: u64, how: i32) -> i32 = "ShowWindow";
+}
+
+pub extern service Drawing {
+    fn set_variable(name: WideText, value: WideText) -> i32 = "SetEnvironmentVariableW";
+}
+
+/// Draw without the graphics card. Hunter's windows are plain boxes and text, which the processor draws in no time,
+/// while some graphics drivers keep a whole processor core busy for as long as a window has been drawn with them.
+/// Call it before opening a window: the UI toolkit reads this when it sets up drawing.
+pub fn draw_in_software() needs { Drawing } {
+    let .Some(name) = wide("BLOOD_UI_FORCE_WARP") else { return }
+    let .Some(value) = wide("1") else { return }
+    let _ = Drawing.set_variable(name, value)
 }
 
 const CORNER_PREFERENCE: u32 = 33
@@ -67,31 +78,13 @@ pub fn own_window(title: str) -> Option<u64> needs { Desktop } {
     .None
 }
 
-const MAIN_TITLE: str = "Hunter"
-const MAIN_MARK: str = "bloodtools.Hunter.Window"
 const RESTORE: i32 = 9
 
-/// Let the tray icon recognise this process's search window.
-pub fn mark_main() needs { Desktop } {
-    let .Some(window) = own_window(MAIN_TITLE) else { return }
-    let .Some(mark) = wide(MAIN_MARK) else { return }
-    let _ = Desktop.mark(window, mark, 1)
-}
-
-/// Bring a search window that is already open to the front, whichever process it belongs to. False when there is none.
-pub fn show_main() -> bool needs { Desktop } {
-    let .Some(title) = wide(MAIN_TITLE) else { return false }
-    let .Some(mark) = wide(MAIN_MARK) else { return false }
-    let window = Desktop.find_window(0, 0, 0, title)
-    while window != 0 {
-        if Desktop.marked(window, mark) != 0 {
-            if Desktop.is_minimized(window) != 0 { let _ = Desktop.show(window, RESTORE) }
-            let _ = Desktop.set_foreground(window)
-            return true
-        }
-        window = Desktop.find_window(0, window, 0, title)
-    }
-    false
+/// Bring one of this process's windows to the front.
+pub fn show_own(title: str) needs { Desktop } {
+    let .Some(window) = own_window(title) else { return }
+    if Desktop.is_minimized(window) != 0 { let _ = Desktop.show(window, RESTORE) }
+    let _ = Desktop.set_foreground(window)
 }
 
 const IMAGE_ICON: u32 = 1

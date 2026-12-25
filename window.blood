@@ -23,9 +23,7 @@ pub enum Msg {
     Open
     Reveal
     Sort { by: hunter.order.By }
-    Tick
     Copy
-    Quick
     Kind { at: u64 }
     /// Show or hide saved and recent searches.
     Shelf
@@ -45,14 +43,20 @@ pub enum Msg {
     NewName { change: ui.FieldChange }
     GiveName
     KeepName
+    /// The window has just opened.
+    Ready
+    /// The user closed the window.
+    Close
+    /// Show the window, asked for by the icon by the clock or by another copy of Hunter.
+    Show
+    SignIn
+    Quit
+    /// Something in quick search.
+    Panel { act: hunter.panel.Msg }
 }
 
-/// Something for the main loop to do with the searches file, which `update` can't reach.
-enum Errand { None, Remember, Save, Forget, Menu { pointed: bool }, GiveName { path: str } }
-
-pub const TICK: std.time.Duration = std.time.Duration { ns: 1000000000 }
-/// Sorting the whole index takes a while, so a sorted window takes in changes this often.
-const SORTED_NS: u64 = 5000000000
+/// Something for the main loop to do, which `update` can't reach.
+pub enum Errand { None, Remember, Save, Forget, Menu { pointed: bool }, GiveName { path: str }, Show, SignIn, Quit }
 
 /// Row of a file after the index was replaced, since ids change; the first row when it's gone.
 pub fn row_of(ix: hunter.index.Index, hits: Vec<u32>, path: str) -> u64 {
@@ -69,8 +73,12 @@ pub fn row_of(ix: hunter.index.Index, hits: Vec<u32>, path: str) -> u64 {
     0
 }
 
+/// Everything Hunter holds while it runs: the index and settings, and what the window shows. `panel` is quick search.
 pub struct State {
     ix: hunter.index.Index
+    /// Whether the window is open. Without it Hunter waits by the clock.
+    shown: bool = true
+    panel: hunter.panel.Panel = hunter.panel.Panel {}
     /// Names shown for folders, and the usual ones they build on.
     places: hunter.places.Places = hunter.places.Places {}
     usual: hunter.places.Places = hunter.places.Places {}
@@ -78,17 +86,21 @@ pub struct State {
     page: hunter.page.Page = hunter.page.Page {}
     sources: hunter.store.Sources = hunter.store.Sources {}
     live: hunter.live.Tracker = hunter.live.Tracker {}
+    /// The index changed since the last search, and when such changes were last taken in.
+    stale: bool = false
     applied_ns: u64 = 0
     /// A path waiting to go on the clipboard, which only the window itself can reach.
     copy: str = ""
     quick: hunter.quick.Switch = hunter.quick.Switch {}
-    /// The quick search button was pressed; the main loop carries it out.
-    flip: bool = false
+    /// Tell the user how quick search works as soon as it does.
+    greet: bool = false
     searches: hunter.searches.Searches = hunter.searches.Searches {}
     /// Saved and recent searches are showing in place of the results.
     shelf: bool = false
     shelf_at: u64 = 0
     errand: Errand = Errand.None
+    /// The item a menu was asked for, while its row is being drawn as selected.
+    menu_for: str = ""
     /// Which filter button is on.
     kind: u64 = 0
     query: str = ""
@@ -113,6 +125,8 @@ pub struct State {
     /// Shown in the status line until the next action.
     notice: str = ""
     theme: hunter.theme.Theme = hunter.theme.DARK
+    /// The theme was named on the command line, so the one in Settings doesn't count.
+    fixed_theme: bool = false
 }
 
 pub fn State.rename_places(mut s: State) { s.places = hunter.places.chosen(s.usual, s.prefs.now) }
@@ -124,7 +138,8 @@ fn full_query(s: State) -> str {
 }
 
 /// Rerun the search. An unfinished group or quote keeps the last results on screen.
-fn refresh(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
+pub fn refresh(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
+    s.stale = false
     try {
         let ops = hunter.query.read(full_query(s))?
         s.hits = hunter.catalog.find(s.ix, ops)
@@ -150,7 +165,7 @@ pub fn step(selected: u64, count: u64, by: i64) -> u64 {
 }
 
 /// Add files that a content search just found.
-fn absorb(mut s: State, found: Vec<u32>) {
+pub fn absorb(mut s: State, found: Vec<u32>) {
     if found.is_empty() { return }
     let first_hits = s.hits.is_empty()
     let kept = if first_hits { 0 } else { s.hits[s.selected] }
@@ -169,15 +184,50 @@ fn reach(first: u64, selected: u64, shown: u64) -> u64 {
     if selected < first { selected } else if selected >= first + shown { selected + 1 - shown } else { first }
 }
 
+/// Put the window away and let go of its results. The rest of Hunter runs on.
+fn put_away(mut s: State) {
+    s.shown = false
+    s.hits = []
+    s.order = []
+    s.by = .Found
+    s.down = false
+    s.job = hunter.inside.Job {}
+    s.query = ""
+    s.kind = 0
+    s.bad_query = false
+    s.selected = 0
+    s.first = 0
+    s.over = .None
+    s.shelf = false
+    s.renaming = ""
+    s.menu_for = ""
+    s.notice = ""
+    s.page.open = false
+    // Quick search uses the same theme, so colors that weren't saved go back.
+    s.theme = s.page.base
+}
+
+/// Open the window again, as fresh as the first time.
+pub fn reopen(mut s: State) needs { std.sys.Clock, std.tasks.Tasks } {
+    s.shown = true
+    refresh(mut s)
+}
+
 /// Search the drives and folders chosen now, without those left out.
 fn refolder(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives } {
-    let kept = selected_path(s)
+    let kept = (selected_path(s), hunter.panel.selected_path(s))
     let fewer = s.sources.leave_out(s.prefs.now.left_out, mut s.ix)
     let roots = s.prefs.roots()
     let same = s.sources.are(roots)
     if same && !fewer { return }
     if !same { s.ix = s.sources.choose(roots, s.ix) }
-    show_again(mut s, kept)
+    show_all_again(mut s, kept)
+}
+
+/// Search again everywhere after the whole index was replaced. `kept` are the items selected in the window and in quick search.
+fn show_all_again(mut s: State, kept: (str, str)) needs { std.sys.Clock, std.tasks.Tasks } {
+    if s.shown { show_again(mut s, kept.0) }
+    hunter.panel.show_again(mut s, kept.1)
 }
 
 /// Bring the results up to date after something happened to the selected item, which was at `path`.
@@ -185,6 +235,7 @@ fn follow_item(mut s: State, path: str) needs { std.sys.Clock, std.tasks.Tasks, 
     let row = s.selected
     let top = s.first
     hunter.live.refresh(mut s.ix, path, false, s.sources.rules)
+    s.panel.stale = true
     let wanted = selected_path(s)
     if s.job.active() {
         // Reading all those files again would take long, so only take out what is gone.
@@ -213,7 +264,7 @@ fn follow_name(mut s: State, path: str, folder: str, name: str) needs { std.sys.
 }
 
 /// Carry out something from the settings page.
-fn turn(mut s: State, move act: hunter.page.Act, exe: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives, hunter.startup.Registry } {
+pub fn turn(mut s: State, move act: hunter.page.Act, exe: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives, hunter.startup.Registry } {
     let before = s.prefs.roots()
     if hunter.page.act(mut s, move act, exe) == .Nothing { return }
     refolder(mut s)
@@ -221,38 +272,42 @@ fn turn(mut s: State, move act: hunter.page.Act, exe: str) needs { std.sys.Clock
     for root in before { if !after.contains(root) { hunter.store.forget(root) } }
 }
 
-/// Take over settings that another Hunter process changed. A theme that is being edited here stays.
-fn follow_prefs(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives } {
-    if !s.prefs.changed() { return }
+/// Take over settings that another Hunter process changed. A theme that is being edited here stays. True when there were any.
+fn follow_prefs(mut s: State) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives } {
+    if !s.prefs.changed() { return false }
     s.rename_places()
     s.quick.keys = hunter.settings.SHORTCUTS[s.prefs.now.shortcut].clone()
-    if s.theme == s.page.base && hunter.theme.load(s.prefs.now.theme, s.prefs.themes()) is .Some(t) {
+    if !s.fixed_theme && s.theme == s.page.base && hunter.theme.load(s.prefs.now.theme, s.prefs.themes()) is .Some(t) {
         s.theme = t
         s.page.base = t
     }
     refolder(mut s)
+    true
 }
 
-/// Swap in a newer index, keeping the search and the selected file.
-fn tick(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives, hunter.shell.Shell32 } {
-    follow_prefs(mut s)
-    // A new index has new entry numbers, and would start the content search over.
-    if s.job.active() && !s.ix.is_waiting() { return }
+/// Once a second: take over changed settings and swap in a newer index, keeping the searches and the selected files.
+/// True when there is something new to show.
+pub fn tick(mut s: State) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives, hunter.shell.Shell32 } {
+    let changed = follow_prefs(mut s)
+    // A new index has new entry numbers, and would start a content search over.
+    if (s.job.active() || s.panel.job.active()) && !s.ix.is_waiting() { return changed }
+    let before = s.sources.gap_text()
     let newer = s.sources.poll(s.ix)
-    if !(newer is .Some(_)) { return }
-    let kept = selected_path(s)
+    if !(newer is .Some(_)) { return changed || s.sources.gap_text() != before }
+    let kept = (selected_path(s), hunter.panel.selected_path(s))
     match move newer {
         .Some(ix) => { s.ix = ix },
         .None => {},
     }
     s.live.replay(s.sources.arrived, s.sources.oldest_scan())
-    show_again(mut s, kept)
+    show_all_again(mut s, kept)
+    true
 }
 
-fn selected_path(s: State) -> str { if s.selected < s.hits.len() { s.ix.path(s.hits[s.selected]) } else { "" } }
+pub fn selected_path(s: State) -> str { if s.selected < s.hits.len() { s.ix.path(s.hits[s.selected]) } else { "" } }
 
 /// Search again after the index changed. Old hits may point at entries that are gone, so none are kept.
-fn show_again(mut s: State, kept: str) needs { std.sys.Clock, std.tasks.Tasks } {
+pub fn show_again(mut s: State, kept: str) needs { std.sys.Clock, std.tasks.Tasks } {
     let below = s.first.to_i64() - s.selected.to_i64()
     s.hits = []
     if s.by != .Found { s.order = hunter.order.all(s.ix, s.by, s.down) }
@@ -281,7 +336,7 @@ fn act(mut s: State, row: u64, reveal: bool) needs { hunter.shell.Shell32 } {
     }
 }
 
-fn update(mut s: State, move msg: Msg) needs { std.sys.Clock, std.tasks.Tasks, hunter.shell.Shell32 } {
+pub fn update(mut s: State, move msg: Msg) needs { std.sys.Clock, std.tasks.Tasks, hunter.shell.Shell32 } {
     if msg is .Over { place, on } {
         if on { s.over = .Some(place) } else if s.over == .Some(place) { s.over = .None }
         return
@@ -373,11 +428,15 @@ fn update(mut s: State, move msg: Msg) needs { std.sys.Clock, std.tasks.Tasks, h
             s.selected = 0
             s.first = 0
         },
-        Msg.Tick => {},
         Msg.Copy => { s.copy = selected_path(s) },
-        Msg.Quick => { s.flip = true },
-        // Needs more than this function has; the main loop hands it to `turn`.
+        Msg.Close => { if s.quick.on { put_away(mut s) } else { s.errand = .Quit } },
+        Msg.Show => { s.errand = .Show },
+        Msg.SignIn => { s.errand = .SignIn },
+        Msg.Quit => { s.errand = .Quit },
+        Msg.Ready => {},
+        // These need more than this function has; the main loop hands them to `turn` and to quick search.
         Msg.Page { .. } => {},
+        Msg.Panel { .. } => {},
     }
 }
 
@@ -455,7 +514,14 @@ fn draw_shelf(s: State, mut v: ui.View<Msg>, shown: u64) {
     }
 }
 
-fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+/// Choices from the icon by the clock, which may reach either window.
+pub fn tray_keys(mut v: ui.View<Msg>) {
+    v.key(.Hotkey { id: hunter.tray.OPEN }, ui.Mods {}, Msg.Show)
+    v.key(.Hotkey { id: hunter.tray.SIGN_IN }, ui.Mods {}, Msg.SignIn)
+    v.key(.Hotkey { id: hunter.tray.QUIT }, ui.Mods {}, Msg.Quit)
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     let t = s.theme
     let page = v.style(ui.Style { bg: ink(t.background), color: ink(t.text), pad: ui.Insets.all(12.0) })
     let box_style = v.style(ui.Style { bg: ink(t.surface), color: ink(t.text), border: ink(t.border), border_w: 1.0, radius: 8.0 })
@@ -476,6 +542,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     let first = if s.hits.len() > shown { std.num.min(s.first, s.hits.len() - shown) } else { 0 }
     let last = std.num.min(first + shown, s.hits.len())
 
+    tray_keys(mut v)
     // On Windows Blood's `cmd` modifier is the Ctrl key.
     v.key(.Char { ch: 44 }, ui.Mods { cmd: true }, Msg.Page { act: hunter.page.Act.Toggle })
     v.key(.Hotkey { id: hunter.menu.POINTED }, ui.Mods {}, Msg.Menu { pointed: true, first, shown })
@@ -574,150 +641,88 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     }
 }
 
-/// `by_user` when Hunter was simply opened, which also sets up its background app.
-pub fn open(move ix: hunter.index.Index, move sources: hunter.store.Sources, move usual: hunter.places.Places, move prefs: hunter.settings.Store, query: str, theme: hunter.theme.Theme, exe: str, move searches: hunter.searches.Searches, by_user: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } {
-    let w = watch.Watch.open(hunter.live.config()) ?? return 4
-    defer watch.Watch.close(move w)
-    let s = State { ix, sources, usual, prefs, query: query.clone(), theme, searches }
-    s.page.base = theme
-    s.rename_places()
-    s.quick.keys = hunter.settings.SHORTCUTS[s.prefs.now.shortcut].clone()
-    s.sources.watch(mut w)
-    refresh(mut s)
-    if by_user { s.notice = s.quick.begin(exe, std.perf.now_ns()) }
-    let has_icon = false
-    let menu_for = ""
-    let r = ui.app.Runner.open<u8, Msg>()
-    defer r.close()
-    while r.next(
-        mut s,
-        { s, mut sh =>
-            sh.window_with(0, "Hunter", ui.app.WindowSpec { theme: chrome(s.theme), ..ui.app.WindowSpec.standard(1080.0, 660.0) })
-            sh.every("refresh", TICK, Msg.Tick)
+/// Carry out what `update` left for the main loop.
+pub fn run_errand(mut s: State, move errand: Errand) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, hunter.menu.Menus, hunter.scan.Files, hunter.shell.Shell32, hunter.shell.Desktop } {
+    match move errand {
+        .Menu { pointed } if s.menu_for.is_empty() => {
+            // Draw the selection first, so it's clear which item the menu is about.
+            s.menu_for = selected_path(s)
+            s.errand = .Menu { pointed }
         },
-        { _id, s, mut v => draw(s, mut v) },
-        { mut s, move msg, mut cmds =>
-            // Clicking must not stop the user from typing on.
-            if msg is .Pick { .. } | .Kind { .. } | .Shelf | .Save | .Recall { .. } | .Forget { cmds.focus(ui.key("page").child("top").child("query")) }
-            match move msg {
-                Msg.Tick => tick(mut s),
-                Msg.Page { act } => {
-                    turn(mut s, move act, exe)
-                    if !s.page.open { cmds.focus(ui.key("page").child("top").child("query")) }
-                },
-                other => {
-                    let editing = !s.renaming.is_empty()
-                    update(mut s, move other)
-                    if !editing && !s.renaming.is_empty() {
-                        cmds.focus(ui.key("page").child("rows").child("r${s.selected - s.first}").child("name").child("rename"))
-                    } else if editing && s.renaming.is_empty() {
-                        cmds.focus(ui.key("page").child("top").child("query"))
-                    }
+        .Menu { pointed } => {
+            let path = std.mem.replace(mut s.menu_for, "")
+            // The list changed in between: better no menu than one for something else.
+            if selected_path(s) != path { return }
+            // Below the selected row, about where its name starts.
+            let at: Option<(f32, f32)> = if pointed { .None } else { .Some((60.0, LIST_TOP + (s.selected - s.first + 1).to_f32() * ROW)) }
+            match hunter.menu.show("Hunter", path, at, s.ix.parent(s.hits[s.selected]) != hunter.index.NO_PARENT) {
+                .Nothing => {},
+                .Done => follow_item(mut s, path),
+                .Reveal => act(mut s, s.selected, true),
+                .CopyPath => { s.copy = path },
+                .Gone => {
+                    follow_item(mut s, path)
+                    s.notice = "That item isn't there any more"
                 },
             }
-        }
-    ) {
-        s.sources.watch(mut w)
-        if s.page.browse != .None {
-            let into = s.page.browse
-            s.page.browse = .None
-            if hunter.page.browse("Hunter") is .Some(folder) { hunter.page.chose(mut s, into, folder) }
-            r.invalidate(0)
-        }
-        if !has_icon && r.is_open(0) {
-            hunter.shell.set_icon("Hunter")
-            hunter.shell.mark_main()
-            hunter.menu.attach("Hunter")
-            has_icon = true
-        }
-        let errand = std.mem.replace(mut s.errand, Errand.None)
-        match move errand {
-            .None => {},
-            .Menu { pointed } if menu_for.is_empty() => {
-                // Draw the selection first, so it's clear which item the menu is about.
-                s.errand = .Menu { pointed }
-                menu_for = selected_path(s)
-                r.invalidate(0)
-                r.wake_now()
-            },
-            .Menu { pointed } => {
-                let path = std.mem.replace(mut menu_for, "")
-                // The list changed in between: better no menu than one for something else.
-                if selected_path(s) != path { continue }
-                // Below the selected row, about where its name starts.
-                let at: Option<(f32, f32)> = if pointed { .None } else { .Some((60.0, LIST_TOP + (s.selected - s.first + 1).to_f32() * ROW)) }
-                match hunter.menu.show("Hunter", path, at, s.ix.parent(s.hits[s.selected]) != hunter.index.NO_PARENT) {
-                    .Nothing => {},
-                    .Done => follow_item(mut s, path),
-                    .Reveal => act(mut s, s.selected, true),
-                    .CopyPath => { s.copy = path },
-                    .Gone => {
-                        follow_item(mut s, path)
-                        s.notice = "That item isn't there any more"
-                    },
-                }
-                r.invalidate(0)
-            },
-            .GiveName { path } => {
-                let name = s.new_name.value.clone()
-                let cut = path.len()
-                let d: [u8] = path
-                while cut > 0 && d[cut - 1] != 92 { cut = cut - 1 }
-                if name != path[cut..path.len()] && hunter.menu.rename("Hunter", path, name) {
-                    follow_name(mut s, path, path[0..cut], name)
-                    s.notice = "Renamed to $name"
-                }
-                r.invalidate(0)
-            },
-            .Remember => { if s.prefs.now.remember { s.searches.remember(full_query(s)) } },
-            .Save => {
-                let text = full_query(s)
-                if !text.is_empty() {
-                    let kept = s.searches.toggle(text)
-                    s.notice = if !kept { "Couldn't write the list of searches" } else if s.searches.has(text) { "Search saved. Find it under Searches" } else { "Search removed" }
-                    r.invalidate(0)
-                }
-            },
-            .Forget => {
-                s.notice = if s.searches.forget_recent() { "Recent searches cleared" } else { "Couldn't write the list of searches" }
-                s.shelf_at = 0
-                r.invalidate(0)
-            },
-        }
-        if !s.copy.is_empty() {
-            let path = s.copy.clone()
-            let copied = false
-            let _ = r.with_window(0, { mut sh => copied = sh.clipboard_write(path) })
-            s.copy = ""
-            s.notice = if copied { "Path copied" } else { "Couldn't copy the path" }
-            r.invalidate(0)
-        }
-        let now = std.perf.now_ns()
-        if s.flip {
-            s.flip = false
-            s.notice = s.quick.flip(exe, now)
-            r.invalidate(0)
-        }
-        if s.quick.check(exe, now) is .Some(news) {
-            if !news.is_empty() { s.notice = news.clone() }
-            r.invalidate(0)
-        }
-        let kept = if s.live.waiting() || s.by != .Found { selected_path(s) } else { "" }
-        // Before the first scan there is nothing to update; the changes are kept and replayed onto it.
-        // A content search catches up with changes first, then keeps to what the index held when it started.
-        let ready = !s.ix.is_waiting() && if s.job.active() { s.job.is_new() } else { s.by == .Found || now - s.applied_ns > SORTED_NS }
-        if s.live.pump(mut w, mut s.ix, mut s.sources, ready) {
-            s.applied_ns = now
-            show_again(mut s, if kept.is_empty() { selected_path(s) } else { kept })
-            r.invalidate(0)
-        }
-        if s.job.running() {
-            if !(ready && s.live.waiting()) { absorb(mut s, s.job.run(s.ix)) }
-            r.invalidate(0)
-            r.wake_now()
-        }
+        },
+        .GiveName { path } => {
+            let name = s.new_name.value.clone()
+            let cut = path.len()
+            let d: [u8] = path
+            while cut > 0 && d[cut - 1] != 92 { cut = cut - 1 }
+            if name != path[cut..path.len()] && hunter.menu.rename("Hunter", path, name) {
+                follow_name(mut s, path, path[0..cut], name)
+                s.notice = "Renamed to $name"
+            }
+        },
+        .Remember => { if s.prefs.now.remember { s.searches.remember(full_query(s)) } },
+        .Save => {
+            let text = full_query(s)
+            if text.is_empty() { return }
+            let kept = s.searches.toggle(text)
+            s.notice = if !kept { "Couldn't write the list of searches" } else if s.searches.has(text) { "Search saved. Find it under Searches" } else { "Search removed" }
+        },
+        .Forget => {
+            s.notice = if s.searches.forget_recent() { "Recent searches cleared" } else { "Couldn't write the list of searches" }
+            s.shelf_at = 0
+        },
+        // The main loop does these itself.
+        .None | .Show | .SignIn | .Quit => {},
     }
-    if r.open_error_count() > 0 { 2 } else { 0 }
+}
+
+test "closing the window lets go of its results, and opening it again starts afresh" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    for name in ["cat.jpg", "cat.txt"] { let _ = ix.add(name, root, false) }
+    let s = State { ix }
+    provide { std.tasks.PoolTasks, hunter.shell.Shell32, std.sys.Clock.Fixed } {
+        update(mut s, Msg.Typed { text: "jpg" })
+        update(mut s, Msg.Sort { by: .Name })
+        update(mut s, Msg.Close)
+        // Nothing would be left on screen, so Hunter ends.
+        assert s.shown && s.errand is .Quit
+        s.quick.on = true
+        update(mut s, Msg.Close)
+        assert !s.shown && s.hits.is_empty() && s.order.is_empty()
+        reopen(mut s)
+        assert s.shown && s.query.is_empty() && s.by == .Found && s.hits.len() == 3
+    }
+}
+
+test "files added after sorting still show up in a sorted list" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    let _ = ix.add("b.txt", root, false)
+    let s = State { ix }
+    provide { std.tasks.PoolTasks, hunter.shell.Shell32, std.sys.Clock.Fixed } {
+        update(mut s, Msg.Typed { text: "txt" })
+        update(mut s, Msg.Sort { by: .Name })
+        let _ = s.ix.add("a.txt", root, false)
+        update(mut s, Msg.Typed { text: ".txt" })
+        assert s.hits.len() == 2
+    }
 }
 
 test "highlighting finds the first plain word and ignores operators" {

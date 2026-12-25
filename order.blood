@@ -61,15 +61,16 @@ pub fn all(ix: hunter.index.Index, by: By, down: bool) -> Vec<u32> {
     ids
 }
 
-/// Put hits into a saved order without comparing names again.
+/// Put hits into a saved order without comparing names again. Entries added since it was made go last.
 pub fn arrange(order: Vec<u32>, hits: Vec<u32>) -> Vec<u32> {
     let wanted = Vec<bool>.with_capacity(order.len())
     for _ in 0..order.len() { wanted.push(false) }
-    for id in hits { wanted[id.to_u64()] = true }
+    for id in hits { if id.to_u64() < order.len() { wanted[id.to_u64()] = true } }
     let out = Vec<u32>.with_capacity(hits.len())
     for id in order {
         if wanted[id.to_u64()] { out.push(id) }
     }
+    for id in hits { if id.to_u64() >= order.len() { out.push(id) } }
     out
 }
 

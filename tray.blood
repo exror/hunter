@@ -1,16 +1,38 @@
+/// Hunter's icon by the clock, and how one copy of Hunter reaches another. See native/tray.c.
 namespace hunter.tray
 
+/// Choices arrive as hotkeys. The same numbers as in native/tray.c.
+pub const QUICK: u32 = 1
+pub const OPEN: u32 = 2
+pub const SIGN_IN: u32 = 3
+pub const QUIT: u32 = 4
+
 pub extern service Tray {
-    fn show_icon(panel: u64, hotkey_works: u32, keys: hunter.shell.WideText) -> u32 = "hunter_tray_show";
-    fn remove_icon() = "hunter_tray_remove";
+    fn start() = "hunter_host_start";
+    fn target(window: u64) = "hunter_host_target";
+    fn ask(exe: hunter.shell.WideText) -> u32 = "hunter_host_ask";
+    fn show_icon(hotkey_works: u32, keys: hunter.shell.WideText) = "hunter_tray_show";
+    fn hide() = "hunter_tray_hide";
 }
 
-/// Show Hunter's icon by the clock, or update it. Its choices reach the window titled `panel` as hotkeys.
-/// `keys` names the shortcut for quick search.
-pub fn show(panel: str, hotkey_works: bool, keys: str) needs { Tray, hunter.shell.Desktop } {
-    let .Some(window) = hunter.shell.own_window(panel) else { return }
+/// Who answered when asked to show its window.
+@derive(Copy, Eq)
+pub enum Who { Nobody, Same, Other }
+
+/// Ask the running copy to show its window, if it is this same program.
+pub fn ask_to_open(exe: str) -> Who needs { Tray } {
+    let .Some(name) = hunter.shell.wide(exe) else { return .Nobody }
+    let answer = Tray.ask(name)
+    if answer == 1 { .Same } else if answer == 2 { .Other } else { .Nobody }
+}
+
+/// Send choices from the icon and requests from other copies to this window. 0 keeps them until there is one.
+pub fn target(window: u64) needs { Tray } { Tray.target(window) }
+
+/// Show the icon, or update it. `keys` names the shortcut for quick search.
+pub fn show(hotkey_works: bool, keys: str) needs { Tray } {
     let .Some(text) = hunter.shell.wide(keys) else { return }
-    let _ = Tray.show_icon(window, if hotkey_works { 1 } else { 0 }, text)
+    Tray.show_icon(if hotkey_works { 1 } else { 0 }, text)
 }
 
-pub fn remove() needs { Tray } { Tray.remove_icon() }
+pub fn hide() needs { Tray } { Tray.hide() }
