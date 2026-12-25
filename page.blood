@@ -1,0 +1,576 @@
+/// The settings page, shown in the search window in place of the results.
+namespace hunter.page
+
+pub extern service Picker {
+    fn pick(owner: u64, mut out: hunter.shell.WideText, room: u32) -> u32 = "hunter_pick_folder";
+}
+
+/// Let the user choose a folder in Windows' own dialog. `None` when they cancelled.
+pub fn browse(title: str) -> Option<str> needs { Picker, hunter.shell.Desktop } {
+    let .Some(owner) = hunter.shell.own_window(title) else { return .None }
+    let .Some(out) = hunter.shell.wide("") else { return .None }
+    if Picker.pick(owner, mut out, out.units.len.to_u32()) == 0 { return .None }
+    let len: u64 = 0
+    while len < out.units.len && out.units[len] != 0 { len = len + 1 }
+    .Some(std.utf16.utf16_to_utf8_lossy(out.units[0..len]))
+}
+
+/// Which box on the page a chosen folder goes in.
+@derive(Copy, Eq)
+pub enum Box { None, Search, Name }
+
+pub enum Act {
+    /// Show or hide the page.
+    Toggle
+    Theme { name: str }
+    /// Choose the color to edit.
+    Color { at: u64 }
+    Shade { strength: f32, light: f32 }
+    Hue { at: f32 }
+    Hex { text: str }
+    Title { text: str }
+    SaveTheme
+    DeleteTheme
+    UndoTheme
+    Drive { at: u64 }
+    Folder { text: str }
+    AddFolder
+    DropFolder { at: u64 }
+    NameFolder { text: str }
+    NameLabel { text: str }
+    AddName
+    DropName { at: u64 }
+    Browse { into: Box }
+    FullPaths
+    UsualNames
+    Remember
+    Shortcut { at: u64 }
+    SignIn
+}
+
+pub struct Page {
+    pub open: bool = false
+    /// The theme as saved, to tell whether it was edited.
+    base: hunter.theme.Theme = hunter.theme.DARK
+    /// The user's own themes.
+    saved: Vec<hunter.theme.Named> = []
+    color: u64 = 5
+    shade: hunter.theme.Shade = hunter.theme.Shade { hue: 0.0, strength: 0.0, light: 0.0 }
+    hex: str = ""
+    title: str = ""
+    folder: str = ""
+    name_folder: str = ""
+    name_label: str = ""
+    starts: bool = false
+    /// The Browse button was pressed; the main loop shows the dialog.
+    browse: Box = Box.None
+}
+
+/// Point the picker at one of the theme's colors.
+fn look_at(mut s: hunter.window.State, at: u64) {
+    let rgb = s.theme.get(at)
+    s.page.color = at
+    s.page.shade = hunter.theme.shade_of(rgb, s.page.shade.hue)
+    s.page.hex = hunter.theme.hex(rgb)
+}
+
+/// Show the theme just loaded, unedited.
+fn settle(mut s: hunter.window.State) {
+    s.page.base = s.theme
+    let name = s.prefs.now.theme.clone()
+    s.page.title = if hunter.theme.preset(name) is .Some(_) { "My $name" } else { name }
+    look_at(mut s, s.page.color)
+}
+
+fn paint(mut s: hunter.window.State, shade: hunter.theme.Shade) {
+    s.page.shade = shade
+    s.theme.set(s.page.color, shade.rgb())
+    s.page.hex = hunter.theme.hex(shade.rgb())
+}
+
+fn keep(mut s: hunter.window.State) needs { std.sys.Fs } {
+    if !s.prefs.save() { s.notice = "Couldn't save your settings" }
+}
+
+/// Fill in a folder from the dialog.
+pub fn chose(mut s: hunter.window.State, into: Box, folder: str) {
+    match into {
+        .None => {},
+        .Search => { s.page.folder = folder.clone() },
+        .Name => { s.page.name_folder = folder.clone() },
+    }
+}
+
+/// Carry out a choice on the page. True when it changed which folders are searched.
+pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> bool needs { std.sys.Fs, hunter.startup.Registry } {
+    s.notice = ""
+    match move what {
+        Act.Toggle => {
+            s.page.open = !s.page.open
+            if s.page.open {
+                s.page.saved = hunter.theme.saved(s.prefs.themes())
+                s.page.starts = hunter.startup.is_on()
+                // Edits that weren't saved are still there after a look at the results.
+                if s.theme == s.page.base { settle(mut s) }
+            } else if s.theme != s.page.base {
+                s.notice = "This theme has changes you haven't saved. Save them in Settings to keep them"
+            }
+        },
+        Act.Theme { name } => {
+            let .Some(t) = hunter.theme.load(name, s.prefs.themes()) else {
+                s.notice = "Couldn't read that theme"
+                return false
+            }
+            s.theme = t
+            s.prefs.now.theme = name
+            settle(mut s)
+            keep(mut s)
+        },
+        Act.Color { at } => look_at(mut s, at),
+        Act.Shade { strength, light } => paint(mut s, hunter.theme.Shade { hue: s.page.shade.hue, strength, light }),
+        Act.Hue { at } => paint(mut s, hunter.theme.Shade { hue: at, ..s.page.shade }),
+        Act.Hex { text } => {
+            if hunter.theme.color(text) is .Some(rgb) {
+                s.theme.set(s.page.color, rgb)
+                s.page.shade = hunter.theme.shade_of(rgb, s.page.shade.hue)
+            }
+            s.page.hex = text
+        },
+        Act.Title { text } => { s.page.title = text },
+        Act.SaveTheme => {
+            let name = s.page.title.trim().clone()
+            let trouble = hunter.theme.save(s.theme, name, s.prefs.themes())
+            if !trouble.is_empty() {
+                s.notice = trouble
+                return false
+            }
+            s.notice = "Saved $name"
+            s.prefs.now.theme = name
+            s.page.saved = hunter.theme.saved(s.prefs.themes())
+            settle(mut s)
+            keep(mut s)
+        },
+        Act.DeleteTheme => {
+            let name = s.prefs.now.theme.clone()
+            if !hunter.theme.remove(name, s.prefs.themes()) {
+                s.notice = "Couldn't delete that theme"
+                return false
+            }
+            s.notice = "Deleted $name"
+            s.theme = hunter.theme.DARK
+            s.prefs.now.theme = hunter.theme.PRESET_NAMES[0].clone()
+            s.page.saved = hunter.theme.saved(s.prefs.themes())
+            settle(mut s)
+            keep(mut s)
+        },
+        Act.UndoTheme => {
+            s.theme = s.page.base
+            settle(mut s)
+        },
+        Act.Drive { at } => {
+            let drive = s.prefs.drives[at].clone()
+            s.prefs.now.flip_drive(drive)
+            keep(mut s)
+            return true
+        },
+        Act.Folder { text } => { s.page.folder = text },
+        Act.AddFolder => {
+            let drives = s.prefs.drives.clone()
+            let text = s.page.folder.clone()
+            try { s.prefs.now.add_folder(text, drives)? } catch {
+                hunter.settings.Refused { why } => {
+                    s.notice = why
+                    return false
+                },
+            }
+            s.page.folder = ""
+            s.notice = "Added. Its files show up in searches as soon as Hunter has read it"
+            keep(mut s)
+            return true
+        },
+        Act.DropFolder { at } => {
+            let _ = try s.prefs.now.folders.remove(at)
+            keep(mut s)
+            return true
+        },
+        Act.NameFolder { text } => { s.page.name_folder = text },
+        Act.NameLabel { text } => { s.page.name_label = text },
+        Act.AddName => {
+            let folder = s.page.name_folder.clone()
+            let label = s.page.name_label.clone()
+            try { s.prefs.now.add_name(folder, label)? } catch {
+                hunter.settings.Refused { why } => {
+                    s.notice = why
+                    return false
+                },
+            }
+            s.page.name_folder = ""
+            s.page.name_label = ""
+            s.rename_places()
+            keep(mut s)
+        },
+        Act.DropName { at } => {
+            let _ = try s.prefs.now.names.remove(at)
+            s.rename_places()
+            keep(mut s)
+        },
+        Act.Browse { into } => { s.page.browse = into },
+        Act.FullPaths => {
+            s.prefs.now.full_paths = !s.prefs.now.full_paths
+            s.rename_places()
+            keep(mut s)
+        },
+        Act.UsualNames => {
+            s.prefs.now.usual_names = !s.prefs.now.usual_names
+            s.rename_places()
+            keep(mut s)
+        },
+        Act.Remember => {
+            s.prefs.now.remember = !s.prefs.now.remember
+            if !s.prefs.now.remember { let _ = s.searches.forget_recent() }
+            keep(mut s)
+        },
+        Act.Shortcut { at } => {
+            s.prefs.now.shortcut = at
+            s.quick.keys = hunter.settings.SHORTCUTS[at].clone()
+            keep(mut s)
+        },
+        Act.SignIn => {
+            let ok = if s.page.starts { hunter.startup.disable() } else { hunter.startup.enable(exe) }
+            if !ok { s.notice = "Windows didn't let Hunter change that" }
+            hunter.startup.remember_choice()
+            s.page.starts = hunter.startup.is_on()
+        },
+    }
+    false
+}
+
+/// Styles used all over the page.
+@derive(Copy)
+struct Look {
+    plain: ui.StyleId
+    quiet: ui.StyleId
+    title: ui.StyleId
+    button: ui.StyleId
+    /// A button for something that is on or chosen.
+    lit: ui.StyleId
+    field: ui.StyleId
+}
+
+fn say(move act: Act) -> hunter.window.Msg { hunter.window.Msg.Page { act } }
+
+fn ink(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
+
+/// A setting that is on or off.
+fn switch(mut v: ui.View<hunter.window.Msg>, look: Look, key: str, label: str, note: str, on: bool, move act: Act) {
+    v.row(key, ui.Box { gap: 14.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("label", label, look.plain)
+            if !note.is_empty() { v.text("note", note, look.quiet) }
+        }
+        v.button_styled("switch", if on { "On" } else { "Off" }, if on { look.lit } else { look.button }, say(move act))
+    }
+}
+
+/// Something in a list, with a button that takes it off.
+fn listed(mut v: ui.View<hunter.window.Msg>, look: Look, key: str, label: str, note: str, move act: Act) {
+    v.row(key, ui.Box { gap: 14.0, align: .Center }) { mut v =>
+        v.text("label", label, look.plain)
+        v.text("note", note, look.quiet)
+        v.spacer("gap", .Fill, .Hug)
+        v.button_styled("drop", "Remove", look.button, say(move act))
+    }
+}
+
+const CARD_W: f32 = 150.0
+const GAP: f32 = 8.0
+
+fn draw_themes(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
+    let cards = Vec<hunter.theme.Named>.new()
+    for name in hunter.theme.PRESET_NAMES { cards.push(hunter.theme.Named { name: name.clone(), theme: hunter.theme.preset(name) ?? hunter.theme.DARK }) }
+    for one in s.page.saved { cards.push(one.clone()) }
+    let across = std.num.max(((v.width() - 60.0) / (CARD_W + GAP)).to_i64(), 1).to_u64()
+    let at: u64 = 0
+    v.col("themes", ui.Box { gap: GAP }) { mut v =>
+        while at < cards.len() {
+            v.row("r$at", ui.Box { gap: GAP }) { mut v =>
+                for i in at..std.num.min(at + across, cards.len()) { draw_card(s, mut v, cards[i]) }
+            }
+            at = at + across
+        }
+    }
+}
+
+/// A theme shown in its own colors. The chosen one follows the edits.
+fn draw_card(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, one: hunter.theme.Named) {
+    let name = one.name.clone()
+    let chosen = std.text.ascii_lower_str(name) == std.text.ascii_lower_str(s.prefs.now.theme)
+    let t = if chosen { s.theme } else { one.theme }
+    let card = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), color: ink(t.text), border: ink(if chosen { s.theme.accent } else { t.border }), border_w: if chosen { 2.0 } else { 1.0 }, radius: 8.0, pad: ui.Insets.xy(11.0, 8.0), clip_children: true })
+    let label = v.style(ui.Style { color: ink(t.text) })
+    v.col("t-$name", ui.Box { style: card, w: .Fixed { pt: CARD_W }, gap: 7.0 }) { mut v =>
+        v.text("name", name, label)
+        v.row("dots", ui.Box { gap: 5.0 }) { mut v =>
+            for at in [5u64, 3, 4, 2] {
+                let dot = v.style(ui.Style { bg: ink(t.get(at)), radius: 5.0 })
+                v.rect("d$at", ui.Box { style: dot, w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 } })
+            }
+        }
+    }
+    v.on_click(say(Act.Theme { name: name.clone() }))
+}
+
+const PLANE_W: f32 = 260.0
+const PLANE_H: f32 = 150.0
+const BAR_H: f32 = 18.0
+
+fn shade(hue: f32, strength: f32, light: f32) -> ui.Color { ui.Color.from_rgb(hunter.theme.Shade { hue, strength, light }.rgb(), 1.0) }
+
+/// Triangles that share an edge must not soften it, or the background shows through as a thin line.
+const SHARP: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+
+/// A block whose corners have different colors, blended in between.
+fn blend(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, colors: [ui.Color; 4]) {
+    let a = ui.canvas.Pt.new(x0, y0)
+    let b = ui.canvas.Pt.new(x1, y0)
+    let d = ui.canvas.Pt.new(x0, y1)
+    let e = ui.canvas.Pt.new(x1, y1)
+    c.tri(a, b, d, colors[0], colors[1], colors[2], SHARP)
+    c.tri(b, e, d, colors[1], colors[3], colors[2], SHARP)
+}
+
+/// Strength runs to the right and brightness upwards; the bar below picks the hue.
+fn draw_picker(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: Look) {
+    let now = s.page.shade
+    let ring = ui.canvas.StrokeStyle { width: 2.0, ink: if now.light > 0.6 && now.strength < 0.5 { ui.Color.from_rgb(0x000000, 1.0) } else { ui.Color.from_rgb(0xffffff, 1.0) } }
+    v.col("picker", ui.Box { w: .Fixed { pt: PLANE_W }, gap: 10.0 }) { mut v =>
+        v.canvas("plane", ui.Size { w: PLANE_W, h: PLANE_H }) { mut c, _t =>
+            // Fine enough that blending straight across each block can't be told from the real thing.
+            for i in 0..8u64 {
+                for j in 0..7u64 {
+                    let left = i.to_f32() / 8.0
+                    let right = (i + 1).to_f32() / 8.0
+                    let top = j.to_f32() / 7.0
+                    let low = (j + 1).to_f32() / 7.0
+                    blend(mut c, left * PLANE_W, top * PLANE_H, right * PLANE_W, low * PLANE_H
+                        [shade(now.hue, left, 1.0 - top), shade(now.hue, right, 1.0 - top), shade(now.hue, left, 1.0 - low), shade(now.hue, right, 1.0 - low)])
+                }
+            }
+            c.arc(ui.canvas.Pt.new(std.num.clamp(now.strength * PLANE_W, 7.0, PLANE_W - 7.0), std.num.clamp((1.0 - now.light) * PLANE_H, 7.0, PLANE_H - 7.0)), 5.0, 0.0, 6.2831, ring)
+        }
+        v.on_drag({ e => if e.kind == .Cancel { .None } else { .Some(say(Act.Shade { strength: e.ratio_x(), light: 1.0 - e.ratio_y() })) } })
+        v.canvas("rainbow", ui.Size { w: PLANE_W, h: BAR_H }) { mut c, _t =>
+            for i in 0..12u64 {
+                let from = shade(i.to_f32() / 12.0, 1.0, 1.0)
+                let to = shade((i + 1).to_f32() / 12.0, 1.0, 1.0)
+                blend(mut c, i.to_f32() / 12.0 * PLANE_W, 0.0, (i + 1).to_f32() / 12.0 * PLANE_W, BAR_H, [from, to, from, to])
+            }
+            let x = std.num.clamp(now.hue * PLANE_W, 2.0, PLANE_W - 2.0)
+            c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, BAR_H), ui.canvas.StrokeStyle { width: 3.0, ink: ui.Color.from_rgb(0xffffff, 1.0) })
+        }
+        v.on_drag({ e => if e.kind == .Cancel { .None } else { .Some(say(Act.Hue { at: e.ratio_x() })) } })
+        v.row("hex", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text("label", "Color code", look.quiet)
+            v.field("code", "#rrggbb", s.page.hex, ui.FieldSpec { style: look.field }, { move text => say(Act.Hex { text }) })
+        }
+    }
+}
+
+fn draw_colors(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: Look) {
+    let t = s.theme
+    let row = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), radius: 6.0, pad: ui.Insets.xy(8.0, 4.0) })
+    let picked = v.style(ui.Style { bg: ink(t.selection), radius: 6.0, pad: ui.Insets.xy(8.0, 4.0) })
+    v.row("colors", ui.Box { gap: 28.0 }) { mut v =>
+        v.col("list", ui.Box { w: .Fixed { pt: 270.0 }, gap: 2.0 }) { mut v =>
+            for at in 0..hunter.theme.COLORS.len {
+                v.row("c$at", ui.Box { style: if at == s.page.color { picked } else { row }, gap: 10.0, align: .Center }) { mut v =>
+                    let swatch = v.style(ui.Style { bg: ink(t.get(at)), border: ink(t.muted), border_w: 1.0, radius: 4.0 })
+                    v.rect("swatch", ui.Box { style: swatch, w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 } })
+                    v.text("name", hunter.theme.COLORS[at], look.plain)
+                    v.spacer("gap", .Fill, .Hug)
+                    v.text("code", hunter.theme.hex(t.get(at)), look.quiet)
+                }
+                v.on_click(say(Act.Color { at }))
+            }
+        }
+        draw_picker(s, mut v, look)
+    }
+    let own = !(hunter.theme.preset(s.prefs.now.theme) is .Some(_))
+    v.row("keep", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        v.field("title", "Theme name", s.page.title, ui.FieldSpec { w: .Fixed { pt: 240.0 }, style: look.field }, { move text => say(Act.Title { text }) })
+        v.on_key(.Enter, ui.Mods {}, say(Act.SaveTheme))
+        v.button_styled("save", if own && s.page.title == s.prefs.now.theme { "Save" } else { "Save as my theme" }, if s.theme != s.page.base { look.lit } else { look.button }, say(Act.SaveTheme))
+        if s.theme != s.page.base { v.button_styled("undo", "Undo changes", look.button, say(Act.UndoTheme)) }
+        if own { v.button_styled("delete", "Delete", look.button, say(Act.DeleteTheme)) }
+    }
+}
+
+fn state_of(s: hunter.window.State, folder: str) -> str {
+    for one in s.sources.items {
+        if one.root != folder { continue }
+        return if one.missing && one.ready { "Can't reach it now. Showing the files it had" }
+            else if one.missing { "Can't reach it. Hunter keeps trying" }
+            else if !one.ready { "Reading..." }
+            else { "" }
+    }
+    "Part of another folder"
+}
+
+fn draw_folders(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: Look) {
+    if !s.prefs.only.is_empty() {
+        v.text("fixed", "This window was opened for ${std.text.join(s.prefs.only, " and ")} only. Changes here apply the next time Hunter opens normally.", look.quiet)
+    }
+    v.row("drives", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        v.text("label", "Drives", look.plain)
+        for at in 0..s.prefs.drives.len() {
+            let on = s.prefs.now.searches_drive(s.prefs.drives[at])
+            v.button_styled("d$at", s.prefs.drives[at], if on { look.lit } else { look.button }, say(Act.Drive { at }))
+        }
+    }
+    for at in 0..s.prefs.now.folders.len() {
+        let folder = s.prefs.now.folders[at].clone()
+        listed(mut v, look, "f$at", folder, if s.prefs.only.is_empty() { state_of(s, folder) } else { "" }, Act.DropFolder { at })
+    }
+    v.row("add", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        v.field("folder", "Another folder or network share, such as \\\\server\\share", s.page.folder, ui.FieldSpec { style: look.field }, { move text => say(Act.Folder { text }) })
+        v.on_key(.Enter, ui.Mods {}, say(Act.AddFolder))
+        v.button_styled("browse", "Browse...", look.button, say(Act.Browse { into: .Search }))
+        v.button_styled("add", "Add", look.button, say(Act.AddFolder))
+    }
+}
+
+fn draw_names(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: Look) {
+    switch(mut v, look, "full", "Show full paths", "Every result shows its whole path, without short names", s.prefs.now.full_paths, Act.FullPaths)
+    if s.prefs.now.full_paths { return }
+    switch(mut v, look, "usual", "Shorten the usual folders", "~ for your user folder, LocalAppData and AppData for the folders where apps keep their files", s.prefs.now.usual_names, Act.UsualNames)
+    v.text("own", "Your own names for folders. They only change what is shown: copying a path always gives the real one.", look.quiet)
+    for at in 0..s.prefs.now.names.len() {
+        listed(mut v, look, "n$at", s.prefs.now.names[at].label, s.prefs.now.names[at].folder, Act.DropName { at })
+    }
+    v.row("add-name", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        v.field("folder", "Folder, such as C:\\my stuff", s.page.name_folder, ui.FieldSpec { style: look.field }, { move text => say(Act.NameFolder { text }) })
+        v.on_key(.Enter, ui.Mods {}, say(Act.AddName))
+        v.button_styled("browse", "Browse...", look.button, say(Act.Browse { into: .Name }))
+        v.field("label", "Name to show", s.page.name_label, ui.FieldSpec { w: .Fixed { pt: 180.0 }, style: look.field }, { move text => say(Act.NameLabel { text }) })
+        v.on_key(.Enter, ui.Mods {}, say(Act.AddName))
+        v.button_styled("add", "Add", look.button, say(Act.AddName))
+    }
+}
+
+fn draw_quick(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: Look) {
+    let keys = hunter.settings.SHORTCUTS[s.prefs.now.shortcut]
+    v.row("quick", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("label", "Quick search", look.plain)
+            v.text("note", if s.quick.is_blocked() { "Another app is using $keys. Choose other keys, or Hunter takes them once they're free" } else { "Hunter stays by the clock, and $keys searches from anywhere" }, look.quiet)
+        }
+        v.button_styled("switch", if s.quick.pending { "..." } else if s.quick.on { "On" } else { "Off" }, if s.quick.on { look.lit } else { look.button }, hunter.window.Msg.Quick)
+    }
+    v.row("keys", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        v.text("label", "Keys", look.plain)
+        for at in 0..hunter.settings.SHORTCUTS.len {
+            v.button_styled("k$at", hunter.settings.SHORTCUTS[at], if at == s.prefs.now.shortcut { look.lit } else { look.button }, say(Act.Shortcut { at }))
+        }
+    }
+    switch(mut v, look, "sign-in", "Start when I sign in", "", s.page.starts, Act.SignIn)
+}
+
+pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
+    let t = s.theme
+    let look = Look {
+        plain: v.style(ui.Style { color: ink(t.text) })
+        quiet: v.style(ui.Style { color: ink(t.muted) })
+        title: v.style(ui.Style { color: ink(t.accent), font: ui.Font { size_pt: 16.0 } })
+        button: v.style(ui.Style { bg: ink(t.surface), hover_bg: ink(t.selection), color: ink(t.text), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0) })
+        lit: v.style(ui.Style { bg: ink(t.selection), color: ink(t.accent), border: ink(t.accent), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 7.0) })
+        field: v.style(ui.Style { bg: ink(t.surface), color: ink(t.text), border: ink(t.border), border_w: 1.0, radius: 8.0 })
+    }
+    v.row("top", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+        v.button_styled("back", "Back", look.button, say(Act.Toggle))
+        v.text("title", "Settings", v.style(ui.Style { color: ink(t.text), font: ui.Font { size_pt: 20.0 } }))
+    }
+    v.scroll("settings", ui.Box { h: .Fill }) { mut v =>
+        v.col("all", ui.Box { gap: 26.0, pad: ui.Insets { left: 2.0, top: 8.0, right: 18.0, bottom: 20.0 } }) { mut v =>
+            v.col("look", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("title", "Theme", look.title)
+                draw_themes(s, mut v)
+                v.text("note", "Click a color to change it. Save the result under a name of your own to keep it.", look.quiet)
+                draw_colors(s, mut v, look)
+            }
+            v.col("where", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("title", "Folders to search", look.title)
+                draw_folders(s, mut v, look)
+            }
+            v.col("names", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("title", "How folders are shown", look.title)
+                draw_names(s, mut v, look)
+            }
+            v.col("quick", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("title", "Quick search", look.title)
+                draw_quick(s, mut v, look)
+            }
+            v.col("history", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("title", "History", look.title)
+                switch(mut v, look, "remember", "Remember recent searches", "Only on this computer. Turning this off also clears the list", s.prefs.now.remember, Act.Remember)
+            }
+        }
+    }
+}
+
+fn state() -> hunter.window.State { hunter.window.State { ix: hunter.index.Index.new(), prefs: hunter.settings.Store { folder: "/data", drives: ["C:\\", "D:\\"] } } }
+
+test "a preset can be edited, saved under a new name, and found again" {
+    provide { std.sys.MemFs, hunter.startup.Registry } {
+        let s = state()
+        let _ = act(mut s, Act.Theme { name: "Dracula" }, "")
+        let dracula = s.theme
+        assert s.page.title == "My Dracula"
+        let _ = act(mut s, Act.Color { at: 0 }, "")
+        let _ = act(mut s, Act.Hex { text: "#10" }, "")
+        // Half-typed codes change nothing yet.
+        assert s.theme == dracula
+        let _ = act(mut s, Act.Hex { text: "#102030" }, "")
+        assert s.theme.background == 0x102030 && s.theme.accent == dracula.accent
+        let _ = act(mut s, Act.Title { text: "Dracula" }, "")
+        let _ = act(mut s, Act.SaveTheme, "")
+        assert s.notice.contains("built-in") && s.prefs.now.theme == "Dracula"
+        let _ = act(mut s, Act.Title { text: "Night" }, "")
+        let _ = act(mut s, Act.SaveTheme, "")
+        assert s.prefs.now.theme == "Night" && s.page.saved.len() == 1 && s.page.saved[0].name == "Night"
+        let mine = s.theme
+        assert s.page.saved[0].theme == mine
+        let _ = act(mut s, Act.Theme { name: "Light" }, "")
+        assert s.theme != mine
+        let _ = act(mut s, Act.Theme { name: "Night" }, "")
+        assert s.theme == mine
+        let _ = act(mut s, Act.DeleteTheme, "")
+        assert s.page.saved.is_empty() && s.theme == hunter.theme.DARK
+    }
+}
+
+test "undo goes back to the theme as saved" {
+    provide { std.sys.MemFs, hunter.startup.Registry } {
+        let s = state()
+        let _ = act(mut s, Act.Theme { name: "Nord" }, "")
+        let nord = s.theme
+        let _ = act(mut s, Act.Shade { strength: 1.0, light: 1.0 }, "")
+        assert s.theme != nord
+        let _ = act(mut s, Act.UndoTheme, "")
+        assert s.theme == nord
+    }
+}
+
+test "changing folders says so, and a refused one explains itself" {
+    provide { std.sys.MemFs, hunter.startup.Registry } {
+        let s = state()
+        let _ = act(mut s, Act.Folder { text: "\\\\nas" }, "")
+        assert !act(mut s, Act.AddFolder, "") && s.notice.contains("share")
+        let _ = act(mut s, Act.Folder { text: "\\\\nas\\music" }, "")
+        assert act(mut s, Act.AddFolder, "") && s.page.folder.is_empty()
+        assert act(mut s, Act.Drive { at: 1 }, "")
+        assert s.prefs.roots() == ["C:\\", "\\\\nas\\music"]
+        // What another process will read.
+        assert hunter.settings.parse(std.sys.Fs.read_text(s.prefs.file())?) == s.prefs.now
+        assert act(mut s, Act.DropFolder { at: 0 }, "") && s.prefs.roots() == ["C:\\"]
+    }
+}

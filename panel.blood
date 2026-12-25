@@ -7,7 +7,7 @@ const TRAY_SIGN_IN: u32 = 3
 const TRAY_QUIT: u32 = 4
 /// A window that was just started needs this long to appear. Until then a second click, as in a double-click, is ignored.
 const OPENING_NS: u64 = 5000000000
-/// How often to ask for Ctrl+Space again while another app, or an older Hunter on its way out, holds it.
+/// How often to ask for the shortcut again while another app, or an older Hunter on its way out, holds it.
 const RETRY_NS: u64 = 1000000000
 const VK_SPACE: u32 = 0x20
 const SHOWN: u64 = 7
@@ -39,8 +39,13 @@ enum Errand { None, Window, SignIn, Quit }
 
 pub struct State {
     ix: hunter.index.Index
+    /// Names shown for folders, and the usual ones they build on.
     places: hunter.places.Places = hunter.places.Places {}
-    source: hunter.store.Source = hunter.store.Source {}
+    usual: hunter.places.Places = hunter.places.Places {}
+    prefs: hunter.settings.Store = hunter.settings.Store {}
+    /// The theme was named on the command line, so the one in Settings doesn't count.
+    fixed_theme: bool = false
+    sources: hunter.store.Sources = hunter.store.Sources {}
     live: hunter.live.Tracker = hunter.live.Tracker {}
     /// A path waiting to go on the clipboard, which only the window itself can reach.
     copy: str = ""
@@ -156,18 +161,31 @@ fn absorb(mut s: State, more: Vec<u32>) needs { std.tasks.Tasks } {
     }
 }
 
+/// Take over settings changed in the window.
+fn follow_prefs(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives } {
+    if !s.prefs.changed() { return }
+    s.places = hunter.places.chosen(s.usual, s.prefs.now)
+    if !s.fixed_theme && hunter.theme.load(s.prefs.now.theme, s.prefs.themes()) is .Some(t) { s.theme = t }
+    let roots = s.prefs.roots()
+    if s.sources.are(roots) { return }
+    let kept = selected_path(s)
+    s.ix = s.sources.choose(roots, s.ix)
+    show_again(mut s, kept)
+}
+
 /// Swap in a newer index, keeping the search and the selected file.
-fn tick(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, hunter.shell.Shell32 } {
+fn tick(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives, hunter.shell.Shell32 } {
+    follow_prefs(mut s)
     // A new index has new entry numbers, and would start the content search over.
     if s.job.active() && !s.ix.is_waiting() { return }
-    let newer = s.source.poll(s.ix.scanned_at)
+    let newer = s.sources.poll(s.ix)
     if !(newer is .Some(_)) { return }
     let kept = selected_path(s)
     match move newer {
         .Some(ix) => { s.ix = ix },
         .None => {},
     }
-    s.live.replay(s.ix.scanned_at)
+    s.live.replay(s.sources.arrived, s.sources.oldest_scan())
     show_again(mut s, kept)
 }
 
@@ -272,25 +290,24 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             }
         }
         let hint = if !s.notice.is_empty() { s.notice.clone() }
-            else if s.ix.is_waiting() { "Scanning your files for the first time. Results will appear when it's done" }
-            else if s.query.is_empty() && s.ix.skipped > 0 { "${s.ix.len()} items ready, ${s.ix.gap_text()}" }
-            else if s.query.is_empty() { "${s.ix.len()} items ready" }
+            else if s.ix.is_waiting() { s.sources.waiting_text() }
+            else if s.query.is_empty() && s.ix.skipped > 0 { "${s.ix.len()} items ready, ${s.ix.gap_text()}${s.sources.gap_text()}" }
+            else if s.query.is_empty() { "${s.ix.len()} items ready${s.sources.gap_text()}" }
             else if s.job.active() { s.job.text(s.total) }
-            else if s.best.is_empty() && s.ix.skipped > 0 { "Nothing found, but ${s.ix.gap_text()}" }
-            else if s.best.is_empty() { "Nothing found" }
+            else if s.best.is_empty() && s.ix.skipped > 0 { "Nothing found, but ${s.ix.gap_text()}${s.sources.gap_text()}" }
+            else if s.best.is_empty() { "Nothing found${s.sources.gap_text()}" }
             else { "Enter opens   Ctrl+Enter shows in Explorer   ${s.total} found" }
         v.text("hint", hint, small)
     }
 }
 
-/// Stay by the clock and show the panel on Ctrl+Space. Ends at once when another copy is already there.
-pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, theme: hunter.theme.Theme, exe: str, move searches: hunter.searches.Searches) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } {
+/// Stay by the clock and show the panel when its shortcut is pressed. Ends at once when another copy is already there.
+pub fn run(move ix: hunter.index.Index, move sources: hunter.store.Sources, move usual: hunter.places.Places, move prefs: hunter.settings.Store, theme: hunter.theme.Theme, fixed_theme: bool, exe: str, move searches: hunter.searches.Searches) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Drives, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
-    // Without a watch the regular rescans still pick changes up.
-    let _ = hunter.live.attach(mut w, source.root)
-    source.watching_since = std.sys.Clock.wall().ns
-    let s = State { ix, source, places, theme }
+    let s = State { ix, sources, usual, prefs, theme, fixed_theme }
+    s.places = hunter.places.chosen(s.usual, s.prefs.now)
+    s.sources.watch(mut w)
     let (screen_w, screen_h) = hunter.shell.screen()
     let origin = ui.app.Point.new((screen_w - WIDTH) / 2.0, screen_h * 0.2)
     let raised = false
@@ -298,6 +315,8 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
     defer r.close()
     r.set_quit_policy(.Explicit)
     let registered = false
+    // Which shortcut that is.
+    let bound: u64 = 0
     let next_try: u64 = 0
     let next_open: u64 = 0
     let claim: u64 = 0
@@ -316,17 +335,28 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
         { _id, s, mut v => draw(s, mut v) },
         { mut s, move msg, mut cmds => if msg is .Tick { tick(mut s) } else { update(mut s, move msg, mut cmds) } }
     ) {
+        s.sources.watch(mut w)
+        let keys = hunter.settings.SHORTCUTS[s.prefs.now.shortcut].clone()
         if claim == 0 && r.is_open(0) {
             claim = hunter.quick.claim()
             if claim == 0 { return 0 }
-            hunter.tray.show(TITLE, false)
+            bound = s.prefs.now.shortcut
+            hunter.tray.show(TITLE, false, keys)
+        }
+        if claim != 0 && bound != s.prefs.now.shortcut {
+            bound = s.prefs.now.shortcut
+            if registered { let _ = r.with_window(0, { mut sh => let _ = sh.unregister_hotkey(HOTKEY) }) }
+            registered = false
+            hunter.quick.withdraw(event)
+            event = 0
+            next_try = 0
+            hunter.tray.show(TITLE, false, keys)
         }
         if claim != 0 && !registered && std.perf.now_ns() >= next_try {
-            // On Windows Blood's `cmd` modifier is the Ctrl key.
-            let _ = r.with_window(0, { mut sh => registered = sh.register_hotkey(HOTKEY, VK_SPACE, ui.Mods { cmd: true }) })
+            let _ = r.with_window(0, { mut sh => registered = sh.register_hotkey(HOTKEY, VK_SPACE, hunter.settings.keys_of(bound)) })
             if registered {
                 event = hunter.quick.announce()
-                hunter.tray.show(TITLE, true)
+                hunter.tray.show(TITLE, true, keys)
             }
             next_try = std.perf.now_ns() + RETRY_NS
         }
@@ -337,7 +367,7 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
             .Window => {
                 if !hunter.shell.show_main() && std.perf.now_ns() >= next_open {
                     next_open = std.perf.now_ns() + OPENING_NS
-                    let _ = hunter.shell.execute(exe, if s.source.root.is_empty() { "" } else { "--window ${hunter.shell.quoted(s.source.root)}" })
+                    let _ = hunter.shell.execute(exe, if s.prefs.only.is_empty() { "" } else { "--window ${hunter.shell.quoted(std.text.join(s.prefs.only, "|"))}" })
                 }
             },
             .SignIn => {
@@ -348,7 +378,7 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
         }
         s.errand = .None
         if !s.remember.is_empty() {
-            searches.remember(s.remember)
+            if s.prefs.now.remember { searches.remember(s.remember) }
             s.remember = ""
         }
         if !s.copy.is_empty() {
@@ -362,7 +392,7 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
         // Before the first scan there is nothing to update; the changes are kept and replayed onto it.
         // A content search catches up with changes first, then keeps to what the index held when it started.
         let ready = !s.ix.is_waiting() && (!s.job.active() || s.job.is_new())
-        if s.live.pump(mut w, mut s.ix, mut s.source, ready) {
+        if s.live.pump(mut w, mut s.ix, mut s.sources, ready) {
             // Applying changes never moves an entry, so the selected one can still be named.
             let kept = selected_path(s)
             show_again(mut s, kept)

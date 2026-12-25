@@ -1,0 +1,251 @@
+/// What the user chose in Settings, kept in a small text file. The window and the background app both follow it,
+/// so a change made in one reaches the other within a second.
+namespace hunter.settings
+
+/// The keys that can open quick search. The first is the default.
+pub const SHORTCUTS: [str; 4] = ["Ctrl+Space", "Alt+Space", "Ctrl+Shift+Space", "Ctrl+Alt+Space"]
+
+/// On Windows Blood's `cmd` modifier is the Ctrl key and `opt` is Alt.
+pub fn keys_of(shortcut: u64) -> ui.Mods {
+    if shortcut == 1 { ui.Mods { opt: true } }
+        else if shortcut == 2 { ui.Mods { cmd: true, shift: true } }
+        else if shortcut == 3 { ui.Mods { cmd: true, opt: true } }
+        else { ui.Mods { cmd: true } }
+}
+
+/// A folder and the name to show for it.
+@derive(Eq)
+pub struct Name { folder: str, label: str }
+
+@derive(Eq)
+pub struct Settings {
+    /// A built-in theme or one saved by the user.
+    theme: str = "Dark"
+    /// Built-in drives that aren't searched.
+    skipped: Vec<str> = []
+    /// Folders searched besides the drives, such as network shares.
+    folders: Vec<str> = []
+    names: Vec<Name> = []
+    /// Show every path in full, without any short names.
+    full_paths: bool = false
+    /// Shorten the user's own folder and the app data folders.
+    usual_names: bool = true
+    /// Keep a list of recent searches.
+    remember: bool = true
+    /// Place in `SHORTCUTS`.
+    shortcut: u64 = 0
+}
+
+fn yes(on: bool) -> str { if on { "yes" } else { "no" } }
+
+/// One `key = value` per line. A path can't contain `>`, so it separates a folder from its name.
+fn print(s: Settings) -> str {
+    let out = "theme = ${s.theme}\n"
+    for one in s.skipped { out.push("skip drive = $one\n") }
+    for one in s.folders { out.push("folder = $one\n") }
+    for one in s.names { out.push("name = ${one.folder} > ${one.label}\n") }
+    out.push("full paths = ${yes(s.full_paths)}\n")
+    out.push("usual names = ${yes(s.usual_names)}\n")
+    out.push("remember searches = ${yes(s.remember)}\n")
+    out.push("shortcut = ${SHORTCUTS[s.shortcut]}\n")
+    out
+}
+
+/// Lines that make no sense are skipped, so a damaged file costs as little as possible.
+fn parse(text: str) -> Settings {
+    let s = Settings {}
+    for raw in text.split("\n") {
+        let row = raw.trim()
+        let cut = std.text.find(row, "=") ?? continue
+        let key = row[0..cut].trim()
+        let value = row[cut + 1..row.len()].trim()
+        if value.is_empty() { continue }
+        if key == "theme" { s.theme = value.clone() }
+        else if key == "skip drive" { s.skipped.push(value.clone()) }
+        else if key == "folder" { s.folders.push(value.clone()) }
+        else if key == "name" {
+            let at = std.text.find(value, ">") ?? continue
+            let folder = value[0..at].trim()
+            let label = value[at + 1..value.len()].trim()
+            if !folder.is_empty() && !label.is_empty() { s.names.push(Name { folder: folder.clone(), label: label.clone() }) }
+        }
+        else if key == "full paths" { s.full_paths = value == "yes" }
+        else if key == "usual names" { s.usual_names = value == "yes" }
+        else if key == "remember searches" { s.remember = value == "yes" }
+        else if key == "shortcut" {
+            for i in 0..SHORTCUTS.len { if value == SHORTCUTS[i] { s.shortcut = i } }
+        }
+    }
+    s
+}
+
+/// Whether `folder` is `root` or lies somewhere below it.
+fn is_within(folder: str, root: str) -> bool {
+    let inner = hunter.fold.text(folder)
+    let outer = hunter.fold.text(root)
+    if !inner.ends_with("\\") { inner.push("\\") }
+    if !outer.ends_with("\\") { outer.push("\\") }
+    inner.starts_with(outer)
+}
+
+fn same(a: str, b: str) -> bool { hunter.fold.text(a) == hunter.fold.text(b) }
+
+fn holds(list: Vec<str>, text: str) -> bool {
+    for one in list { if same(one, text) { return true } }
+    false
+}
+
+/// Everything to search: the drives that aren't skipped, then the added folders those don't already cover.
+pub fn Settings.roots(s: Settings, drives: Vec<str>) -> Vec<str> {
+    let out = Vec<str>.new()
+    for drive in drives { if !holds(s.skipped, drive) { out.push(drive.clone()) } }
+    for folder in s.folders {
+        let covered = false
+        for root in out { if is_within(folder, root) { covered = true } }
+        if !covered { out.push(folder.clone()) }
+    }
+    out
+}
+
+/// A folder as typed or pasted, in the form Hunter keeps. Fails with what to tell the user.
+pub fn clean_folder(text: str) -> str fails { Refused } {
+    let path = text.trim().replace("\"", "").replace("/", "\\")
+    if path.is_empty() { fail Refused { why: "Type a folder first, such as D:\\Work or \\\\server\\share" } }
+    for bad in ["|", "<", ">", "?", "*"] {
+        if path.contains(bad) { fail Refused { why: "A folder can't contain $bad" } }
+    }
+    let network = path.starts_with("\\\\")
+    let kept = Vec<str>.new()
+    for part in path.split("\\") {
+        if part == "." || part == ".." { fail Refused { why: "Write the whole folder, without $part" } }
+        if !part.is_empty() { kept.push(part.clone()) }
+    }
+    if network {
+        if kept.len() < 2 { fail Refused { why: "Add the share's name too, as in \\\\server\\share" } }
+        return "\\\\${std.text.join(kept, "\\")}"
+    }
+    let first: [u8] = path
+    if first.len < 2 || first[1] != 58 { fail Refused { why: "Start with a drive or a server, as in D:\\Work or \\\\server\\share" } }
+    if kept.len() == 1 { "${kept[0]}\\" } else { std.text.join(kept, "\\") }
+}
+
+pub struct Refused { why: str }
+
+/// Search one more folder. Adding a skipped drive turns it back on.
+pub fn Settings.add_folder(mut s: Settings, text: str, drives: Vec<str>) fails { Refused } {
+    let folder = clean_folder(text)?
+    if holds(drives, folder) && holds(s.skipped, folder) {
+        s.skipped.retain({ one => !same(one, folder) })
+        return
+    }
+    for root in s.roots(drives) {
+        if is_within(folder, root) {
+            fail Refused { why: if same(folder, root) { "Hunter already searches that folder" } else { "Hunter already searches that folder, because it's in $root" } }
+        }
+    }
+    s.folders.retain({ one => !is_within(one, folder) })
+    s.folders.push(folder)
+}
+
+/// Turn one built-in drive off or on.
+pub fn Settings.flip_drive(mut s: Settings, drive: str) {
+    if holds(s.skipped, drive) { s.skipped.retain({ one => !same(one, drive) }) } else { s.skipped.push(drive.clone()) }
+}
+
+pub fn Settings.searches_drive(s: Settings, drive: str) -> bool { !holds(s.skipped, drive) }
+
+/// Show `label` for a folder, replacing any earlier name for it.
+pub fn Settings.add_name(mut s: Settings, folder_text: str, label_text: str) fails { Refused } {
+    let folder = clean_folder(folder_text)?
+    let label = label_text.trim()
+    if label.is_empty() { fail Refused { why: "Type the name to show for that folder" } }
+    s.names.retain({ one => !same(one.folder, folder) })
+    s.names.push(Name { folder, label: label.clone() })
+}
+
+/// The settings in use and the file they come from.
+pub struct Store {
+    now: Settings = Settings {}
+    /// Empty when there is nowhere to keep them; changes then last until Hunter closes.
+    folder: str = ""
+    stamp: i64 = 0
+    /// Every built-in drive, chosen or not.
+    drives: Vec<str> = []
+    /// Folders named on the command line, used instead of the chosen ones.
+    only: Vec<str> = []
+}
+
+pub fn open(drives: Vec<str>, only: Vec<str>) -> Store needs { std.sys.Env, std.sys.Fs } {
+    let folder = match std.sys.Env.var("LOCALAPPDATA") { .Some(base) => "$base\\bloodtools\\Hunter", .None => "" }
+    let s = Store { folder, drives: drives.clone(), only: only.clone() }
+    let _ = s.changed()
+    s
+}
+
+fn Store.file(s: Store) -> str { "${s.folder}\\settings.txt" }
+
+pub fn Store.themes(s: Store) -> str { if s.folder.is_empty() { "" } else { "${s.folder}\\themes" } }
+
+pub fn Store.roots(s: Store) -> Vec<str> { if s.only.is_empty() { s.now.roots(s.drives) } else { s.only.clone() } }
+
+/// Read the file again if another Hunter process wrote it. True when it did.
+pub fn Store.changed(mut s: Store) -> bool needs { std.sys.Fs } {
+    if s.folder.is_empty() { return false }
+    let stamp = hunter.store.stamp_of(s.file())
+    if stamp == 0 || stamp == s.stamp { return false }
+    let text: Option<str> = try std.sys.Fs.read_text(s.file())
+    let .Some(t) = text else { return false }
+    s.stamp = stamp
+    s.now = parse(t)
+    true
+}
+
+/// False when it couldn't be written.
+pub fn Store.save(mut s: Store) -> bool needs { std.sys.Fs } {
+    if s.folder.is_empty() { return false }
+    let _ = try std.sys.Fs.make_dir_all(s.folder)
+    let text = print(s.now)
+    let bytes: [u8] = text
+    if (try std.sys.Fs.write_atomic(s.file(), bytes)) is .Err(_) { return false }
+    s.stamp = hunter.store.stamp_of(s.file())
+    true
+}
+
+fn why(text: str) -> str { try { let _ = clean_folder(text)?; "" } catch { Refused { why } => why } }
+
+test "settings survive being written and read, and junk lines are skipped" {
+    let s = Settings {
+        theme: "My = theme", skipped: ["E:\\"], folders: ["\\\\nas\\my music", "D:\\Work"], full_paths: true, usual_names: false, remember: false, shortcut: 2
+        names: [Name { folder: "C:\\my stuff", label: "my stuff > all" }]
+    }
+    assert parse(print(s)) == s
+    assert parse("junk\n = \nshortcut = Ctrl+Q\nname = C:\\x\nfolder =\n") == Settings {}
+}
+
+test "folders are tidied, and unusable ones say why" {
+    assert clean_folder(" \"D:/Work/\" ")? == "D:\\Work"
+    assert clean_folder("e:")? == "e:\\"
+    assert clean_folder("\\\\nas\\music\\")? == "\\\\nas\\music"
+    assert clean_folder("//nas/music/live")? == "\\\\nas\\music\\live"
+    for bad in ["", "\\\\nas", "Work", "D:\\a\\..\\b", "D:\\a*", "\\\\?\\C:\\"] { assert !why(bad).is_empty() }
+}
+
+test "each file is searched once, however folders overlap" {
+    let drives: Vec<str> = ["C:\\", "D:\\"]
+    let s = Settings {}
+    assert s.roots(drives) == drives
+    let refused = try { s.add_folder("c:\\Users", drives)?; "" } catch { Refused { why } => why }
+    assert refused.contains("C:\\")
+    s.add_folder("\\\\nas\\music\\live", drives)?
+    // The wider folder replaces the one inside it.
+    s.add_folder("\\\\NAS\\music", drives)?
+    assert s.roots(drives) == ["C:\\", "D:\\", "\\\\NAS\\music"]
+    // A folder on a drive that is off counts only until the drive is back on.
+    s.flip_drive("D:\\")
+    s.add_folder("D:\\Work", drives)?
+    assert s.roots(drives) == ["C:\\", "\\\\NAS\\music", "D:\\Work"]
+    s.add_folder("d:", drives)?
+    assert s.roots(drives) == ["C:\\", "D:\\", "\\\\NAS\\music"]
+    // Names that merely start alike are different folders.
+    assert !is_within("D:\\Workshop", "D:\\Work")
+}

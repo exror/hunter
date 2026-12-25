@@ -193,18 +193,26 @@ pub extern service Drives {
 }
 
 const DRIVE_FIXED: u32 = 3
+const DRIVE_REMOTE: u32 = 4
 
-/// Every built-in drive, as "C:\|E:\". Network, optical and removable drives are left out.
-pub fn fixed_drives() -> str needs { Drives } {
+/// Whether a folder is on another computer: a network path, or a drive letter that stands for one.
+pub fn is_remote(root: str) -> bool needs { Drives } {
+    if root.starts_with("\\\\") { return true }
+    if root.len() < 3 { return false }
+    let .Some(drive) = hunter.shell.wide(root[0..root.floor_char_boundary(3)]) else { return false }
+    Drives.kind(drive) == DRIVE_REMOTE
+}
+
+/// Every built-in drive, as "C:\". Network, optical and removable drives are left out.
+pub fn fixed_drives() -> Vec<str> needs { Drives } {
     let mask = Drives.present()
     let letters: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    let out = ""
+    let out = Vec<str>.new()
     for i in 0..26u64 {
         if (mask >> i.to_u32()) & 1 == 0 { continue }
         let root = "${std.text.from_utf8_lossy(letters[i..i + 1])}:\\"
         let .Some(wide) = hunter.shell.wide(root) else { continue }
         if Drives.kind(wide) != DRIVE_FIXED { continue }
-        if !out.is_empty() { out.push("|") }
         out.push(root)
     }
     out

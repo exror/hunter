@@ -14,6 +14,8 @@ enum { QUICK = 1, OPEN = 2, SIGN_IN = 3, QUIT = 4 };
 static HWND g_window, g_panel;
 static UINT g_taskbar_created;
 static BOOL g_added, g_hotkey_works;
+// The shortcut as shown to the user, such as "Ctrl+Space".
+static WCHAR g_keys[32];
 
 static BOOL starts_at_sign_in(void) {
     return RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"Hunter",
@@ -28,7 +30,7 @@ static void put_icon(void) {
     d.hIcon = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON,
                          GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
     if (!d.hIcon) d.hIcon = LoadIconW(NULL, IDI_APPLICATION);
-    lstrcpynW(d.szTip, g_hotkey_works ? L"Hunter: press Ctrl+Space to search" : L"Hunter: another app is using Ctrl+Space", ARRAYSIZE(d.szTip));
+    wsprintfW(d.szTip, g_hotkey_works ? L"Hunter: press %s to search" : L"Hunter: another app is using %s", g_keys);
     if (g_added) {
         Shell_NotifyIconW(NIM_MODIFY, &d);
         return;
@@ -49,8 +51,10 @@ static void choose(WPARAM what) { PostMessageW(g_panel, WM_HOTKEY, what, 0); }
 static void show_menu(int x, int y) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
+    WCHAR quick[80];
+    wsprintfW(quick, g_hotkey_works ? L"Quick &search\t%s" : L"Quick &search (%s is taken)", g_keys);
     AppendMenuW(menu, MF_STRING, OPEN, L"&Open Hunter");
-    AppendMenuW(menu, MF_STRING, QUICK, g_hotkey_works ? L"Quick &search\tCtrl+Space" : L"Quick &search (Ctrl+Space is taken)");
+    AppendMenuW(menu, MF_STRING, QUICK, quick);
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING | (starts_at_sign_in() ? MF_CHECKED : 0), SIGN_IN, L"Start when I sign &in");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
@@ -88,9 +92,10 @@ static LRESULT CALLBACK on_message(HWND window, UINT message, WPARAM w, LPARAM l
 }
 
 // Show the icon, or update it. Call it on the thread that runs the panel. 0 on failure.
-uint32_t hunter_tray_show(uint64_t panel, uint32_t hotkey_works) {
+uint32_t hunter_tray_show(uint64_t panel, uint32_t hotkey_works, const uint16_t *keys) {
     g_panel = (HWND)(uintptr_t)panel;
     g_hotkey_works = hotkey_works != 0;
+    lstrcpynW(g_keys, (const WCHAR *)keys, ARRAYSIZE(g_keys));
     if (!g_window) {
         WNDCLASSEXW c = { .cbSize = sizeof c, .lpfnWndProc = on_message, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"bloodtools.Hunter.Tray" };
         if (!RegisterClassExW(&c)) return 0;

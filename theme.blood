@@ -12,45 +12,130 @@ pub struct Theme {
     border: u32
 }
 
-pub const LIGHT: Theme = Theme {
-    background: 0xfafaf7, surface: 0xeeeee8, selection: 0xd5e6dc
-    text: 0x1d2320, muted: 0x66706a, accent: 0x1f7a4d, border: 0xd6d8d0
-}
-
 pub const DARK: Theme = Theme {
     background: 0x141816, surface: 0x1d2320, selection: 0x2a4236
     text: 0xe6ebe7, muted: 0x8d9a92, accent: 0x5fd39a, border: 0x2e3732
 }
 
-pub const DRACULA: Theme = Theme {
-    background: 0x282a36, surface: 0x343746, selection: 0x44475a
-    text: 0xf8f8f2, muted: 0xa9b2d6, accent: 0xbd93f9, border: 0x44475a
+pub const PRESET_NAMES: [str; 11] = [
+    "Dark", "Light", "Dracula", "Nord", "Catppuccin", "Tokyo Night"
+    "Gruvbox", "One Dark", "Solarized Dark", "Solarized Light", "High Contrast"
+]
+
+const PRESETS: [Theme; 11] = [
+    DARK
+    Theme { background: 0xfafaf7, surface: 0xeeeee8, selection: 0xd5e6dc, text: 0x1d2320, muted: 0x66706a, accent: 0x1f7a4d, border: 0xd6d8d0 }
+    Theme { background: 0x282a36, surface: 0x343746, selection: 0x44475a, text: 0xf8f8f2, muted: 0xa9b2d6, accent: 0xbd93f9, border: 0x44475a }
+    Theme { background: 0x2e3440, surface: 0x3b4252, selection: 0x434c5e, text: 0xeceff4, muted: 0xa7b1c5, accent: 0x88c0d0, border: 0x4c566a }
+    Theme { background: 0x1e1e2e, surface: 0x313244, selection: 0x45475a, text: 0xcdd6f4, muted: 0xa6adc8, accent: 0xcba6f7, border: 0x45475a }
+    Theme { background: 0x1a1b26, surface: 0x24283b, selection: 0x33467c, text: 0xc0caf5, muted: 0x9aa5ce, accent: 0x7aa2f7, border: 0x3b4261 }
+    Theme { background: 0x282828, surface: 0x3c3836, selection: 0x504945, text: 0xebdbb2, muted: 0xa89984, accent: 0xfe8019, border: 0x504945 }
+    Theme { background: 0x282c34, surface: 0x31363f, selection: 0x3e4451, text: 0xc8ccd4, muted: 0x9299a6, accent: 0x61afef, border: 0x3e4451 }
+    Theme { background: 0x002b36, surface: 0x073642, selection: 0x0e4b5a, text: 0xb3bebe, muted: 0x839496, accent: 0x2aa198, border: 0x1a4f5c }
+    Theme { background: 0xfdf6e3, surface: 0xeee8d5, selection: 0xd8e3d3, text: 0x475b62, muted: 0x657b83, accent: 0x1f75b0, border: 0xd9d2bd }
+    Theme { background: 0x000000, surface: 0x1a1a1a, selection: 0x004a80, text: 0xffffff, muted: 0xd0d0d0, accent: 0xffff00, border: 0xffffff }
+]
+
+/// The colors of a theme in the order Settings lists them: what they are for, and their name in a theme file.
+pub const COLORS: [str; 7] = ["Background", "Boxes and buttons", "Selected row", "Text", "Quiet text", "Accent", "Lines"]
+const KEYS: [str; 7] = ["background", "surface", "selection", "text", "muted", "accent", "border"]
+
+pub fn Theme.get(t: Theme, at: u64) -> u32 {
+    if at == 0 { t.background } else if at == 1 { t.surface } else if at == 2 { t.selection } else if at == 3 { t.text }
+        else if at == 4 { t.muted } else if at == 5 { t.accent } else { t.border }
+}
+
+pub fn Theme.set(mut t: Theme, at: u64, rgb: u32) {
+    if at == 0 { t.background = rgb } else if at == 1 { t.surface = rgb } else if at == 2 { t.selection = rgb } else if at == 3 { t.text = rgb }
+        else if at == 4 { t.muted = rgb } else if at == 5 { t.accent = rgb } else { t.border = rgb }
 }
 
 pub struct BadTheme { line: u64 }
 
 pub fn preset(name: str) -> Option<Theme> {
-    if name == "light" { return .Some(LIGHT) }
-    if name == "dark" { return .Some(DARK) }
-    if name == "dracula" { return .Some(DRACULA) }
+    let want = std.text.ascii_lower_str(name)
+    for i in 0..PRESET_NAMES.len { if std.text.ascii_lower_str(PRESET_NAMES[i]) == want { return .Some(PRESETS[i]) } }
     .None
 }
 
-/// A preset by name, or a theme file by path.
-pub fn load(name: str) -> Option<Theme> needs { std.sys.Fs } {
-    if preset(name) is .Some(t) { return .Some(t) }
-    try { Option.Some(parse(std.sys.Fs.read_text(name)?)?) } catch {
+fn read(file: str) -> Option<Theme> needs { std.sys.Fs } {
+    try { Option.Some(parse(std.sys.Fs.read_text(file)?)?) } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
         BadTheme { .. } => .None,
     }
 }
 
-fn color(text: str) -> Option<u32> {
-    let d: [u8] = text
-    if d.len != 7 || d[0] != 35 { return .None }
+/// A built-in theme, one the user saved in `folder`, or a theme file by path.
+pub fn load(name: str, folder: str) -> Option<Theme> needs { std.sys.Fs } {
+    if preset(name) is .Some(t) { return .Some(t) }
+    if is_name(name) && !folder.is_empty() && read(file_of(name, folder)) is .Some(t) { return .Some(t) }
+    read(name)
+}
+
+const ENDING: str = ".theme"
+
+fn file_of(name: str, folder: str) -> str { "$folder\\$name$ENDING" }
+
+/// Whether a theme can be saved under this name: it becomes a file name.
+fn is_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 60 || name.trim() != name || name.ends_with(".") { return false }
+    let d: [u8] = name
+    for b in d {
+        // Control characters and " * / : < > ? \ |
+        if b < 32 || b == 34 || b == 42 || b == 47 || b == 58 || b == 60 || b == 62 || b == 63 || b == 92 || b == 124 { return false }
+    }
+    true
+}
+
+/// A theme with its name.
+pub struct Named { name: str, theme: Theme }
+
+/// The user's own themes, by name. Files that aren't themes are left out.
+pub fn saved(folder: str) -> Vec<Named> needs { std.sys.Fs } {
+    let out = Vec<Named>.new()
+    if folder.is_empty() { return out }
+    let files = std.sys.Fs.list(folder) ?? return out
+    for f in files {
+        if !f.name.ends_with(ENDING) { continue }
+        let name = f.name[0..f.name.len() - ENDING.len()].clone()
+        if read(file_of(name, folder)) is .Some(theme) { out.push(Named { name, theme }) }
+    }
+    out.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    out
+}
+
+/// Save a theme of the user's own. Returns what went wrong, or nothing.
+pub fn save(t: Theme, name: str, folder: str) -> str needs { std.sys.Fs } {
+    if preset(name) is .Some(_) { return "$name is a built-in theme. Give yours another name" }
+    if !is_name(name) { return "Give the theme a name without \\ / : * ? \" < > |" }
+    if folder.is_empty() { return "Couldn't save the theme" }
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    let text = print(t)
+    let bytes: [u8] = text
+    if (try std.sys.Fs.write_atomic(file_of(name, folder), bytes)) is .Ok(_) { "" } else { "Couldn't save the theme" }
+}
+
+pub fn remove(name: str, folder: str) -> bool needs { std.sys.Fs } {
+    is_name(name) && !folder.is_empty() && (try std.sys.Fs.remove(file_of(name, folder))) is .Ok(_)
+}
+
+/// "#1a2b3c".
+pub fn hex(rgb: u32) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out: Vec<u8> = [35]
+    for i in 0..6u32 { out.push(digits[((rgb >> (20 - i * 4)) & 15).to_u64()]) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A color as "#1a2b3c", with or without the `#`.
+pub fn color(text: str) -> Option<u32> {
+    let row = text.trim()
+    let d: [u8] = row
+    let from: u64 = if d.len == 7 && d[0] == 35 { 1 } else { 0 }
+    if d.len - from != 6 { return .None }
     let v: u32 = 0
-    for i in 1..7u64 {
+    for i in from..d.len {
         let c = std.text.ascii_lower(d[i])
         let digit: u8 = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { return .None }
         v = v * 16 + digit.to_u32()
@@ -58,7 +143,11 @@ fn color(text: str) -> Option<u32> {
     .Some(v)
 }
 
-pub fn is_custom(t: Theme) -> bool { t != LIGHT && t != DARK && t != DRACULA }
+fn print(t: Theme) -> str {
+    let out = ""
+    for i in 0..KEYS.len { out.push("${KEYS[i]} = ${hex(t.get(i))}\n") }
+    out
+}
 
 /// Read a theme file: `base = dark`, then any of the color names set to `#rrggbb`.
 /// Blank lines and lines starting with `;` are skipped. Unset colors keep the base's value.
@@ -78,22 +167,54 @@ pub fn parse(text: str) -> Theme fails { BadTheme } {
             continue
         }
         let .Some(rgb) = color(value) else { fail BadTheme { line } }
-        if key == "background" { t.background = rgb }
-        else if key == "surface" { t.surface = rgb }
-        else if key == "selection" { t.selection = rgb }
-        else if key == "text" { t.text = rgb }
-        else if key == "muted" { t.muted = rgb }
-        else if key == "accent" { t.accent = rgb }
-        else if key == "border" { t.border = rgb }
-        else { fail BadTheme { line } }
+        let known = false
+        for i in 0..KEYS.len {
+            if key == KEYS[i] {
+                t.set(i, rgb)
+                known = true
+            }
+        }
+        if !known { fail BadTheme { line } }
     }
     t
+}
+
+/// A color as the picker shows it: place on the rainbow, strength and brightness, each from 0 to 1.
+@derive(Copy, Eq)
+pub struct Shade { hue: f32, strength: f32, light: f32 }
+
+fn part(rgb: u32, shift: u32) -> f32 { ((rgb >> shift) & 255).to_f32() / 255.0 }
+
+/// Greys have no hue of their own, so they keep `hue`: the picker then doesn't jump while passing through grey.
+pub fn shade_of(rgb: u32, hue: f32) -> Shade {
+    let r = part(rgb, 16)
+    let g = part(rgb, 8)
+    let b = part(rgb, 0)
+    let most = std.num.max(r, std.num.max(g, b))
+    let span = most - std.num.min(r, std.num.min(g, b))
+    if span <= 0.0 { return Shade { hue, strength: 0.0, light: most } }
+    let sixth = if most == r { (g - b) / span } else if most == g { (b - r) / span + 2.0 } else { (r - g) / span + 4.0 }
+    Shade { hue: (if sixth < 0.0 { sixth + 6.0 } else { sixth }) / 6.0, strength: span / most, light: most }
+}
+
+pub fn Shade.rgb(s: Shade) -> u32 {
+    let at = s.hue * 6.0
+    let out: u32 = 0
+    // Red, green and blue peak at 0, 2 and 4 sixths of the rainbow.
+    for peak in [0.0f32, 2.0, 4.0] {
+        let away = std.f32.abs(at - peak)
+        if away > 3.0 { away = 6.0 - away }
+        let pure = std.num.clamp(2.0 - away, 0.0, 1.0)
+        let value = s.light * (1.0 - s.strength * (1.0 - pure))
+        out = (out << 8) | (value * 255.0 + 0.5).to_u32()
+    }
+    out
 }
 
 test "a theme file overrides only the colors it names" {
     let t = parse("; mine\r\nbase = dracula\r\n\r\naccent = #FF8800\r\n")?
     assert t.accent == 0xff8800
-    assert t.background == DRACULA.background
+    assert t.background == PRESETS[2].background
 }
 
 test "bad colors, names and bases report their line" {
@@ -101,4 +222,45 @@ test "bad colors, names and bases report their line" {
         let line = try { let _ = parse(bad)?; 0u64 } catch { BadTheme { line } => line }
         assert line == 2
     }
+}
+
+test "every built-in theme survives being saved, and is found in any case" {
+    for i in 0..PRESETS.len {
+        assert parse(print(PRESETS[i]))? == PRESETS[i]
+        assert preset(std.text.ascii_lower_str(PRESET_NAMES[i])) == .Some(PRESETS[i])
+    }
+}
+
+/// How much two colors differ in brightness, as WCAG measures it: 1 is none, 21 is black on white.
+fn contrast(a: u32, b: u32) -> f32 {
+    let one = ui.Color.from_rgb(a, 1.0)
+    let two = ui.Color.from_rgb(b, 1.0)
+    let la = 0.2126 * one.r + 0.7152 * one.g + 0.0722 * one.b + 0.05
+    let lb = 0.2126 * two.r + 0.7152 * two.g + 0.0722 * two.b + 0.05
+    std.num.max(la, lb) / std.num.min(la, lb)
+}
+
+test "every built-in theme is readable" {
+    for t in PRESETS {
+        assert contrast(t.text, t.background) >= 4.5 && contrast(t.text, t.selection) >= 4.5
+        assert contrast(t.muted, t.background) >= 3.0 && contrast(t.accent, t.surface) >= 3.0
+    }
+}
+
+test "the picker gives back the color it was given" {
+    for rgb in [0u32, 0xffffff, 0x808080, 0xff0000, 0x00ff00, 0x0000ff, 0xbd93f9, 0x141816, 0xfe8019, 0x010203] {
+        assert shade_of(rgb, 0.4).rgb() == rgb
+    }
+    assert shade_of(0x808080, 0.4).hue == 0.4
+}
+
+test "colors can be typed with or without the #" {
+    assert color("#1A2b3c") == .Some(0x1a2b3c) && color(" 1a2b3c ") == .Some(0x1a2b3c)
+    assert hex(0x0a0b0c) == "#0a0b0c"
+    for bad in ["", "#", "#12345", "1234567", "#12345g"] { assert color(bad) is .None }
+}
+
+test "theme names must work as file names" {
+    for good in ["My Dracula", "\u{e9}t\u{e9} 2"] { assert is_name(good) }
+    for bad in ["", " x", "a/b", "a\\b", "..", "a:b", "x."] { assert !is_name(bad) }
 }

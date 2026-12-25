@@ -54,6 +54,53 @@ pub fn Index.add(mut ix: Index, name: str, parent: u32, dir: bool) -> u32 {
     id
 }
 
+/// Add everything in another index to the end of this one.
+pub fn Index.append(mut ix: Index, more: Index) {
+    let ids = ix.len().to_u32()
+    let bytes = ix.names.len()
+    ix.names.push_bytes(more.names.view_of())
+    ix.folded.push_bytes(more.folded.view_of())
+    for i in 0..more.len() {
+        ix.starts.push(bytes + more.starts[i + 1])
+        let parent = more.parents[i]
+        ix.parents.push(if parent == NO_PARENT { NO_PARENT } else { parent + ids })
+    }
+    for root in more.roots { ix.roots.push(root + ids) }
+    ix.dirs.append_copy(more.dirs)
+    ix.live.append_copy(more.live)
+    ix.unlisted.append_copy(more.unlisted)
+    ix.sizes.append_copy(more.sizes)
+    ix.times.append_copy(more.times)
+    ix.skipped = ix.skipped + more.skipped
+}
+
+/// Copy one root and everything still there below it to the end of another index.
+pub fn Index.copy_root(ix: Index, root: str, mut out: Index) {
+    // The new id of every entry; NO_PARENT when it isn't copied. Folders come before their contents.
+    let ids = Vec<u32>.with_capacity(ix.len())
+    for i in 0..ix.len() {
+        let parent = ix.parents[i]
+        let to = if parent == NO_PARENT { NO_PARENT } else { ids[parent.to_u64()] }
+        let keep = ix.live[i] && if parent == NO_PARENT { ix.name(i.to_u32()) == root } else { to != NO_PARENT }
+        if !keep {
+            ids.push(NO_PARENT)
+            continue
+        }
+        let id = out.len().to_u32()
+        ids.push(id)
+        out.names.push_bytes(ix.raw_name(i.to_u32()))
+        out.folded.push_bytes(ix.folded_name(i.to_u32()))
+        out.starts.push(out.names.len())
+        out.parents.push(to)
+        out.dirs.push(ix.dirs[i])
+        out.live.push(true)
+        out.unlisted.push(ix.unlisted[i])
+        out.sizes.push(ix.sizes[i])
+        out.times.push(ix.times[i])
+        if to == NO_PARENT { out.roots.push(id) }
+    }
+}
+
 /// Remember that nothing can be said about what a folder holds.
 pub fn Index.mark_unlisted(mut ix: Index, id: u32) { ix.unlisted[id.to_u64()] = true }
 
@@ -177,6 +224,37 @@ test "paths follow parent links" {
     assert ix.path(file) == "C:\\Docs\\March Report.txt"
     assert ix.folder(file) == "C:\\Docs"
     assert ix.folder(root) == ""
+}
+
+test "roots can be joined and taken apart again" {
+    let c = Index.new()
+    let root = c.add("C:\\", NO_PARENT, true)
+    let docs = c.add("Docs", root, true)
+    let plan = c.add("Plan.txt", docs, false)
+    c.set_facts(plan, 7, 9)
+    c.mark_unlisted(docs)
+    let gone = c.add("old", root, true)
+    let _ = c.add("inside.txt", gone, false)
+    c.remove_tree(gone)
+    let nas = Index.new()
+    let share = nas.add("\\\\nas\\music", NO_PARENT, true)
+    let _ = nas.add("Song.mp3", share, false)
+
+    let both = Index.new()
+    both.append(nas)
+    both.append(c)
+    assert both.roots == [0, 2]
+    assert both.path(1) == "\\\\nas\\music\\Song.mp3" && both.path(4) == "C:\\Docs\\Plan.txt"
+    assert both.size(4) == 7 && both.unlisted[3]
+
+    let out = Index.new()
+    both.copy_root("C:\\", mut out)
+    // Deleted entries are left behind.
+    assert out.len() == 3 && out.roots == [0]
+    assert out.path(2) == "C:\\Docs\\Plan.txt" && out.size(2) == 7 && out.modified(2) == 9 && out.unlisted[1]
+    assert out.search(["plan"]) == [2]
+    both.copy_root("D:\\", mut out)
+    assert out.len() == 3
 }
 
 test "removing a folder hides everything inside it and nothing else" {

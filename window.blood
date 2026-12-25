@@ -18,7 +18,6 @@ pub enum Msg {
     Pick { row: u64, open: bool }
     /// The wheel moved by `dy` points, positive towards the end of the list.
     Scroll { dy: f32, shown: u64 }
-    NextTheme
     Open
     Reveal
     Sort { by: hunter.order.By }
@@ -32,6 +31,8 @@ pub enum Msg {
     Save
     Recall { row: u64 }
     Forget
+    /// Something on the settings page.
+    Page { act: hunter.page.Act }
 }
 
 /// Something for the main loop to do with the searches file, which `update` can't reach.
@@ -58,8 +59,12 @@ pub fn row_of(ix: hunter.index.Index, hits: Vec<u32>, path: str) -> u64 {
 
 pub struct State {
     ix: hunter.index.Index
+    /// Names shown for folders, and the usual ones they build on.
     places: hunter.places.Places = hunter.places.Places {}
-    source: hunter.store.Source = hunter.store.Source {}
+    usual: hunter.places.Places = hunter.places.Places {}
+    prefs: hunter.settings.Store = hunter.settings.Store {}
+    page: hunter.page.Page = hunter.page.Page {}
+    sources: hunter.store.Sources = hunter.store.Sources {}
     live: hunter.live.Tracker = hunter.live.Tracker {}
     applied_ns: u64 = 0
     /// A path waiting to go on the clipboard, which only the window itself can reach.
@@ -91,9 +96,9 @@ pub struct State {
     /// Shown in the status line until the next action.
     notice: str = ""
     theme: hunter.theme.Theme = hunter.theme.DARK
-    /// The theme Hunter was opened with; the Theme button cycles back to it.
-    own: hunter.theme.Theme = hunter.theme.DARK
 }
+
+pub fn State.rename_places(mut s: State) { s.places = hunter.places.chosen(s.usual, s.prefs.now) }
 
 /// The search as typed, plus the filter button's term.
 fn full_query(s: State) -> str {
@@ -147,25 +152,49 @@ fn reach(first: u64, selected: u64, shown: u64) -> u64 {
     if selected < first { selected } else if selected >= first + shown { selected + 1 - shown } else { first }
 }
 
-fn next_theme(t: hunter.theme.Theme, own: hunter.theme.Theme) -> hunter.theme.Theme {
-    if t == hunter.theme.DARK { return hunter.theme.DRACULA }
-    if t == hunter.theme.DRACULA { return hunter.theme.LIGHT }
-    if t == hunter.theme.LIGHT && hunter.theme.is_custom(own) { return own }
-    hunter.theme.DARK
+/// Search the drives and folders chosen now.
+fn refolder(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives } {
+    let roots = s.prefs.roots()
+    if s.sources.are(roots) { return }
+    let kept = selected_path(s)
+    s.ix = s.sources.choose(roots, s.ix)
+    show_again(mut s, kept)
+}
+
+/// Carry out something from the settings page.
+fn turn(mut s: State, move act: hunter.page.Act, exe: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives, hunter.startup.Registry } {
+    let before = s.prefs.roots()
+    if !hunter.page.act(mut s, move act, exe) { return }
+    refolder(mut s)
+    let after = s.prefs.roots()
+    for root in before { if !after.contains(root) { hunter.store.forget(root) } }
+}
+
+/// Take over settings that another Hunter process changed. A theme that is being edited here stays.
+fn follow_prefs(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives } {
+    if !s.prefs.changed() { return }
+    s.rename_places()
+    s.quick.keys = hunter.settings.SHORTCUTS[s.prefs.now.shortcut].clone()
+    if s.theme == s.page.base && hunter.theme.load(s.prefs.now.theme, s.prefs.themes()) is .Some(t) {
+        s.theme = t
+        s.page.base = t
+    }
+    refolder(mut s)
 }
 
 /// Swap in a newer index, keeping the search and the selected file.
-fn tick(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, hunter.shell.Shell32 } {
+fn tick(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives, hunter.shell.Shell32 } {
+    follow_prefs(mut s)
     // A new index has new entry numbers, and would start the content search over.
     if s.job.active() && !s.ix.is_waiting() { return }
-    let newer = s.source.poll(s.ix.scanned_at)
+    let newer = s.sources.poll(s.ix)
     if !(newer is .Some(_)) { return }
     let kept = selected_path(s)
     match move newer {
         .Some(ix) => { s.ix = ix },
         .None => {},
     }
-    s.live.replay(s.ix.scanned_at)
+    s.live.replay(s.sources.arrived, s.sources.oldest_scan())
     show_again(mut s, kept)
 }
 
@@ -254,7 +283,8 @@ fn update(mut s: State, move msg: Msg) needs { std.sys.Clock, std.tasks.Tasks, h
         Msg.Tick => {},
         Msg.Copy => { s.copy = selected_path(s) },
         Msg.Quick => { s.flip = true },
-        Msg.NextTheme => { s.theme = next_theme(s.theme, s.own) },
+        // Needs more than this function has; the main loop hands it to `turn`.
+        Msg.Page { .. } => {},
     }
 }
 
@@ -295,6 +325,7 @@ pub fn marked<M>(mut v: ui.View<M>, name: str, query: str, plain: ui.StyleId, ho
 /// A result's folder as shown on screen: shortened, or in full for the selected result.
 pub fn folder_text(places: hunter.places.Places, folder: str, selected: bool, width: f32) -> str {
     // Paths average just under 5.9 points per character at these text sizes.
+    if places.full { return folder.clone() }
     let max = std.num.max((width / 5.9).to_i64(), 12).to_u64()
     if selected { hunter.places.fit(folder, max) } else { hunter.places.fit(places.short(folder), max) }
 }
@@ -336,6 +367,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     let page = v.style(ui.Style { bg: ink(t.background), color: ink(t.text), pad: ui.Insets.all(12.0) })
     let box_style = v.style(ui.Style { bg: ink(t.surface), color: ink(t.text), border: ink(t.border), border_w: 1.0, radius: 8.0 })
     let chip = v.style(ui.Style { bg: ink(t.surface), color: ink(t.accent), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0) })
+    let gear = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), radius: 8.0 })
     let plain = v.style(ui.Style { color: ink(t.text) })
     let hot = v.style(ui.Style { color: ink(t.accent) })
     let quiet = v.style(ui.Style { color: ink(t.muted) })
@@ -350,24 +382,36 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     let first = if s.hits.len() > shown { std.num.min(s.first, s.hits.len() - shown) } else { 0 }
     let last = std.num.min(first + shown, s.hits.len())
 
-    v.key(.Down, ui.Mods {}, Msg.Move { by: 1, shown })
-    v.key(.Up, ui.Mods {}, Msg.Move { by: -1, shown })
-    v.key(.Enter, ui.Mods {}, Msg.Open)
     // On Windows Blood's `cmd` modifier is the Ctrl key.
-    v.key(.Enter, ui.Mods { cmd: true }, Msg.Reveal)
-    // Shift can arrive as a capital letter.
-    v.key(.Char { ch: 99 }, ui.Mods { cmd: true, shift: true }, Msg.Copy)
-    v.key(.Char { ch: 67 }, ui.Mods { cmd: true, shift: true }, Msg.Copy)
-    v.key(.Char { ch: 100 }, ui.Mods { cmd: true }, Msg.Save)
-    v.key(.Char { ch: 104 }, ui.Mods { cmd: true }, Msg.Shelf)
-    v.key(.PageDown, ui.Mods {}, Msg.Move { by: shown.to_i64(), shown })
-    v.key(.PageUp, ui.Mods {}, Msg.Move { by: -shown.to_i64(), shown })
+    v.key(.Char { ch: 44 }, ui.Mods { cmd: true }, Msg.Page { act: hunter.page.Act.Toggle })
+    if s.page.open {
+        v.key(.Escape, ui.Mods {}, Msg.Page { act: hunter.page.Act.Toggle })
+    } else {
+        v.key(.Down, ui.Mods {}, Msg.Move { by: 1, shown })
+        v.key(.Up, ui.Mods {}, Msg.Move { by: -1, shown })
+        v.key(.Enter, ui.Mods {}, Msg.Open)
+        v.key(.Enter, ui.Mods { cmd: true }, Msg.Reveal)
+        // Shift can arrive as a capital letter.
+        v.key(.Char { ch: 99 }, ui.Mods { cmd: true, shift: true }, Msg.Copy)
+        v.key(.Char { ch: 67 }, ui.Mods { cmd: true, shift: true }, Msg.Copy)
+        v.key(.Char { ch: 100 }, ui.Mods { cmd: true }, Msg.Save)
+        v.key(.Char { ch: 104 }, ui.Mods { cmd: true }, Msg.Shelf)
+        v.key(.PageDown, ui.Mods {}, Msg.Move { by: shown.to_i64(), shown })
+        v.key(.PageUp, ui.Mods {}, Msg.Move { by: -shown.to_i64(), shown })
+    }
 
     v.col("page", ui.Box { style: page, h: .Fill, gap: 8.0 }) { mut v =>
+        if s.page.open {
+            hunter.page.draw(s, mut v)
+            v.text("status", if s.notice.is_empty() { "Changes are kept as you make them" } else { s.notice.clone() }, quiet)
+            return
+        }
         v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.field("query", "Hunt for a file or folder", s.query, ui.FieldSpec { h: .Fixed { pt: 44.0 }, font: .Some(ui.Font { size_pt: 17.0 }), style: box_style }, { move text => Msg.Typed { text } })
-            v.button_styled("quick", s.quick.label(), chip, Msg.Quick)
-            v.button_styled("theme", "Theme", chip, Msg.NextTheme)
+            v.row("gear", ui.Box { style: gear, w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.icon("icon", "gearshape", ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { pt_size: 18.0, tint: ui.IconTint.Color { color: ui.Color.from_rgb(t.muted, 1.0) } })
+            }
+            v.on_click(Msg.Page { act: hunter.page.Act.Toggle })
         }
         v.row("kinds", ui.Box { gap: 4.0, align: .Center }) { mut v =>
             for at in 0..KIND_NAMES.len {
@@ -413,7 +457,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
                 _ => ui.Reply.Pass,
             } })
         }
-        let status = if !s.notice.is_empty() { s.notice.clone() } else if s.ix.is_waiting() { "Scanning your files for the first time. Results will appear when it's done" } else if s.bad_query { hunter.query.advice(s.query) } else if s.job.active() { s.job.text(s.hits.len()) } else if s.ix.skipped > 0 { "${s.hits.len()} of ${s.ix.len()} items, ${s.ix.gap_text()}" } else { "${s.hits.len()} of ${s.ix.len()} items" }
+        let status = if !s.notice.is_empty() { s.notice.clone() } else if s.ix.is_waiting() { s.sources.waiting_text() } else if s.bad_query { hunter.query.advice(s.query) } else if s.job.active() { s.job.text(s.hits.len()) } else if s.ix.skipped > 0 { "${s.hits.len()} of ${s.ix.len()} items, ${s.ix.gap_text()}${s.sources.gap_text()}" } else { "${s.hits.len()} of ${s.ix.len()} items${s.sources.gap_text()}" }
         v.row("foot", ui.Box { gap: 14.0 }) { mut v =>
             v.text("status", status, quiet)
             v.spacer("gap", .Fill, .Hug)
@@ -423,13 +467,14 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
 }
 
 /// `by_user` when Hunter was simply opened, which also sets up its background app.
-pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme, exe: str, move searches: hunter.searches.Searches, by_user: bool) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } {
+pub fn open(move ix: hunter.index.Index, move sources: hunter.store.Sources, move usual: hunter.places.Places, move prefs: hunter.settings.Store, query: str, theme: hunter.theme.Theme, exe: str, move searches: hunter.searches.Searches, by_user: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Drives, hunter.page.Picker, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
-    // Without a watch the regular rescans still pick changes up.
-    let _ = hunter.live.attach(mut w, source.root)
-    source.watching_since = std.sys.Clock.wall().ns
-    let s = State { ix, source, places, query: query.clone(), theme, own: theme, searches }
+    let s = State { ix, sources, usual, prefs, query: query.clone(), theme, searches }
+    s.page.base = theme
+    s.rename_places()
+    s.quick.keys = hunter.settings.SHORTCUTS[s.prefs.now.shortcut].clone()
+    s.sources.watch(mut w)
     refresh(mut s)
     if by_user { s.notice = s.quick.begin(exe, std.perf.now_ns()) }
     let has_icon = false
@@ -445,9 +490,23 @@ pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move 
         { mut s, move msg, mut cmds =>
             // Clicking must not stop the user from typing on.
             if msg is .Pick { .. } | .Kind { .. } | .Shelf | .Save | .Recall { .. } | .Forget { cmds.focus(ui.key("page").child("top").child("query")) }
-            if msg is .Tick { tick(mut s) } else { update(mut s, move msg) }
+            match move msg {
+                Msg.Tick => tick(mut s),
+                Msg.Page { act } => {
+                    turn(mut s, move act, exe)
+                    if !s.page.open { cmds.focus(ui.key("page").child("top").child("query")) }
+                },
+                other => update(mut s, move other),
+            }
         }
     ) {
+        s.sources.watch(mut w)
+        if s.page.browse != .None {
+            let into = s.page.browse
+            s.page.browse = .None
+            if hunter.page.browse("Hunter") is .Some(folder) { hunter.page.chose(mut s, into, folder) }
+            r.invalidate(0)
+        }
         if !has_icon && r.is_open(0) {
             hunter.shell.set_icon("Hunter")
             hunter.shell.mark_main()
@@ -455,7 +514,7 @@ pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move 
         }
         match s.errand {
             .None => {},
-            .Remember => s.searches.remember(full_query(s)),
+            .Remember => { if s.prefs.now.remember { s.searches.remember(full_query(s)) } },
             .Save => {
                 let text = full_query(s)
                 if !text.is_empty() {
@@ -493,7 +552,7 @@ pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move 
         // Before the first scan there is nothing to update; the changes are kept and replayed onto it.
         // A content search catches up with changes first, then keeps to what the index held when it started.
         let ready = !s.ix.is_waiting() && if s.job.active() { s.job.is_new() } else { s.by == .Found || now - s.applied_ns > SORTED_NS }
-        if s.live.pump(mut w, mut s.ix, mut s.source, ready) {
+        if s.live.pump(mut w, mut s.ix, mut s.sources, ready) {
             s.applied_ns = now
             show_again(mut s, if kept.is_empty() { selected_path(s) } else { kept })
             r.invalidate(0)
@@ -505,15 +564,6 @@ pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move 
         }
     }
     if r.open_error_count() > 0 { 2 } else { 0 }
-}
-
-test "the theme button visits every preset and returns to a custom theme" {
-    let own = hunter.theme.Theme { accent: 0xff8800, ..hunter.theme.DARK }
-    let t = own
-    for want in [hunter.theme.DARK, hunter.theme.DRACULA, hunter.theme.LIGHT, own] {
-        t = next_theme(t, own)
-        assert t == want
-    }
 }
 
 test "highlighting finds the first plain word and ignores operators" {

@@ -79,14 +79,18 @@ pub fn decode(d: [u8]) -> hunter.index.Index fails { BadIndex } {
     ix
 }
 
-/// Where a folder's index is kept. Only full paths get one: "." means something different in every terminal.
+/// Where the index of one drive or folder is kept. Only full paths get one: "." means something different in every terminal.
 pub fn path_for(root: str) -> Option<str> needs { std.sys.Env } {
     let d: [u8] = root
-    if d.len < 3 || d[1] != 58 || d[2] != 92 { return .None }
+    let drive = d.len >= 3 && d[1] == 58 && d[2] == 92
+    if !drive && !root.starts_with("\\\\") { return .None }
     let .Some(base) = std.sys.Env.var("LOCALAPPDATA") else { return .None }
-    let key = std.hash.fnv1a(std.text.ascii_lower_str(root))
-    .Some("$base\\bloodtools\\Hunter\\index-$key.bin")
+    let key = std.hash.fnv1a(hunter.fold.text(root))
+    .Some("$base\\bloodtools\\Hunter\\files-$key.bin")
 }
+
+/// Exists next to an index while its drive or folder can't be read.
+pub fn missing_mark(path: str) -> str { "$path.missing" }
 
 /// Load a saved index, but only one made for this folder.
 pub fn load(path: str, root: str) -> Option<hunter.index.Index> needs { std.sys.Fs } {
@@ -101,62 +105,268 @@ pub fn load(path: str, root: str) -> Option<hunter.index.Index> needs { std.sys.
     .Some(ix)
 }
 
-/// A saved index being followed while Hunter runs. Does nothing when `path` is empty.
+/// One drive or folder being searched, with an index file of its own. That way a drive that is slow or
+/// switched off never holds up the others.
 pub struct Source {
+    root: str
+    /// Empty when there is nowhere to keep its index.
     path: str = ""
-    root: str = ""
-    exe: str = ""
-    /// Date of the copy in use.
+    /// On another computer. Asking one that is switched off can take half a minute, so only scans ever do.
+    remote: bool = false
+    /// Whether its files are in the index in use.
+    ready: bool = false
+    /// The last scan couldn't read it.
+    missing: bool = false
+    /// Folders in it that couldn't be read.
+    skipped: u64 = 0
+    /// Date of the index file in use, and when its scan began.
     stamp: i64 = 0
+    scanned_at: i64 = 0
     next_scan_ns: u64 = 0
     last_scan_ns: u64 = 0
-    /// Since when changes are being followed, as a date.
+    /// When the scan being waited for was asked for, as a date; 0 when none is.
+    asked_at: i64 = 0
+    /// It isn't being watched for changes yet, but could be.
+    unwatched: bool = true
+    /// Since when it is, as a date.
     watching_since: i64 = 0
 }
 
+/// Everything being searched.
+pub struct Sources {
+    items: Vec<Source> = []
+    exe: str = ""
+    /// When the scan behind the last index from `poll` began.
+    arrived: i64 = 0
+}
+
 const RESCAN_NS: u64 = 600000000000
+/// Network folders are slower to scan, and somebody else's disk.
+const REMOTE_RESCAN_NS: u64 = 1800000000000
 /// Shortest time between two rescans, however often one is asked for.
 const RESCAN_GAP_NS: u64 = 60000000000
+/// How often to see whether a missing drive or server is back.
+const MISSING_NS: u64 = 300000000000
 
-/// Bring the next rescan forward, because changes were lost.
-pub fn Source.rescan_soon(mut s: Source) {
+fn Source.rescan_soon(mut s: Source) {
     s.next_scan_ns = std.num.min(s.next_scan_ns, s.last_scan_ns + RESCAN_GAP_NS)
 }
 
-fn stamp_of(path: str) -> i64 needs { std.sys.Fs } {
+/// Bring the next rescan forward, because changes were lost. Network folders keep to their own pace.
+pub fn Sources.rescan_soon(mut s: Sources) {
+    for i in 0..s.items.len() { if !s.items[i].remote { s.items[i].rescan_soon() } }
+}
+
+pub fn stamp_of(path: str) -> i64 needs { std.sys.Fs } {
     let st = std.sys.Fs.stat(path) ?? return 0
     st.modified.ns
 }
 
-/// Call before opening the index: a copy that lands in between is then noticed instead of missed.
-/// The first `poll` starts a rescan. By then changes are being watched, so none fall between the two.
-pub fn follow(root: str) -> Source needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let .Some(path) = path_for(root) else { return Source {} }
-    let stamp = stamp_of(path)
-    Source { path, root: root.clone(), exe: std.sys.Process.self_path() ?? "", stamp }
+/// The date is read before the index is: a copy that lands in between is then noticed instead of missed.
+fn source_of(root: str) -> Source needs { std.sys.Env, std.sys.Fs, hunter.scan.Drives } {
+    let remote = hunter.scan.is_remote(root)
+    let path = path_for(root) ?? ""
+    Source { root: root.clone(), path, remote, stamp: if path.is_empty() { 0 } else { stamp_of(path) }, unwatched: !remote }
 }
 
-/// An index whose scan began after `current`, if one has been saved. Also starts the next rescan when it is due.
-/// Without any index yet (`current` 0), a first scan that another Hunter process is already making will do.
-pub fn Source.poll(mut s: Source, current: i64) -> Option<hunter.index.Index> needs { std.sys.Fs, hunter.shell.Shell32 } {
-    if s.path.is_empty() { return .None }
-    let now = std.perf.now_ns()
-    // Ask again now and then until there is an index, in case the other process was stopped.
-    if (now >= s.next_scan_ns || (current == 0 && now >= s.last_scan_ns + RESCAN_GAP_NS)) && !s.exe.is_empty() {
-        s.next_scan_ns = now + RESCAN_NS
-        s.last_scan_ns = now
-        let _ = hunter.shell.run_hidden(s.exe, "--update-index ${hunter.shell.quoted(s.root)}${if current == 0 { " --shared" } else { "" }}")
+pub fn follow(roots: Vec<str>, exe: str) -> Sources needs { std.sys.Env, std.sys.Fs, hunter.scan.Drives } {
+    let s = Sources { exe: exe.clone() }
+    for root in roots { s.items.push(source_of(root)) }
+    s
+}
+
+fn Source.took(mut s: Source, ix: hunter.index.Index) {
+    s.ready = true
+    s.scanned_at = ix.scanned_at
+    s.skipped = ix.skipped
+}
+
+/// Everything saved from earlier, at once. Whatever has no index yet arrives through `poll`.
+/// The first `poll` starts rescans. By then changes are being watched, so none fall between the two.
+pub fn Sources.open(mut s: Sources) -> hunter.index.Index needs { std.sys.Fs, std.tasks.Tasks, hunter.scan.Files } {
+    let saved = std.tasks.par_map_dynamic(s.items.view_of(), 1, { one => if one.path.is_empty() { Option<hunter.index.Index>.None } else { load(one.path, one.root) } })
+    let out = hunter.index.Index.new()
+    let at: u64 = 0
+    for one in move saved {
+        if one is .Some(ix) {
+            s.items[at].took(ix)
+            out.append(ix)
+        } else if s.items[at].path.is_empty() {
+            let ix = hunter.scan.folder(s.items[at].root)
+            s.items[at].took(ix)
+            out.append(ix)
+        }
+        at = at + 1
     }
+    out
+}
+
+fn Source.ask(mut s: Source, exe: str) needs { std.sys.Clock, hunter.shell.Shell32 } {
+    if s.path.is_empty() || exe.is_empty() { return }
+    let now = std.perf.now_ns()
+    let since = now - s.last_scan_ns
+    // Until there is an index ask again now and then, in case the process making it was stopped.
+    if now < s.next_scan_ns && !(!s.ready && since >= RESCAN_GAP_NS) && !(s.missing && since >= MISSING_NS) { return }
+    // A first scan, or a long one over the network, that another Hunter process is already making will do.
+    let share = !s.ready || s.remote
+    s.next_scan_ns = now + if s.remote { REMOTE_RESCAN_NS } else { RESCAN_NS }
+    s.last_scan_ns = now
+    s.asked_at = std.sys.Clock.wall().ns
+    let _ = hunter.shell.run_hidden(exe, "--update-index ${hunter.shell.quoted(s.root)}${if share { " --shared" } else { "" }}")
+}
+
+/// An index from a later scan than the one in use, if one has been saved.
+fn Source.newer(mut s: Source) -> Option<hunter.index.Index> needs { std.sys.Fs } {
+    if s.path.is_empty() { return .None }
+    s.missing = stamp_of(missing_mark(s.path)) != 0
     let stamp = stamp_of(s.path)
     if stamp == 0 || stamp == s.stamp { return .None }
     s.stamp = stamp
     let newer = load(s.path, s.root)
     // A slow, older scan can finish after a newer one.
-    let began = match newer { .Some(ix) => ix.scanned_at, .None => 0 }
-    if began <= current { return .None }
-    // Changes between the start of that scan and the start of watching may be missing from both.
-    if began < s.watching_since { s.rescan_soon() }
+    let began = match newer { .Some(ix) => ix.scanned_at, .None => return .None }
+    if s.ready && began <= s.scanned_at { return .None }
+    if newer is .Some(ix) { s.took(ix) }
+    s.asked_at = 0
+    if s.remote {
+        // It answered just now, so it can be watched without risking a long wait.
+        s.unwatched = true
+    } else if began < s.watching_since {
+        // Changes between the start of that scan and the start of watching may be missing from both.
+        s.rescan_soon()
+    }
     newer
+}
+
+/// Start the rescans that are due. When one has finished, returns a copy of `ix` with that drive's files replaced.
+pub fn Sources.poll(mut s: Sources, ix: hunter.index.Index) -> Option<hunter.index.Index> needs { std.sys.Clock, std.sys.Fs, hunter.shell.Shell32 } {
+    for i in 0..s.items.len() { s.items[i].ask(s.exe) }
+    for i in 0..s.items.len() {
+        match s.items[i].newer() {
+            .Some(newer) => {
+                s.arrived = newer.scanned_at
+                return .Some(s.joined(ix, i, newer))
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+/// Everything in use, in the order of `items`, with the files of number `at` taken from `newer`.
+fn Sources.joined(s: Sources, ix: hunter.index.Index, at: u64, newer: hunter.index.Index) -> hunter.index.Index {
+    let out = hunter.index.Index.new()
+    for i in 0..s.items.len() {
+        if i == at { out.append(newer) } else if s.items[i].ready { ix.copy_root(s.items[i].root, mut out) }
+    }
+    out.skipped = s.skipped()
+    out
+}
+
+fn Sources.skipped(s: Sources) -> u64 {
+    let count: u64 = 0
+    for one in s.items { count = count + one.skipped }
+    count
+}
+
+/// Search other drives and folders from now on. Returns the index to use: what stays is kept, and files of new ones
+/// are there at once if they were indexed before.
+pub fn Sources.choose(mut s: Sources, roots: Vec<str>, ix: hunter.index.Index) -> hunter.index.Index needs { std.sys.Env, std.sys.Fs, hunter.scan.Drives } {
+    let items = Vec<Source>.new()
+    let out = hunter.index.Index.new()
+    for root in roots {
+        let kept = false
+        for old in s.items {
+            if old.root != root { continue }
+            if old.ready { ix.copy_root(root, mut out) }
+            items.push(old.clone())
+            kept = true
+        }
+        if kept { continue }
+        let one = source_of(root)
+        if !one.path.is_empty() && load(one.path, root) is .Some(saved) {
+            one.took(saved)
+            out.append(saved)
+        }
+        items.push(move one)
+    }
+    s.items = items
+    out.skipped = s.skipped()
+    out
+}
+
+/// Whether exactly these drives and folders are being searched already.
+pub fn Sources.are(s: Sources, roots: Vec<str>) -> bool {
+    if s.items.len() != roots.len() { return false }
+    for i in 0..roots.len() { if s.items[i].root != roots[i] { return false } }
+    true
+}
+
+/// Delete the saved index of a folder that is no longer searched.
+pub fn forget(root: str) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = path_for(root) else { return }
+    let _ = try std.sys.Fs.remove(path)
+    let _ = try std.sys.Fs.remove(missing_mark(path))
+}
+
+/// Start watching whatever isn't watched yet. One that can't be is still covered by the regular rescans.
+pub fn Sources.watch(mut s: Sources, mut w: watch.Watch) needs { std.sys.Clock, std.sys.Fs } {
+    for i in 0..s.items.len() {
+        if !s.items[i].unwatched { continue }
+        let _ = w.attach(s.items[i].root)
+        s.items[i].unwatched = false
+        if !s.items[i].remote { s.items[i].watching_since = std.sys.Clock.wall().ns }
+    }
+}
+
+/// When the oldest scan still under way was asked for, as a date. Changes since then will be needed again.
+pub fn Sources.oldest_scan(s: Sources) -> i64 {
+    let oldest: i64 = 9223372036854775807
+    for one in s.items { if one.asked_at != 0 && one.asked_at < oldest { oldest = one.asked_at } }
+    oldest
+}
+
+fn listed(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(if i + 1 == names.len() { " and " } else { ", " }) }
+        out.push(names[i])
+    }
+    out
+}
+
+/// Drives and folders whose files aren't there yet or may be out of date, starting with a comma, or nothing.
+pub fn Sources.gap_text(s: Sources) -> str {
+    let reading = Vec<str>.new()
+    let missing = Vec<str>.new()
+    for one in s.items {
+        if one.missing { missing.push(one.root.clone()) } else if !one.ready { reading.push(one.root.clone()) }
+    }
+    let out = ""
+    if !reading.is_empty() { out.push(", still reading ${listed(reading)}") }
+    if !missing.is_empty() { out.push(", can't reach ${listed(missing)}") }
+    out
+}
+
+/// What to say while there is nothing to search at all.
+pub fn Sources.waiting_text(s: Sources) -> str {
+    if s.items.is_empty() { return "Nothing to search. Choose drives or folders in Settings" }
+    let missing = Vec<str>.new()
+    for one in s.items { if one.missing { missing.push(one.root.clone()) } }
+    if missing.len() == s.items.len() { return "Can't reach ${listed(missing)}. Hunter keeps trying" }
+    "Reading your files for the first time. Results appear as each drive is done"
+}
+
+pub fn leave_mark(mark: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.write_atomic(mark, [0u8]) }
+
+/// Delete indexes from before 0.0.13, which held every drive in one file. Nothing reads them any more.
+pub fn clean_up() needs { std.sys.Env, std.sys.Fs } {
+    let .Some(base) = std.sys.Env.var("LOCALAPPDATA") else { return }
+    let folder = "$base\\bloodtools\\Hunter"
+    let files = std.sys.Fs.list(folder) ?? return
+    for f in files {
+        if f.name.starts_with("index-") && f.name.ends_with(".bin") { let _ = try std.sys.Fs.remove("$folder\\${f.name}") }
+    }
 }
 
 /// Replace the saved index in one step, so a crash can't leave half a file.
@@ -181,6 +391,41 @@ fn sample() -> hunter.index.Index {
     ix.skipped = 3
     ix.scanned_at = 1798185065483886000
     ix
+}
+
+fn tiny(root: str, name: str) -> hunter.index.Index {
+    let ix = hunter.index.Index.new()
+    let top = ix.add(root, hunter.index.NO_PARENT, true)
+    let _ = ix.add(name, top, false)
+    ix.skipped = 1
+    ix
+}
+
+test "a rescanned drive replaces only its own files and keeps its place" {
+    let s = Sources { items: [Source { root: "C:\\", ready: true, skipped: 1 }, Source { root: "\\\\nas\\music", ready: true, skipped: 1 }, Source { root: "E:\\" }] }
+    let ix = tiny("C:\\", "old.txt")
+    ix.append(tiny("\\\\nas\\music", "song.mp3"))
+    // Added after the scan, so only the index in use knows it.
+    let _ = ix.add("live.mp3", ix.roots[1], false)
+    let out = s.joined(ix, 0, tiny("C:\\", "new.txt"))
+    assert out.search(["new"]).len() == 1 && out.search(["old"]).is_empty()
+    assert out.search(["mp3"]).len() == 2 && out.skipped == 2
+    assert out.name(out.roots[0]) == "C:\\" && out.name(out.roots[1]) == "\\\\nas\\music"
+}
+
+test "the status says what is missing and what is still being read" {
+    let s = Sources { items: [Source { root: "C:\\", ready: true }] }
+    assert s.gap_text() == ""
+    s.items.push(Source { root: "E:\\" })
+    s.items.push(Source { root: "\\\\nas\\a", missing: true, ready: true })
+    s.items.push(Source { root: "\\\\nas\\b", missing: true })
+    assert s.gap_text() == ", still reading E:\\, can't reach \\\\nas\\a and \\\\nas\\b"
+    assert Sources { items: [Source { root: "\\\\nas\\b", missing: true }] }.waiting_text().contains("Can't reach")
+}
+
+test "changes are kept for as long as a running scan may need them" {
+    let s = Sources { items: [Source { root: "C:\\", asked_at: 50 }, Source { root: "D:\\" }, Source { root: "E:\\", asked_at: 30 }] }
+    assert s.oldest_scan() == 30
 }
 
 test "a saved index comes back the same" {

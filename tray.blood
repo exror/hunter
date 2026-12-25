@@ -1,14 +1,16 @@
 namespace hunter.tray
 
 pub extern service Tray {
-    fn show_icon(panel: u64, hotkey_works: u32) -> u32 = "hunter_tray_show";
+    fn show_icon(panel: u64, hotkey_works: u32, keys: hunter.shell.WideText) -> u32 = "hunter_tray_show";
     fn remove_icon() = "hunter_tray_remove";
 }
 
 /// Show Hunter's icon by the clock, or update it. Its choices reach the window titled `panel` as hotkeys.
-pub fn show(panel: str, hotkey_works: bool) needs { Tray, hunter.shell.Desktop } {
+/// `keys` names the shortcut for quick search.
+pub fn show(panel: str, hotkey_works: bool, keys: str) needs { Tray, hunter.shell.Desktop } {
     let .Some(window) = hunter.shell.own_window(panel) else { return }
-    let _ = Tray.show_icon(window, if hotkey_works { 1 } else { 0 })
+    let .Some(text) = hunter.shell.wide(keys) else { return }
+    let _ = Tray.show_icon(window, if hotkey_works { 1 } else { 0 }, text)
 }
 
 pub fn remove() needs { Tray } { Tray.remove_icon() }

@@ -1,6 +1,6 @@
 namespace hunter
 
-const USAGE: str = "usage:\n  hunter                                   open the search window\n  hunter FOLDER QUERY                      print matching paths\n  hunter --export FILE FOLDER QUERY        save matches as a CSV file\n  hunter --window [FOLDER] [QUERY] [THEME] open the search window\n  hunter --background [FOLDER] [THEME]     stay by the clock and wait for Ctrl+Space\n  hunter --start-at-sign-in on|off         run in the background after sign-in\n  hunter --read-volume [DRIVE]             time an NTFS read (elevated)\n  hunter --bench                           time a million-entry search\n  hunter --time FOLDER QUERY...            time searches over real files\n  hunter --follow FOLDER                   follow changes for 12 s, then check against a new scan\nTHEME is light, dark, dracula or a theme file.\n"
+const USAGE: str = "usage:\n  hunter                                   open the search window\n  hunter FOLDER QUERY                      print matching paths\n  hunter --export FILE FOLDER QUERY        save matches as a CSV file\n  hunter --window [FOLDER] [QUERY] [THEME] open the search window\n  hunter --background [FOLDER] [THEME]     stay by the clock and wait for Ctrl+Space\n  hunter --start-at-sign-in on|off         run in the background after sign-in\n  hunter --read-volume [DRIVE]             time an NTFS read (elevated)\n  hunter --bench                           time a million-entry search\n  hunter --time FOLDER QUERY...            time searches over real files\n  hunter --follow FOLDER                   follow changes for 12 s, then check against a new scan\nWithout FOLDER, Hunter searches the drives and folders chosen in Settings.\nTHEME is a theme's name or a theme file. Without it, the one chosen in Settings is used.\n"
 
 fn complain(text: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_err_bytes(text)
@@ -92,10 +92,19 @@ fn export_matches(file: str, root: str, query: str) -> u8 needs { std.sys.Clock,
     }
 }
 
-/// What to search when no folder was given: every built-in drive.
-fn default_root() -> str needs { std.sys.Env, hunter.scan.Drives } {
-    let drives = hunter.scan.fixed_drives()
-    if drives.is_empty() { std.sys.home_dir() ?? "." } else { drives }
+/// The settings, for a window or background app that searches `folder`, or whatever was chosen when that is empty.
+/// `None` for a folder name Windows mangled.
+fn settings_for(folder: str) -> Option<hunter.settings.Store> needs { std.sys.Env, std.sys.Fs, hunter.scan.Drives } {
+    let .Some(root) = clean_root(folder) else { return .None }
+    let only = Vec<str>.new()
+    for part in root.split("|") { if !part.is_empty() { only.push(part.clone()) } }
+    .Some(hunter.settings.open(hunter.scan.fixed_drives(), only))
+}
+
+/// The theme named on the command line, or else the chosen one. A chosen theme whose file is gone gives the default.
+fn theme_for(name: str, prefs: hunter.settings.Store) -> Option<hunter.theme.Theme> needs { std.sys.Fs } {
+    if !name.is_empty() { return hunter.theme.load(name, prefs.themes()) }
+    .Some(hunter.theme.load(prefs.now.theme, prefs.themes()) ?? hunter.theme.DARK)
 }
 
 const BAD_ROOT: str = "hunter: that folder name contains a quote mark. Write drives without the final backslash, as in \"D:\\Work|E:\"\n"
@@ -121,14 +130,19 @@ test "drives work with or without a backslash and broken names are refused" {
     assert clean_root("G:\" dark") is .None
 }
 
-/// Rescan a folder and replace its saved index.
+/// Rescan a drive or folder and replace its saved index.
 fn update_index(root: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Files } {
     let .Some(path) = hunter.store.path_for(root) else { return 2 }
-    // An unreadable folder, such as an unplugged drive, must not wipe a good index.
-    for part in root.split("|") {
-        if (try std.sys.Fs.list(part)) is .Err(_) { return 1 }
+    let mark = hunter.store.missing_mark(path)
+    // An unreadable folder, such as an unplugged drive or a server that is off, must not wipe a good index.
+    if (try std.sys.Fs.list(root)) is .Err(_) {
+        hunter.store.leave_mark(mark)
+        return 1
     }
-    if hunter.store.save(path, scan_now(root)) { 0 } else { 1 }
+    let ok = hunter.store.save(path, scan_now(root))
+    let _ = try std.sys.Fs.remove(mark)
+    if ok { hunter.store.clean_up() }
+    if ok { 0 } else { 1 }
 }
 
 fn scan_now(root: str) -> hunter.index.Index needs { std.sys.Clock, hunter.scan.Files } {
@@ -136,16 +150,6 @@ fn scan_now(root: str) -> hunter.index.Index needs { std.sys.Clock, hunter.scan.
     let ix = hunter.scan.folder(root)
     ix.scanned_at = began
     ix
-}
-
-/// Open the saved index at once. Without one, start empty: `Source.poll` scans in the background and loads the result.
-fn open_index(root: str) -> hunter.index.Index needs { std.sys.Env, std.sys.Fs, hunter.scan.Files } {
-    let .Some(path) = hunter.store.path_for(root) else { return hunter.scan.folder(root) }
-    let saved = hunter.store.load(path, root)
-    match move saved {
-        .Some(ix) => ix,
-        .None => hunter.index.Index.new(),
-    }
 }
 
 fn set_startup(choice: str) -> u8 needs { std.sys.Process, std.sys.Stdio, hunter.startup.Registry } {
@@ -205,23 +209,23 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         return provide { hunter.volume.Win32 } { hunter.volume.report(drive) }
     }
     if command == "--window" {
-        let .Some(root) = clean_root(std.sys.Env.arg(1) ?? provide { hunter.scan.Drives } { default_root() }) else {
+        let .Some(prefs) = provide { hunter.scan.Drives } { settings_for(std.sys.Env.arg(1) ?? "") } else {
             complain(BAD_ROOT)
             return 2
         }
         let query = std.sys.Env.arg(2) ?? ""
-        let .Some(theme) = hunter.theme.load(std.sys.Env.arg(3) ?? "dark") else {
+        let .Some(theme) = theme_for(std.sys.Env.arg(3) ?? "", prefs) else {
             complain("hunter: unknown theme or invalid theme file\n")
             return 2
         }
         // Nothing is printed from here on, and the tray icon opens this window without a terminal.
         if !by_user { let _ = provide { hunter.startup.Console } { hunter.startup.Console.detach() } }
-        let source = hunter.store.follow(root)
-        let ix = provide { hunter.scan.Files, hunter.shell.Shell32 } { open_index(root) }
-        let places = hunter.places.of_user()
         let exe = std.sys.Process.self_path() ?? ""
+        let sources = provide { hunter.scan.Drives } { hunter.store.follow(prefs.roots(), exe) }
+        let ix = provide { std.tasks.PoolTasks, hunter.scan.Files } { sources.open() }
+        let usual = hunter.places.of_user()
         let searches = hunter.searches.load(hunter.searches.path())
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } { hunter.window.open(move ix, move source, move places, query, theme, exe, move searches, by_user) }
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, std.os.Libc } { hunter.window.open(move ix, move sources, move usual, move prefs, query, theme, exe, move searches, by_user) }
     }
     if command == "--update-index" {
         let root = std.sys.Env.arg(1) ?? ""
@@ -241,20 +245,21 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         if command == "--sign-in" {
             let _ = provide { hunter.startup.Console } { hunter.startup.Console.detach() }
         }
-        let .Some(root) = clean_root(std.sys.Env.arg(1) ?? provide { hunter.scan.Drives } { default_root() }) else {
+        let .Some(prefs) = provide { hunter.scan.Drives } { settings_for(std.sys.Env.arg(1) ?? "") } else {
             complain(BAD_ROOT)
             return 2
         }
-        let .Some(theme) = hunter.theme.load(std.sys.Env.arg(2) ?? "dark") else {
+        let named = std.sys.Env.arg(2) ?? ""
+        let .Some(theme) = theme_for(named, prefs) else {
             complain("hunter: unknown theme or invalid theme file\n")
             return 2
         }
-        let source = hunter.store.follow(root)
-        let ix = provide { hunter.scan.Files, hunter.shell.Shell32 } { open_index(root) }
-        let places = hunter.places.of_user()
-        let searches = hunter.searches.load(hunter.searches.path())
         let exe = std.sys.Process.self_path() ?? ""
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } { hunter.panel.run(move ix, move source, move places, theme, exe, move searches) }
+        let sources = provide { hunter.scan.Drives } { hunter.store.follow(prefs.roots(), exe) }
+        let ix = provide { std.tasks.PoolTasks, hunter.scan.Files } { sources.open() }
+        let usual = hunter.places.of_user()
+        let searches = hunter.searches.load(hunter.searches.path())
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } { hunter.panel.run(move ix, move sources, move usual, move prefs, theme, !named.is_empty(), exe, move searches) }
     }
     let .Some(root) = clean_root(command) else {
         complain(BAD_ROOT)

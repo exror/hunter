@@ -16,9 +16,23 @@ Download the zip from the releases page, extract it and double-click `hunter.exe
 - **Click the icon** to open the search window. Closing that window leaves quick search running.
 - **Right-click the icon** to choose whether Hunter starts when you sign in, or to quit. Windows may tuck the icon under the **^** arrow; drag it out to keep it in view.
 
-Hunter starts when you sign in unless you turn that off. To stop using the background app altogether, press **Quick search: on** in the window; Hunter then leaves it off until you press the button again. If another app already uses Ctrl+Space, Hunter says so and takes the shortcut once it's free.
+Hunter starts when you sign in unless you turn that off. If another app already uses Ctrl+Space, Hunter says so and takes the shortcut once it's free.
 
-You can also use a terminal:
+## Settings
+
+Click the gear in the search window, or press **Ctrl+,**. Changes reach quick search within a second or so.
+
+- **Theme:** start from one of eleven themes, change any color, and save the result under a name of your own.
+- **Folders to search:** switch drives off, and add folders or network shares such as `\\server\share`.
+- **How folders are shown:** show full paths, or give folders your own names, so `C:\my stuff\photos` reads `my stuff\photos`. Names only change what you see: opening, copying and searching use the real path.
+- **Quick search:** turn the background app off altogether, choose other keys than Ctrl+Space, and choose whether Hunter starts when you sign in.
+- **History:** stop remembering recent searches.
+
+### Network folders
+
+Hunter indexes a share once and searches that index, so searching stays fast and works while the server is off. Files changed by others usually show up within seconds; Hunter also rescans shares every half hour, for servers that don't report changes. If a server can't be reached, Hunter keeps showing the files it had and says so.
+
+## From a terminal
 
 ```powershell
 hunter --background                 # stay by the clock and wait for Ctrl+Space, searching every built-in drive
@@ -28,7 +42,9 @@ hunter --export big.csv "D:" "size:>1gb"   # save matches as a CSV file
 hunter --start-at-sign-in off       # don't start when you sign in ("on" to start)
 ```
 
-`--background` and `--window` also take a folder to search, or several separated by `|`, as in `"D:\Work|E:"`. Leave off a drive's final backslash: Windows misreads `\"`. Network and removable drives are searched only when you name them. The first scan can take a minute or more on large drives; Hunter opens right away and fills in when it finishes. After that, it opens from a saved index in `%LOCALAPPDATA%\bloodtools\Hunter`, which holds file names, sizes and dates, never file contents.
+`--background` and `--window` also take a folder to search instead of the ones in Settings, or several separated by `|`, as in `"D:\Work|E:"`. Leave off a drive's final backslash: Windows misreads `\"`. Network and removable drives are searched only when you add them. The first scan can take a minute or more on large drives; Hunter opens right away and shows each drive's files as soon as that drive is done. After that, it opens from saved indexes in `%LOCALAPPDATA%\bloodtools\Hunter`, which holds file names, sizes and dates, never file contents.
+
+## Keys
 
 | Key | Action |
 |---|---|
@@ -38,6 +54,7 @@ hunter --start-at-sign-in off       # don't start when you sign in ("on" to star
 | Ctrl+Shift+C | Copy its full path |
 | Ctrl+D | Save this search, or remove it (window only) |
 | Ctrl+H | Show saved and recent searches (window only) |
+| Ctrl+, | Open or close Settings (window only) |
 | Esc | Hide quick search |
 
 ## Search
@@ -71,11 +88,7 @@ hunter --start-at-sign-in off       # don't start when you sign in ("on" to star
 
 ## Themes
 
-`light`, `dark` and `dracula` are built in. You can also pass a theme file; [`themes/ember.theme`](themes/ember.theme) is an example.
-
-```powershell
-hunter --window "$HOME" "" themes\ember.theme
-```
+Pick and edit themes in Settings. Each theme you save is a small text file in `%LOCALAPPDATA%\bloodtools\Hunter\themes`. To share one, send the file; to use someone else's, put it in that folder. [`themes/ember.theme`](themes/ember.theme) is an example.
 
 ## What's missing
 
@@ -83,7 +96,8 @@ hunter --window "$HOME" "" themes\ember.theme
 - Folders that need administrator rights, such as `C:\Program Files\WindowsApps`, are skipped. Hunter tells you when that happens.
 - Direct NTFS indexing is only a timing command so far, and needs an elevated terminal.
 - `content:` reads plain text, so it doesn't look inside zip, Word or PDF files. It can't be combined with `|` or `!`, and skips files that are only online, because reading them would download them. Name some file types first: reading every file on a drive is slow.
-- Recent searches are the last 20 you opened a result from. They stay on this computer, in `%LOCALAPPDATA%\bloodtools\Hunter\searches.txt`; clear them under **Searches**.
+- Recent searches are the last 20 you opened a result from. They stay on this computer, in `%LOCALAPPDATA%\bloodtools\Hunter\searches.txt`; clear them under **Searches**, or turn them off in Settings.
+- Drive letters mapped to a network share work, but only in the account that mapped them. A `\\server\share` path is safer.
 - `dupe:` and `sizedupe:` compare names and sizes, not contents, so check files before deleting any. `dupe: sizedupe:` finds files that have a namesake and a file of equal size, which may be two different files.
 - `empty:` leaves out folders Hunter couldn't read and links to other folders, because it doesn't know what they hold.
 - Accents count: `resume` doesn't find `résumé`.

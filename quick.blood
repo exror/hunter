@@ -1,5 +1,5 @@
 /// Whether Hunter's background app is running, and a way to stop it, shared between Hunter's processes.
-/// It holds one named Windows event while it runs, and a second one for as long as Ctrl+Space works.
+/// It holds one named Windows event while it runs, and a second one for as long as its shortcut works.
 namespace hunter.quick
 
 const APP: str = "Local\\bloodtools.Hunter.Background"
@@ -9,7 +9,7 @@ const ACCESS: u32 = 0x0010_0002
 const ALREADY_EXISTS: u32 = 183
 /// Opening the saved index can take a few seconds on a busy computer.
 const PATIENCE_NS: u64 = 15000000000
-/// How long the background app may take to get Ctrl+Space before another app is blamed.
+/// How long the background app may take to get its shortcut before another app is blamed.
 const HOTKEY_NS: u64 = 3000000000
 
 pub extern service Events {
@@ -35,7 +35,10 @@ pub fn claim() -> u64 needs { Events, std.tasks.Tasks } {
     0
 }
 
-/// Announce that Ctrl+Space works. 0 on failure.
+/// Take back what `announce` said, because the shortcut is changing.
+pub fn withdraw(event: u64) needs { Events } { if event != 0 { let _ = Events.close(event) } }
+
+/// Announce that the shortcut works. 0 on failure.
 pub fn announce() -> u64 needs { Events } {
     let .Some(name) = hunter.shell.wide(HOTKEY) else { return 0 }
     Events.create(0, 1, 0, name)
@@ -77,9 +80,11 @@ fn is_temporary(exe: str) -> bool { hunter.fold.text(exe).contains("\\appdata\\l
 
 /// The window's on/off switch. `on` is what is true now, not what was asked for.
 pub struct Switch {
+    /// The shortcut as shown to the user.
+    pub keys: str = "Ctrl+Space"
     pub on: bool = false
     pub pending: bool = false
-    /// Running, but another app owns Ctrl+Space.
+    /// Running, but another app owns the shortcut.
     blocked: bool = false
     target: bool = false
     /// Hunter started this by itself and the user has seen it before, so success needs no message.
@@ -100,7 +105,7 @@ pub fn Switch.begin(mut w: Switch, exe: str, now: u64) -> str needs { Events, hu
     if !first && !hunter.startup.is_on() { return "" }
     let running = is_running()
     if running && hunter.startup.starts(exe) { return "" }
-    if is_temporary(exe) { return if first { "Extract Hunter from the zip to keep it by the clock and search with Ctrl+Space" } else { "" } }
+    if is_temporary(exe) { return if first { "Extract Hunter from the zip to keep it by the clock and search with ${w.keys}" } else { "" } }
     // Another copy, such as the version before this one, makes way.
     if running { stop() }
     if !hunter.shell.run_hidden(exe, "--sign-in") { return "Couldn't start Hunter in the background" }
@@ -137,10 +142,10 @@ pub fn Switch.check(mut w: Switch, exe: str, now: u64) -> Option<str> needs { Ev
         if !w.on { return .Some("Hunter no longer runs in the background") }
         let kept = hunter.startup.enable(exe)
         hunter.startup.remember_choice()
-        if w.blocked { return .Some("Hunter is by the clock, but another app is using Ctrl+Space") }
+        if w.blocked { return .Some("Hunter is by the clock, but another app is using ${w.keys}") }
         if w.quiet { return .Some("") }
-        return .Some(if kept { "Press Ctrl+Space anywhere. Hunter stays by the clock and starts when you sign in" }
-            else { "Press Ctrl+Space anywhere. Hunter couldn't set itself to start when you sign in" })
+        return .Some(if kept { "Press ${w.keys} anywhere. Hunter stays by the clock and starts when you sign in" }
+            else { "Press ${w.keys} anywhere. Hunter couldn't set itself to start when you sign in" })
     }
     if w.pending && waited > PATIENCE_NS {
         w.pending = false
@@ -149,9 +154,7 @@ pub fn Switch.check(mut w: Switch, exe: str, now: u64) -> Option<str> needs { Ev
     if was_on != w.on || was_blocked != w.blocked { .Some("") } else { .None }
 }
 
-pub fn Switch.label(w: Switch) -> str {
-    if w.pending { "Quick search: ..." } else if w.blocked { "Ctrl+Space is taken" } else if w.on { "Quick search: on" } else { "Quick search: off" }
-}
+pub fn Switch.is_blocked(w: Switch) -> bool { w.blocked && !w.pending }
 
 test "only copies in the temporary folder are refused" {
     assert is_temporary("C:\\Users\\Me\\AppData\\Local\\Temp\\hunter.zip\\hunter.exe")

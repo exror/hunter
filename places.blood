@@ -1,14 +1,27 @@
 namespace hunter.places
 
-/// Well-known folders and the short names shown for them. Only for display: never open or search a shortened path.
-pub struct Places { items: Vec<(str, str)> = [] }
+/// Folders and the short names shown for them. Only for display: never open or search a shortened path.
+pub struct Places {
+    items: Vec<(str, str)> = []
+    /// Show paths as they are, however long.
+    full: bool = false
+}
 
-/// Register a folder. More specific folders must be added first.
+/// Register a folder. Of two that fit, the first wins.
 fn Places.add(mut p: Places, folder: str, label: str) {
     let lower = std.text.ascii_lower_str(folder)
     while lower.ends_with("\\") { lower = lower[0..lower.len() - 1].clone() }
-    // A bare drive isn't worth a nickname.
-    if lower.len() > 3 { p.items.push((move lower, label.clone())) }
+    if !lower.is_empty() { p.items.push((move lower, label.clone())) }
+}
+
+/// The names to show under these settings. The user's own come first, the most specific folder before the rest.
+pub fn chosen(usual: Places, s: hunter.settings.Settings) -> Places {
+    let p = Places { full: s.full_paths }
+    if s.full_paths { return p }
+    for one in s.names { p.add(one.folder, one.label) }
+    p.items.sort_by({ a, b => hunter.order.by_u64(b.0.len(), a.0.len()) })
+    if s.usual_names { for one in usual.items { p.items.push(one.clone()) } }
+    p
 }
 
 /// This user's folders, read from the environment.
@@ -33,10 +46,11 @@ pub fn Places.short(p: Places, path: str) -> str {
 }
 
 /// Drop middle folders until about `max` characters remain, keeping the first part and as many last folders as fit.
+/// The first part of a network path is its server.
 pub fn fit(path: str, max: u64) -> str {
     if path.len() <= max { return path.clone() }
     let d: [u8] = path
-    let head: u64 = 0
+    let head: u64 = if path.starts_with("\\\\") { 2 } else { 0 }
     while head < d.len && d[head] != 92 { head = head + 1 }
     let at = head + 1
     while at < d.len {
@@ -52,7 +66,6 @@ fn sample() -> Places {
     let p = Places {}
     p.add("C:\\Users\\ann\\AppData\\Local", "LocalAppData")
     p.add("C:\\Users\\ann\\", "~")
-    p.add("D:\\", "never")
     p
 }
 
@@ -70,9 +83,28 @@ test "other people's folders and other drives keep their full path" {
     assert p.short("") == ""
 }
 
+test "the user's own names win over the usual ones, and full paths win over both" {
+    let s = hunter.settings.Settings { names: [
+        hunter.settings.Name { folder: "C:\\my stuff", label: "my stuff" }
+        hunter.settings.Name { folder: "C:\\my stuff\\Tax", label: "Taxes" }
+        hunter.settings.Name { folder: "\\\\nas\\media", label: "Media" }
+        hunter.settings.Name { folder: "D:\\", label: "Games" }
+    ] }
+    let p = chosen(sample(), s)
+    assert p.short("C:\\My Stuff\\photos") == "my stuff\\photos" && p.short("C:\\my stuff\\tax\\2026") == "Taxes\\2026"
+    assert p.short("\\\\NAS\\media\\films") == "Media\\films" && p.short("D:\\Doom") == "Games\\Doom"
+    assert p.short("C:\\Users\\ann\\Downloads") == "~\\Downloads"
+    s.usual_names = false
+    assert chosen(sample(), s).short("C:\\Users\\ann\\Downloads") == "C:\\Users\\ann\\Downloads"
+    s.full_paths = true
+    let whole = chosen(sample(), s)
+    assert whole.full && whole.short("C:\\my stuff\\a") == "C:\\my stuff\\a"
+}
+
 test "long paths lose their middle, not their end" {
     assert fit("~\\a\\b", 40) == "~\\a\\b"
     assert fit("~\\projects\\clients\\north\\2026\\drafts", 24) == "~\\…\\north\\2026\\drafts"
+    assert fit("\\\\nas\\media\\films\\old\\drama", 22) == "\\\\nas\\…\\old\\drama"
     // One folder too long to help: leave it for the cell to clip.
     assert fit("~\\averyveryverylongfoldername", 10) == "~\\averyveryverylongfoldername"
 }

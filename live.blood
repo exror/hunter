@@ -83,11 +83,11 @@ const OVERLAP_NS: i64 = 2000000000
 
 /// Collect new changes and, when `apply` is set, work through the queue for a few milliseconds.
 /// True when the index changed. Anything lost or too much to follow asks for a full rescan instead.
-pub fn Tracker.pump(mut t: Tracker, mut w: watch.Watch, mut ix: hunter.index.Index, mut source: hunter.store.Source, apply: bool) -> bool needs { hunter.scan.Files, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+pub fn Tracker.pump(mut t: Tracker, mut w: watch.Watch, mut ix: hunter.index.Index, mut sources: hunter.store.Sources, apply: bool) -> bool needs { hunter.scan.Files, std.os.Libc, std.sys.Clock, std.sys.Fs } {
     let batch: Vec<watch.Event> = []
     let lost: Vec<watch.Overflow> = []
-    if (try w.next_batch(mut batch, 0)) is .Err(_) { source.rescan_soon() }
-    if w.take_overflow(mut lost) > 0 { source.rescan_soon() }
+    if (try w.next_batch(mut batch, 0)) is .Err(_) { sources.rescan_soon() }
+    if w.take_overflow(mut lost) > 0 { sources.rescan_soon() }
     if !batch.is_empty() {
         let when = std.sys.Clock.wall().ns
         for e in batch {
@@ -100,7 +100,7 @@ pub fn Tracker.pump(mut t: Tracker, mut w: watch.Watch, mut ix: hunter.index.Ind
         t.queue.clear()
         t.log.clear()
         t.at = 0
-        source.rescan_soon()
+        sources.rescan_soon()
     }
     if !apply || t.at == t.queue.len() { return false }
     let start = std.perf.now_ns()
@@ -118,28 +118,34 @@ pub fn Tracker.pump(mut t: Tracker, mut w: watch.Watch, mut ix: hunter.index.Ind
 
 pub fn Tracker.waiting(t: Tracker) -> bool { t.at < t.queue.len() }
 
-/// After loading an index whose scan began at `since`: apply again whatever changed from then on.
-pub fn Tracker.replay(mut t: Tracker, since: i64) {
+/// After one drive was replaced by a scan that began at `since`: apply again whatever changed from then on,
+/// besides what was still waiting. `needed` is when the oldest scan still under way began.
+pub fn Tracker.replay(mut t: Tracker, since: i64, needed: i64) {
     let from = since - OVERLAP_NS
+    let keep_from = std.num.min(since, needed) - OVERLAP_NS
+    // Every waiting change is also in the log, at its end.
+    let done = t.log.len() - std.num.min(t.queue.len() - t.at, t.log.len())
     let kept = Vec<Change>.new()
     t.queue.clear()
     t.at = 0
-    for c in t.log {
-        if c.when >= from {
-            kept.push(Change { path: c.path.clone(), created: c.created, when: c.when })
-            t.queue.push(Change { path: c.path.clone(), created: c.created, when: c.when })
-        }
+    for i in 0..t.log.len() {
+        let c = t.log[i].clone()
+        if c.when >= from || i >= done { t.queue.push(c.clone()) }
+        if c.when >= keep_from || i >= done { kept.push(c) }
     }
-    // Older changes are part of the loaded scan.
     t.log = kept
 }
 
-test "only changes since the scan began are replayed" {
+test "only changes since the scan began are replayed, besides those still waiting" {
     let t = Tracker {}
     for i in 0..5i64 { t.log.push(Change { path: "C:\\$i", created: true, when: i * 10000000000 }) }
-    t.replay(30000000000)
-    assert t.queue.len() == 2 && t.log.len() == 2 && t.waiting()
+    // Another drive's scan began at 10 s and will need the changes from then on.
+    t.replay(30000000000, 10000000000)
+    assert t.queue.len() == 2 && t.log.len() == 4 && t.waiting()
     assert t.queue[0].path == "C:\\3"
+    // Nothing was applied yet, so a later scan of another drive must not drop these two.
+    t.replay(90000000000, 9223372036854775807)
+    assert t.queue.len() == 2 && t.log.len() == 2
 }
 
 /// Watch every folder in a `|` list. One that can't be watched is still covered by the regular rescans.
