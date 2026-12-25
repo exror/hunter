@@ -1,6 +1,6 @@
 namespace hunter
 
-const USAGE: str = "usage:\n  hunter FOLDER QUERY                      print matching paths\n  hunter --window [FOLDER] [QUERY] [THEME] open the search window\n  hunter --background [FOLDER] [THEME]     wait for Ctrl+Space\n  hunter --start-at-sign-in on|off         run in the background after sign-in\n  hunter --read-volume [DRIVE]             time an NTFS read (elevated)\n  hunter --bench                           time a million-entry search\n  hunter --time FOLDER QUERY...            time searches over real files\n  hunter --follow FOLDER                   follow changes for 12 s, then check against a new scan\nTHEME is light, dark, dracula or a theme file.\n"
+const USAGE: str = "usage:\n  hunter FOLDER QUERY                      print matching paths\n  hunter --export FILE FOLDER QUERY        save matches as a CSV file\n  hunter --window [FOLDER] [QUERY] [THEME] open the search window\n  hunter --background [FOLDER] [THEME]     wait for Ctrl+Space\n  hunter --start-at-sign-in on|off         run in the background after sign-in\n  hunter --read-volume [DRIVE]             time an NTFS read (elevated)\n  hunter --bench                           time a million-entry search\n  hunter --time FOLDER QUERY...            time searches over real files\n  hunter --follow FOLDER                   follow changes for 12 s, then check against a new scan\nTHEME is light, dark, dracula or a theme file.\n"
 
 fn complain(text: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_err_bytes(text)
@@ -28,6 +28,48 @@ fn print_matches(root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs,
         },
         std.sys.IoError { .. } => {
             complain("hunter: couldn't read that folder or write the results\n")
+            1
+        },
+    }
+}
+
+/// One CSV line. Windows names can hold commas but never quotes, so quoting the path is always enough.
+fn csv_line(path: str, dir: bool, size: u64, modified: str) -> str {
+    let bytes = if dir { "" } else { "$size" }
+    "\"$path\",$bytes,$modified\r\n"
+}
+
+test "exported lines keep commas inside the path and leave folder sizes blank" {
+    assert csv_line("C:\\a, b.txt", false, 5, "2026-12-25 08:00") == "\"C:\\a, b.txt\",5,2026-12-25 08:00\r\n"
+    assert csv_line("C:\\src", true, 0, "") == "\"C:\\src\",,\r\n"
+}
+
+/// Save every match as CSV. Exit codes: 0 done, 1 unreadable folder or file not written, 2 unfinished query.
+fn export_matches(file: str, root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hunter.scan.Files } {
+    try {
+        let ops = hunter.query.read(query)?
+        if std.sys.Fs.exists(file)? {
+            complain("hunter: that file already exists, so nothing was written\n")
+            return 1
+        }
+        for part in root.split("|") { let _ = std.sys.Fs.list(part)? }
+        let ix = hunter.scan.folder(root)
+        let hits = hunter.catalog.find(ix, ops)
+        let out = std.bytes.Bytes.new()
+        // The mark at the start tells Excel the file is UTF-8.
+        out.push_str("\u{feff}Path,Size,Modified\r\n")
+        for id in hits { out.push_str(csv_line(ix.path(id), ix.is_dir(id), ix.size(id), hunter.order.local_text(ix.modified(id)))) }
+        std.sys.Fs.write_atomic(file, out.view_of())?
+        std.sys.Stdio.write_out("${hits.len()} results saved\n")?
+        if ix.skipped > 0 { complain("hunter: ${ix.gap_text()}, so results may be incomplete\n") }
+        0
+    } catch {
+        hunter.query.Unfinished { .. } => {
+            complain("hunter: that search isn't finished\n")
+            2
+        },
+        std.sys.IoError { .. } => {
+            complain("hunter: couldn't read that folder or write the file\n")
             1
         },
     }
@@ -123,6 +165,19 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         }
         let ix = provide { hunter.scan.Files } { hunter.scan.folder(root) }
         return provide { std.tasks.PoolTasks } { hunter.catalog.time_searches(ix, queries) }
+    }
+    if command == "--export" {
+        let file = std.sys.Env.arg(1) ?? ""
+        let query = std.sys.Env.arg(3) ?? ""
+        if file.is_empty() || query.is_empty() {
+            complain(USAGE)
+            return 2
+        }
+        let .Some(root) = clean_root(std.sys.Env.arg(2) ?? "") else {
+            complain(BAD_ROOT)
+            return 2
+        }
+        return provide { std.tasks.PoolTasks, hunter.scan.Files } { export_matches(file, root, query) }
     }
     if command == "--follow" {
         let root = std.sys.Env.arg(1) ?? "."

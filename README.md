@@ -16,6 +16,7 @@ Download `hunter.exe` from the releases page and run it from a terminal:
 hunter --background                 # wait for Ctrl+Space, searching every built-in drive
 hunter --window                     # open the full search window
 hunter "C:\Program Files" ext:exe   # print matching paths
+hunter --export big.csv "D:" "size:>1gb"   # save matches as a CSV file
 hunter --start-at-sign-in on        # run in the background after sign-in ("off" to stop)
 ```
 
@@ -63,7 +64,7 @@ hunter --window "$HOME" "" themes\ember.theme
 - Files added while Hunter was closed appear once its first background rescan finishes. Later changes show up within seconds.
 - Folders that need administrator rights, such as `C:\Program Files\WindowsApps`, are skipped. Hunter tells you when that happens.
 - Direct NTFS indexing is only a timing command so far, and needs an elevated terminal.
-- No content search, bookmarks or exports.
+- No content search or bookmarks.
 - Accents count: `resume` doesn't find `résumé`.
 - Windows on x64 only. The program isn't signed, so Windows may warn before running it.
 
