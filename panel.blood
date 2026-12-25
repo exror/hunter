@@ -19,11 +19,13 @@ pub enum Msg {
     Pick { row: u64 }
     Open
     Reveal
+    Tick
 }
 
 pub struct State {
     ix: hunter.index.Index
     places: hunter.places.Places = hunter.places.Places {}
+    source: hunter.store.Source = hunter.store.Source {}
     theme: hunter.theme.Theme = hunter.theme.DARK
     visible: bool = false
     /// Set once the panel has had focus, so losing it can hide the panel.
@@ -107,6 +109,22 @@ fn hide(mut s: State) {
     s.focused = false
 }
 
+/// Swap in a newer index, keeping the search and the selected file.
+fn tick(mut s: State) needs { std.sys.Fs, std.tasks.Tasks, hunter.shell.Shell32 } {
+    let newer = s.source.poll()
+    if !(newer is .Some(_)) { return }
+    let kept = if s.selected < s.best.len() { s.ix.path(s.best[s.selected]) } else { "" }
+    match move newer {
+        .Some(ix) => { s.ix = ix },
+        .None => {},
+    }
+    // Every id has changed, so the old results can't stay, even while a search is unfinished.
+    s.best = []
+    s.total = 0
+    search(mut s)
+    s.selected = hunter.window.row_of(s.ix, s.best, kept)
+}
+
 fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.tasks.Tasks, hunter.shell.Shell32 } {
     s.notice = ""
     match move msg {
@@ -128,6 +146,7 @@ fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.tasks
         },
         Msg.Move { by } => { s.selected = hunter.window.step(s.selected, s.best.len(), by) },
         Msg.Pick { row } => { s.selected = row },
+        Msg.Tick => {},
         Msg.Open => act(mut s, false),
         Msg.Reveal => act(mut s, true),
     }
@@ -187,8 +206,8 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 /// Stay in the background and show the panel on Ctrl+Space. Returns 3 when another app owns the shortcut.
-pub fn run(move ix: hunter.index.Index, move places: hunter.places.Places, theme: hunter.theme.Theme) -> u8 needs { ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop } {
-    let s = State { ix, places, theme }
+pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, theme: hunter.theme.Theme) -> u8 needs { std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop } {
+    let s = State { ix, source, places, theme }
     let (screen_w, screen_h) = hunter.shell.screen()
     let origin = ui.app.Point.new((screen_w - WIDTH) / 2.0, screen_h * 0.2)
     let raised = false
@@ -204,9 +223,10 @@ pub fn run(move ix: hunter.index.Index, move places: hunter.places.Places, theme
                 theme: hunter.window.chrome(s.theme)
             })
             sh.on_change({ info => Msg.Focus { on: info.focused } })
+            sh.every("refresh", hunter.window.TICK, Msg.Tick)
         },
         { _id, s, mut v => draw(s, mut v) },
-        { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }
+        { mut s, move msg, mut cmds => if msg is .Tick { tick(mut s) } else { update(mut s, move msg, mut cmds) } }
     ) {
         if !registered && r.is_open(0) {
             // On Windows Blood's `cmd` modifier is the Ctrl key.

@@ -19,7 +19,7 @@ hunter "C:\Program Files" ext:exe   # print matching paths
 hunter --start-at-sign-in on        # run in the background after sign-in ("off" to stop)
 ```
 
-`--background` and `--window` also take a folder to search. The first scan of a large folder can take a while.
+`--background` and `--window` also take a folder to search. The first scan of a large folder can take a while. After that, Hunter opens from a saved index in `%LOCALAPPDATA%\bloodtools\Hunter`, which holds file names, sizes and dates, never file contents.
 
 | Key | Action |
 |---|---|
@@ -53,10 +53,11 @@ hunter --window "$HOME" "" themes\ember.theme
 
 ## What's missing
 
-- The index is built at startup and doesn't notice later changes. Restart Hunter to refresh it.
+- New files can take about 10 minutes to appear. Hunter rescans in the background instead of watching for changes.
+- Folders that need administrator rights, such as `C:\Program Files\WindowsApps`, are skipped. Hunter tells you when that happens.
 - Direct NTFS indexing is only a timing command so far, and needs an elevated terminal.
 - No regular expressions, date filters, content search, bookmarks or exports.
-- Uppercase and lowercase match only for the letters A to Z.
+- Accents count: `resume` doesn't find `résumé`.
 - Windows on x64 only. The program isn't signed, so Windows may warn before running it.
 
 ## Build it

@@ -105,9 +105,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
             complain("hunter: unknown theme or invalid theme file\n")
             return 2
         }
+        let source = hunter.store.follow(root)
         let ix = provide { hunter.scan.Files, hunter.shell.Shell32 } { open_index(root) }
         let places = hunter.places.of_user()
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop } { hunter.window.open(move ix, move places, query, theme) }
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop } { hunter.window.open(move ix, move source, move places, query, theme) }
     }
     if command == "--update-index" {
         let root = std.sys.Env.arg(1) ?? ""
@@ -130,9 +131,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
             complain("hunter: unknown theme or invalid theme file\n")
             return 2
         }
+        let source = hunter.store.follow(root)
         let ix = provide { hunter.scan.Files, hunter.shell.Shell32 } { open_index(root) }
         let places = hunter.places.of_user()
-        let code = provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop } { hunter.panel.run(move ix, move places, theme) }
+        let code = provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop } { hunter.panel.run(move ix, move source, move places, theme) }
         if code == 3 { complain("hunter: another app already uses Ctrl+Space\n") }
         return code
     }

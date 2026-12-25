@@ -14,11 +14,30 @@ pub enum Msg {
     Open
     Reveal
     Sort { by: hunter.order.By }
+    Tick
+}
+
+pub const TICK: std.time.Duration = std.time.Duration { ns: 10000000000 }
+
+/// Row of a file after the index was replaced, since ids change; the first row when it's gone.
+pub fn row_of(ix: hunter.index.Index, hits: Vec<u32>, path: str) -> u64 {
+    let d: [u8] = path
+    let cut = d.len
+    while cut > 0 && d[cut - 1] != 92 { cut = cut - 1 }
+    let last = path[cut..path.len()].clone()
+    let name = hunter.fold.text(last)
+    let want: [u8] = name
+    for row in 0..hits.len() {
+        // Names are cheap to compare; build a path only when the name fits.
+        if ix.folded_name(hits[row]) == want && ix.path(hits[row]) == path { return row }
+    }
+    0
 }
 
 pub struct State {
     ix: hunter.index.Index
     places: hunter.places.Places = hunter.places.Places {}
+    source: hunter.store.Source = hunter.store.Source {}
     query: str = ""
     hits: Vec<u32> = []
     bad_query: bool = false
@@ -60,6 +79,22 @@ fn next_theme(t: hunter.theme.Theme, own: hunter.theme.Theme) -> hunter.theme.Th
     hunter.theme.DARK
 }
 
+/// Swap in a newer index, keeping the search and the selected file.
+fn tick(mut s: State) needs { std.sys.Fs, std.tasks.Tasks, hunter.shell.Shell32 } {
+    let newer = s.source.poll()
+    if !(newer is .Some(_)) { return }
+    let kept = if s.selected < s.hits.len() { s.ix.path(s.hits[s.selected]) } else { "" }
+    match move newer {
+        .Some(ix) => { s.ix = ix },
+        .None => {},
+    }
+    // Every id has changed, so nothing computed from the old index may survive an unfinished search.
+    s.hits = []
+    if s.by != .Found { s.order = hunter.order.all(s.ix, s.by, s.down) }
+    refresh(mut s)
+    s.selected = row_of(s.ix, s.hits, kept)
+}
+
 fn update(mut s: State, move msg: Msg) needs { std.tasks.Tasks, hunter.shell.Shell32 } {
     s.notice = ""
     match move msg {
@@ -87,6 +122,7 @@ fn update(mut s: State, move msg: Msg) needs { std.tasks.Tasks, hunter.shell.She
             s.hits = hunter.order.arrange(s.order, s.hits)
             s.selected = 0
         },
+        Msg.Tick => {},
         Msg.NextTheme => { s.theme = next_theme(s.theme, s.own) },
     }
 }
@@ -201,17 +237,20 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-pub fn open(move ix: hunter.index.Index, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme) -> u8 needs { ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop } {
-    let s = State { ix, places, query: query.clone(), theme, own: theme }
+pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme) -> u8 needs { std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop } {
+    let s = State { ix, source, places, query: query.clone(), theme, own: theme }
     refresh(mut s)
     let has_icon = false
     let r = ui.app.Runner.open<u8, Msg>()
     defer r.close()
     while r.next(
         mut s,
-        { s, mut sh => sh.window_with(0, "Hunter", ui.app.WindowSpec { theme: chrome(s.theme), ..ui.app.WindowSpec.standard(1080.0, 660.0) }) },
+        { s, mut sh =>
+            sh.window_with(0, "Hunter", ui.app.WindowSpec { theme: chrome(s.theme), ..ui.app.WindowSpec.standard(1080.0, 660.0) })
+            sh.every("refresh", TICK, Msg.Tick)
+        },
         { _id, s, mut v => draw(s, mut v) },
-        { mut s, move msg, mut _cmds => update(mut s, move msg) }
+        { mut s, move msg, mut _cmds => if msg is .Tick { tick(mut s) } else { update(mut s, move msg) } }
     ) {
         if !has_icon && r.is_open(0) {
             hunter.shell.set_icon("Hunter")
@@ -235,6 +274,16 @@ test "highlighting finds the first plain word and ignores operators" {
     assert match_in("March Report.txt", "size:>1 *.txt march") == .Some((0, 5))
     assert match_in("March Report.txt", "*.txt") is .None
     assert match_in("\u{e9}t\u{e9} plan.txt", "plan") == .Some((6, 10))
+}
+
+test "the selected file is found again in a new index" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    let a = ix.add("a", root, true)
+    let b = ix.add("b", root, true)
+    let hits: Vec<u32> = [ix.add("Same.txt", a, false), ix.add("Same.txt", b, false)]
+    assert row_of(ix, hits, "C:\\b\\Same.txt") == 1
+    assert row_of(ix, hits, "C:\\c\\Same.txt") == 0
 }
 
 test "selection stays inside the list" {

@@ -91,6 +91,44 @@ pub fn load(path: str, root: str) -> Option<hunter.index.Index> needs { std.sys.
     .Some(ix)
 }
 
+/// A saved index being followed while Hunter runs. Does nothing when `path` is empty.
+pub struct Source {
+    path: str = ""
+    root: str = ""
+    exe: str = ""
+    /// Date of the copy in use.
+    stamp: i64 = 0
+    next_scan_ns: u64 = 0
+}
+
+const RESCAN_NS: u64 = 600000000000
+
+fn stamp_of(path: str) -> i64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return 0
+    st.modified.ns
+}
+
+/// Call before opening the index: a copy that lands in between is then noticed instead of missed.
+pub fn follow(root: str) -> Source needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(path) = path_for(root) else { return Source {} }
+    let stamp = stamp_of(path)
+    Source { path, root: root.clone(), exe: std.sys.Process.self_path() ?? "", stamp, next_scan_ns: std.perf.now_ns() + RESCAN_NS }
+}
+
+/// The newer index, if one has been saved. Also starts the next background rescan when it is due.
+pub fn Source.poll(mut s: Source) -> Option<hunter.index.Index> needs { std.sys.Fs, hunter.shell.Shell32 } {
+    if s.path.is_empty() { return .None }
+    let now = std.perf.now_ns()
+    if now >= s.next_scan_ns && !s.exe.is_empty() {
+        s.next_scan_ns = now + RESCAN_NS
+        let _ = hunter.shell.run_hidden(s.exe, "--update-index ${hunter.shell.quoted(s.root)}")
+    }
+    let stamp = stamp_of(s.path)
+    if stamp == 0 || stamp == s.stamp { return .None }
+    s.stamp = stamp
+    load(s.path, s.root)
+}
+
 /// Replace the saved index in one step, so a crash can't leave half a file.
 pub fn save(path: str, ix: hunter.index.Index) -> bool needs { std.sys.Fs } {
     let d: [u8] = path
