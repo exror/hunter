@@ -43,6 +43,8 @@ pub struct Index {
     skipped: u64 = 0
     /// When the scan began, in nanoseconds since 1970. Changes after this may not be in it.
     scanned_at: i64 = 0
+    /// Where the drive's journal stood then.
+    mark: hunter.journal.Mark = hunter.journal.Mark {}
     /// Entries without a parent: the drives or folders being searched.
     roots: Vec<u32> = []
 }
@@ -139,7 +141,7 @@ pub fn Index.copy_root(ix: Index, root: str, mut out: Index) {
         if accented { accent = accent + 1 }
         let parent = ix.parents[i]
         let to = if parent == NO_PARENT { NO_PARENT } else { ids[parent.to_u64()] }
-        let keep = ix.live[i] && if parent == NO_PARENT { ix.name(i.to_u32()) == root } else { to != NO_PARENT }
+        let keep = ix.live[i] && if parent == NO_PARENT { ix.root_name(i.to_u32()) == root } else { to != NO_PARENT }
         if !keep {
             ids.push(NO_PARENT)
             continue
@@ -277,6 +279,18 @@ pub fn Index.name(ix: Index, id: u32) -> str {
     std.text.from_utf8_lossy(ix.names.view_of()[ix.starts[i]..ix.starts[i + 1]])
 }
 
+/// Whether an entry stands for a file list. It holds the drives in that list, and isn't a file itself.
+pub fn Index.is_list(ix: Index, id: u32) -> bool {
+    let i = id.to_u64()
+    ix.parents[i] == NO_PARENT && ix.starts[i + 1] > ix.starts[i] && ix.names[ix.starts[i]] == 124
+}
+
+/// The drive, folder or file list a root stands for.
+pub fn Index.root_name(ix: Index, id: u32) -> str {
+    let name = ix.name(id)
+    if ix.is_list(id) { name[1..name.len()].clone() } else { name }
+}
+
 /// Path of the containing folder; empty for a root.
 pub fn Index.folder(ix: Index, id: u32) -> str {
     let parent = ix.parents[id.to_u64()]
@@ -294,6 +308,7 @@ pub fn Index.path(ix: Index, id: u32) -> str {
     chain.reverse()
     let out = ""
     for part in chain {
+        if ix.is_list(part) { continue }
         if !out.is_empty() && !out.ends_with("\\") { out.push("\\") }
         out.push(ix.name(part))
     }

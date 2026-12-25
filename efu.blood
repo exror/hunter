@@ -1,0 +1,170 @@
+/// File lists in Everything's EFU format: a table of paths with sizes and dates. A list can be searched like a folder, even
+/// when the drive it describes isn't connected.
+namespace hunter.efu
+
+const HEADER: str = "Filename,Size,Date Modified,Date Created,Attributes"
+const ATTR_DIRECTORY: u64 = 0x10
+/// 1601 to 1970 in 100 ns steps.
+const UNIX_EPOCH: i64 = 116444736000000000
+
+/// The entry a whole list hangs under in an index is called this, then the list's own path. No real path has a `|`.
+pub const MARK: str = "|"
+
+pub fn is_list(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".efu") }
+
+fn ticks(ns: i64) -> str { if ns == 0 { "" } else { "${ns / 100 + UNIX_EPOCH}" } }
+
+fn quoted(text: str) -> str { "\"${text.replace("\"", "\"\"")}\"" }
+
+/// Write entries down as a list.
+pub fn print(ix: hunter.index.Index, ids: Vec<u32>) -> str {
+    let out = "$HEADER\r\n"
+    for id in ids {
+        let f = ix.facts(id)
+        let dir = ix.is_dir(id)
+        let attributes = if dir { f.attributes.to_u64() | ATTR_DIRECTORY } else { f.attributes.to_u64() }
+        out.push("${quoted(ix.path(id))},${if dir { "" } else { "${f.size}" }},${ticks(f.modified)},${ticks(f.created)},$attributes\r\n")
+    }
+    out
+}
+
+/// The cells of the line at `at`, which moves on to the next line. Quoted cells may hold commas and line ends.
+fn cells(d: [u8], mut at: u64) -> Vec<str> {
+    let out = Vec<str>.new()
+    let cell = Vec<u8>.new()
+    let quoted = false
+    while at < d.len {
+        let b = d[at]
+        at = at + 1
+        if quoted {
+            if b != 34 { cell.push(b) } else if at < d.len && d[at] == 34 {
+                cell.push(34)
+                at = at + 1
+            } else { quoted = false }
+        }
+        else if b == 34 { quoted = true }
+        else if b == 44 {
+            out.push(std.text.from_utf8_lossy(cell.view_of()))
+            cell.clear()
+        }
+        else if b == 10 { break }
+        else if b != 13 { cell.push(b) }
+    }
+    out.push(std.text.from_utf8_lossy(cell.view_of()))
+    out
+}
+
+/// A size or attributes as Everything writes them: decimal, or hexadecimal after 0x.
+fn whole(text: str) -> u64 {
+    let t = text.trim()
+    if t.starts_with("0x") || t.starts_with("0X") { return std.num.parse_u64_radix(t[2..t.len()], 16) ?? 0 }
+    std.num.parse_u64(t) ?? 0
+}
+
+/// A date: ticks since 1601, or written out as in 2026-12-24T18:30:00.
+fn date(text: str) -> i64 {
+    let t = text.trim()
+    if t.is_empty() { return 0 }
+    let n = std.num.parse_i64(t) ?? 0
+    if n > UNIX_EPOCH && (n - UNIX_EPOCH) < 92233720368547758 { return (n - UNIX_EPOCH) * 100 }
+    if n != 0 { return 0 }
+    match hunter.when.span(std.text.ascii_lower_str(t), hunter.when.Now {}) { .Some(span) => span.0, .None => 0 }
+}
+
+/// Turn a list into an index with every folder on the way to a file. `None` for something that isn't a list.
+pub fn read(d: [u8], file: str) -> Option<hunter.index.Index> {
+    let at: u64 = if d.len >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { 3 } else { 0 }
+    let columns = Vec<str>.new()
+    for name in cells(d, mut at) { columns.push(std.text.ascii_lower_str(name.trim())) }
+    if !columns.contains("filename") { return .None }
+    let ix = hunter.index.Index.new()
+    let top = ix.add("$MARK$file", hunter.index.NO_PARENT, true)
+    ix.mark_unlisted(top)
+    // Entries by lowercase path. Folders that the list doesn't mention itself are added on the way.
+    let known = Map<str, u32>.new()
+    while at < d.len {
+        let row = cells(d, mut at)
+        let path = ""
+        let facts = hunter.index.Facts {}
+        for i in 0..std.num.min(row.len(), columns.len()) {
+            match columns[i] {
+                "filename" => { path = row[i].replace("/", "\\") },
+                "size" => { facts.size = whole(row[i]) },
+                "date modified" => { facts.modified = date(row[i]) },
+                "date created" => { facts.created = date(row[i]) },
+                "date accessed" => { facts.accessed = date(row[i]) },
+                "attributes" => { facts.attributes = (whole(row[i]) & 0xffff_ffff).to_u32() },
+                _ => {},
+            }
+        }
+        if path.trim().is_empty() || path.contains("|") { continue }
+        let dir = (facts.attributes.to_u64() & ATTR_DIRECTORY) != 0 || path.ends_with("\\")
+        if dir { facts.size = 0 }
+        let id = place(mut ix, mut known, top, path, dir)
+        ix.set_facts(id, facts)
+    }
+    .Some(ix)
+}
+
+/// The entry for a path, with the folders above it.
+fn place(mut ix: hunter.index.Index, mut known: Map<str, u32>, top: u32, path: str, dir: bool) -> u32 {
+    let share = path.starts_with("\\\\")
+    let parts = Vec<str>.new()
+    for part in path.split("\\") { if !part.is_empty() { parts.push(part.clone()) } }
+    // A server and its share count as one name, like a drive.
+    if share && parts.len() >= 2 {
+        let first = "\\\\${parts[0]}\\${parts[1]}"
+        let rest: Vec<str> = [first]
+        for i in 2..parts.len() { rest.push(parts[i].clone()) }
+        parts = rest
+    }
+    let parent = top
+    let here = ""
+    for i in 0..parts.len() {
+        here.push(hunter.fold.text(parts[i]))
+        here.push("\\")
+        let last = i + 1 == parts.len()
+        if known.lookup(here) is .Some(id) {
+            parent = id
+            continue
+        }
+        let id = ix.add(parts[i], parent, dir || !last)
+        // A list says nothing about what else is in these folders.
+        if dir || !last { ix.mark_unlisted(id) }
+        known.insert(here.clone(), id)
+        parent = id
+    }
+    parent
+}
+
+fn paths(ix: hunter.index.Index) -> Vec<str> {
+    let out = Vec<str>.new()
+    for i in 1..ix.len() { out.push(ix.path(i.to_u32())) }
+    out
+}
+
+test "a list survives being written and read, and builds the folders on the way" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("X:\\", hunter.index.NO_PARENT, true)
+    let sub = ix.add("My, \"odd\" folder", root, true)
+    let file = ix.add("a.txt", sub, false)
+    ix.set_facts(file, hunter.index.Facts { size: 12, modified: 946684800000000000, created: 946684801000000000, attributes: 0x20 })
+    let text = print(ix, [file, sub])
+    assert text.contains("\"X:\\My, \"\"odd\"\" folder\\a.txt\",12,125911584000000000,125911584010000000,32\r\n")
+    let .Some(back) = read(text, "D:\\my.efu") else { fail std.NotFound {} }
+    assert paths(back) == ["X:", "X:\\My, \"odd\" folder", "X:\\My, \"odd\" folder\\a.txt"]
+    assert back.facts(3).size == 12 && back.facts(3).modified == 946684800000000000 && back.is_dir(2) && !back.is_dir(3)
+    // Searching it never shows the list itself.
+    provide { std.tasks.PoolTasks } {
+        assert hunter.catalog.find(back, hunter.query.parse("")?) == [1, 2, 3]
+        assert hunter.catalog.find(back, hunter.query.parse("\\my\\")?).is_empty() && hunter.catalog.find(back, hunter.query.parse("folder\\ parents:2")?) == [3]
+    }
+}
+
+test "lists by other programs are read too" {
+    let text = "\u{feff}Size,Filename,Attributes,Date Modified\n5,\\\\nas\\music\\a.mp3,0x20,2026-12-24T18:30:00\n,\"C:\\Folder\\\",,\nx,,\n"
+    let .Some(ix) = read(text, "l.efu") else { fail std.NotFound {} }
+    assert paths(ix) == ["\\\\nas\\music", "\\\\nas\\music\\a.mp3", "C:", "C:\\Folder"]
+    assert ix.facts(2).size == 5 && ix.facts(2).modified > 0 && ix.is_dir(4)
+    assert read("just some text\nno table", "x") is .None && read("", "x") is .None
+}

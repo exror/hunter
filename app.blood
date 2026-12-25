@@ -123,7 +123,7 @@ fn on(mut s: hunter.window.State, move msg: hunter.window.Msg, mut cmds: ui.Cmds
 }
 
 /// Run until the user quits. `claim` makes this the one Hunter that others ask; 0 for a window on its own.
-pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } {
+pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.journal.Volumes, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     s.sources.watch(mut w)
@@ -188,7 +188,7 @@ pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.
         if s.page.browse != .None {
             let into = s.page.browse
             s.page.browse = .None
-            if hunter.page.browse(TITLE) is .Some(folder) { hunter.page.chose(mut s, into, folder) }
+            if hunter.page.browse(TITLE, if into == .List { hunter.page.LIST } else { hunter.page.FOLDER }) is .Some(folder) { hunter.page.chose(mut s, into, folder) }
             r.invalidate_all()
         }
         let errand = std.mem.replace(mut s.errand, hunter.window.Errand.None)
@@ -234,6 +234,12 @@ pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.
         let now = std.perf.now_ns()
         if now - ticked >= CHANGES_NS {
             ticked = now
+            // Whatever changed while Hunter was closed, or went by too fast to be reported.
+            if !s.job.active() && !s.panel.job.active() && s.sources.catch_up(mut s.ix, mut s.recent) {
+                s.stale = true
+                s.panel.stale = true
+            }
+            s.sources.advance(!s.live.waiting())
             if hunter.window.tick(mut s) { r.invalidate_all() }
         }
         // Before the first scan there is nothing to update; the changes are kept and replayed onto it.

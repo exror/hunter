@@ -11,8 +11,8 @@ fn print_matches(root: str, query: str, habits: hunter.query.Habits) -> u8 needs
     try {
         let q = hunter.query.read(query, habits)?
         // The scan skips folders it can't read, so check the starting folder here.
-        for part in root.split("|") { let _ = std.sys.Fs.list(part)? }
-        let ix = hunter.scan.folder(root, hunter.rules.Rules {})
+        for part in root.split("|") { if !hunter.efu.is_list(part) { let _ = std.sys.Fs.list(part)? } }
+        let ix = hunter.store.read(root, hunter.rules.Rules {})
         let out = std.bytes.Bytes.new()
         for id in all_hits(ix, move q) {
             out.push_str(ix.path(id))
@@ -51,18 +51,7 @@ fn all_hits(ix: hunter.index.Index, move q: hunter.query.Query) -> Vec<u32> need
     hits
 }
 
-/// One CSV line. Windows names can hold commas but never quotes, so quoting the path is always enough.
-fn csv_line(path: str, dir: bool, size: u64, modified: str) -> str {
-    let bytes = if dir { "" } else { "$size" }
-    "\"$path\",$bytes,$modified\r\n"
-}
-
-test "exported lines keep commas inside the path and leave folder sizes blank" {
-    assert csv_line("C:\\a, b.txt", false, 5, "2026-12-25 08:00") == "\"C:\\a, b.txt\",5,2026-12-25 08:00\r\n"
-    assert csv_line("C:\\src", true, 0, "") == "\"C:\\src\",,\r\n"
-}
-
-/// Save every match as CSV. Exit codes: 0 done, 1 unreadable folder or file not written, 2 unfinished query.
+/// Save every match in a file. Exit codes: 0 done, 1 unreadable folder or file not written, 2 unfinished query.
 fn export_matches(file: str, root: str, query: str, habits: hunter.query.Habits) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hunter.scan.Files, hunter.inside.Reader } {
     try {
         let q = hunter.query.read(query, habits)?
@@ -70,14 +59,12 @@ fn export_matches(file: str, root: str, query: str, habits: hunter.query.Habits)
             complain("hunter: that file already exists, so nothing was written\n")
             return 1
         }
-        for part in root.split("|") { let _ = std.sys.Fs.list(part)? }
-        let ix = hunter.scan.folder(root, hunter.rules.Rules {})
+        for part in root.split("|") { if !hunter.efu.is_list(part) { let _ = std.sys.Fs.list(part)? } }
+        let ix = hunter.store.read(root, hunter.rules.Rules {})
         let hits = all_hits(ix, move q)
-        let out = std.bytes.Bytes.new()
-        // The mark at the start tells Excel the file is UTF-8.
-        out.push_str("\u{feff}Path,Size,Modified\r\n")
-        for id in hits { out.push_str(csv_line(ix.path(id), ix.is_dir(id), ix.size(id), hunter.order.local_text(ix.modified(id)))) }
-        std.sys.Fs.write_atomic(file, out.view_of())?
+        let text = hunter.export.text(ix, hits, file)
+        let bytes: [u8] = text
+        std.sys.Fs.write_atomic(file, bytes)?
         std.sys.Stdio.write_out("${hits.len()} results saved\n")?
         if ix.skipped > 0 { complain("hunter: ${ix.gap_text()}, so results may be incomplete\n") }
         0
@@ -132,24 +119,27 @@ test "drives work with or without a backslash and broken names are refused" {
 }
 
 /// Rescan a drive or folder and replace its saved index.
-fn update_index(root: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Files } {
+fn update_index(root: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Files, hunter.journal.Volumes } {
     let .Some(path) = hunter.store.path_for(root) else { return 2 }
     let mark = hunter.store.missing_mark(path)
     // An unreadable folder, such as an unplugged drive or a server that is off, must not wipe a good index.
-    if (try std.sys.Fs.list(root)) is .Err(_) {
+    if !hunter.store.is_there(root) {
         hunter.store.leave_mark(mark)
         return 1
     }
     let prefs = hunter.settings.open([], [])
-    let ok = hunter.store.save(path, scan_now(root, hunter.rules.of(prefs.now.left_out)))
+    let ok = hunter.store.save(path, scan_now(root, hunter.rules.of(prefs.now.left())))
     let _ = try std.sys.Fs.remove(mark)
     if ok { hunter.store.clean_up() }
     if ok { 0 } else { 1 }
 }
 
-fn scan_now(root: str, rules: hunter.rules.Rules) -> hunter.index.Index needs { std.sys.Clock, hunter.scan.Files } {
+fn scan_now(root: str, rules: hunter.rules.Rules) -> hunter.index.Index needs { std.sys.Clock, std.sys.Fs, hunter.scan.Files, hunter.journal.Volumes } {
     let began = std.sys.Clock.wall().ns
-    let ix = hunter.scan.folder(root, rules)
+    // The journal's place is taken first too: whatever changes during the scan is then looked at again.
+    let mark = match hunter.journal.standing(root) { .Some(now) => now.mark(), .None => hunter.journal.Mark {} }
+    let ix = hunter.store.read(root, rules)
+    ix.mark = mark
     ix.scanned_at = began
     ix
 }
@@ -193,7 +183,7 @@ struct Launch {
 }
 
 /// Open Hunter's windows. Exit codes: 0 done, 2 bad folder or theme, 4 couldn't watch for changes.
-fn show(how: Launch) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } {
+fn show(how: Launch) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.journal.Volumes, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } {
     let .Some(prefs) = settings_for(how.folder) else {
         complain(BAD_ROOT)
         return 2
@@ -234,7 +224,7 @@ fn show(how: Launch) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.s
             hunter.startup.remember_choice()
         }
     }
-    let sources = hunter.store.follow(prefs.roots(), prefs.now.left_out, exe)
+    let sources = hunter.store.follow(prefs.roots(), prefs.now.left(), exe)
     let ix = sources.open()
     let s = hunter.window.State { ix, sources, usual: hunter.places.of_user(), prefs, theme, fixed_theme: !how.theme.is_empty(), query: how.query.clone(), searches: hunter.searches.load(hunter.searches.path()), recent: hunter.recent.load(hunter.recent.path()), shown: how.window, quick, greet, notice }
     s.page.base = theme
@@ -260,7 +250,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             queries.push(query.clone())
             at = at + 1
         }
-        let ix = provide { hunter.scan.Files } { hunter.scan.folder(root, hunter.rules.Rules {}) }
+        let ix = provide { hunter.scan.Files } { hunter.store.read(root, hunter.rules.Rules {}) }
         return provide { std.tasks.PoolTasks } { hunter.catalog.time_searches(ix, queries) }
     }
     if command == "--export" {
@@ -280,6 +270,11 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         let root = std.sys.Env.arg(1) ?? "."
         return provide { hunter.scan.Files, std.os.Libc } { hunter.live.follow(root, 12) }
     }
+    if command == "--check-journal" {
+        let root = std.sys.Env.arg(1) ?? "."
+        let seconds = std.num.parse_u64(std.sys.Env.arg(2) ?? "10") ?? 10
+        return provide { hunter.scan.Files, hunter.journal.Volumes } { hunter.live.check_journal(root, seconds) }
+    }
     if command == "--read-volume" {
         let drive = std.sys.Env.arg(1) ?? "C"
         return provide { hunter.volume.Win32 } { hunter.volume.report(drive) }
@@ -291,7 +286,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             // Started by Windows at sign-in: nobody needs the console window.
             Launch { folder: std.sys.Env.arg(1) ?? "", theme: std.sys.Env.arg(2) ?? "", stay: true, console: command != "--sign-in" }
         }
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } { show(how) }
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.journal.Volumes, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } { show(how) }
     }
     if command == "--update-index" {
         let root = std.sys.Env.arg(1) ?? ""
@@ -300,7 +295,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         provide { hunter.startup.Priority } { hunter.startup.yield_to_others() }
         let full = provide { hunter.scan.Rights } { hunter.scan.read_protected() }
         if !full { complain("hunter: no administrator rights, so protected folders will be skipped\n") }
-        return provide { hunter.scan.Files } { update_index(root) }
+        return provide { hunter.scan.Files, hunter.journal.Volumes } { update_index(root) }
     }
     if command == "--start-at-sign-in" {
         let choice = std.sys.Env.arg(1) ?? ""

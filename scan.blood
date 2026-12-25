@@ -184,6 +184,22 @@ pub fn look(path: str) -> Look needs { Files } {
     .There { found: found_in(data) }
 }
 
+/// Everything directly in a folder. `None` when it couldn't be read to the end.
+pub fn list(path: str) -> Option<Vec<Found>> needs { Files } {
+    let pattern = LongText { units: [0; 32768] }
+    if !set_pattern(mut pattern, path) { return .None }
+    let data = blank()
+    let out = Vec<Found>.new()
+    let handle = Files.find_first(pattern, INFO_BASIC, mut data, 0, 0, LARGE_FETCH)
+    if handle == INVALID_HANDLE { return if Files.last_error() == FILE_NOT_FOUND { .Some(out) } else { .None } }
+    defer Files.find_close(handle)
+    loop {
+        let found = found_in(data)
+        if found.name != "." && found.name != ".." { out.push(found) }
+        if Files.find_next(handle, mut data) == 0 { return if Files.last_error() == NO_MORE_FILES { .Some(out) } else { .None } }
+    }
+}
+
 /// Index one folder tree, or several separated by `|`, which no Windows path can contain.
 /// Folders that can't be read are listed, stay empty and are counted in `skipped`. Those `rules` leave out aren't listed.
 pub fn folder(root: str, rules: hunter.rules.Rules) -> hunter.index.Index needs { Files } {
@@ -257,7 +273,7 @@ pub fn fill(mut ix: hunter.index.Index, top: u32, rules: hunter.rules.Rules) nee
             if !dots {
                 let is_dir = (data.attributes & ATTR_DIRECTORY) != 0
                 let name = std.utf16.utf16_to_utf8_lossy(data.name[0..len])
-                if picky && is_dir && rules.leaves_out(ix, dir, hunter.fold.text(name)) {
+                if picky && rules.leaves_out(ix, dir, hunter.fold.text(name), is_dir, data.attributes) {
                     ix.mark_unlisted(dir)
                 } else {
                     let id = ix.add(name, dir, is_dir)

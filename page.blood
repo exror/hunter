@@ -2,14 +2,19 @@
 namespace hunter.page
 
 pub extern service Picker {
-    fn pick(owner: u64, mut out: hunter.shell.WideText, room: u32) -> u32 = "hunter_pick_folder";
+    fn pick(owner: u64, what: u32, mut out: hunter.shell.WideText, room: u32) -> u32 = "hunter_pick";
 }
 
-/// Let the user choose a folder in Windows' own dialog. `None` when they cancelled.
-pub fn browse(title: str) -> Option<str> needs { Picker, hunter.shell.Desktop } {
+/// What to choose in a dialog. The same numbers as in native/pick.c.
+pub const FOLDER: u32 = 0
+pub const LIST: u32 = 1
+pub const SAVE: u32 = 2
+
+/// Let the user choose a folder or file in Windows' own dialog. `None` when they cancelled.
+pub fn browse(title: str, what: u32) -> Option<str> needs { Picker, hunter.shell.Desktop } {
     let .Some(owner) = hunter.shell.own_window(title) else { return .None }
     let .Some(out) = hunter.shell.wide("") else { return .None }
-    if Picker.pick(owner, mut out, out.units.len.to_u32()) == 0 { return .None }
+    if Picker.pick(owner, what, mut out, out.units.len.to_u32()) == 0 { return .None }
     let len: u64 = 0
     while len < out.units.len && out.units[len] != 0 { len = len + 1 }
     .Some(std.utf16.utf16_to_utf8_lossy(out.units[0..len]))
@@ -17,7 +22,7 @@ pub fn browse(title: str) -> Option<str> needs { Picker, hunter.shell.Desktop } 
 
 /// Which box on the page a chosen folder goes in.
 @derive(Copy, Eq)
-pub enum Box { None, Search, LeaveOut, Name }
+pub enum Box { None, Search, List, LeaveOut, Name }
 
 /// What a choice changed besides the page itself.
 @derive(Copy, Eq)
@@ -48,6 +53,12 @@ pub enum Act {
     /// Leave out one of the usual folders.
     OutUsual { at: u64 }
     DropOut { at: u64 }
+    /// Which files to leave out or to keep to, as typed; then use them.
+    Files { text: str }
+    Only { text: str }
+    KeepFiles
+    SkipHidden
+    SkipSystem
     NameFolder { text: str }
     NameLabel { text: str }
     AddName
@@ -87,6 +98,8 @@ pub struct Page {
     title: str = ""
     folder: str = ""
     out: str = ""
+    files: str = ""
+    only: str = ""
     name_folder: str = ""
     name_label: str = ""
     word_name: str = ""
@@ -126,7 +139,7 @@ fn keep(mut s: hunter.window.State) needs { std.sys.Fs } {
 pub fn chose(mut s: hunter.window.State, into: Box, folder: str) {
     match into {
         .None => {},
-        .Search => { s.page.folder = folder.clone() },
+        .Search | .List => { s.page.folder = folder.clone() },
         .LeaveOut => { s.page.out = folder.clone() },
         .Name => { s.page.name_folder = folder.clone() },
     }
@@ -152,6 +165,8 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> Change needs
             if s.page.open {
                 s.page.saved = hunter.theme.saved(s.prefs.themes())
                 s.page.starts = hunter.startup.is_on()
+                s.page.files = std.text.join(s.prefs.now.left_files, "; ")
+                s.page.only = std.text.join(s.prefs.now.only_files, "; ")
                 // Edits that weren't saved are still there after a look at the results.
                 if s.theme == s.page.base { settle(mut s) }
             } else if s.theme != s.page.base {
@@ -246,6 +261,36 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> Change needs
         Act.DropOut { at } => {
             let _ = try s.prefs.now.left_out.remove(at)
             s.notice = "Its files show up again as soon as Hunter has read your drives once more"
+            keep(mut s)
+            return .LeftOut
+        },
+        Act.Files { text } => { s.page.files = text },
+        Act.Only { text } => { s.page.only = text },
+        Act.KeepFiles => {
+            try {
+                let files = hunter.settings.patterns(s.page.files)?
+                let only = hunter.settings.patterns(s.page.only)?
+                s.prefs.now.left_files = files
+                s.prefs.now.only_files = only
+            } catch {
+                hunter.settings.Refused { why } => {
+                    s.notice = why
+                    return .Nothing
+                },
+            }
+            s.page.files = std.text.join(s.prefs.now.left_files, "; ")
+            s.page.only = std.text.join(s.prefs.now.only_files, "; ")
+            s.notice = "Done. Files that come back show up as soon as Hunter has read your drives once more"
+            keep(mut s)
+            return .LeftOut
+        },
+        Act.SkipHidden => {
+            s.prefs.now.skip_hidden = !s.prefs.now.skip_hidden
+            keep(mut s)
+            return .LeftOut
+        },
+        Act.SkipSystem => {
+            s.prefs.now.skip_system = !s.prefs.now.skip_system
             keep(mut s)
             return .LeftOut
         },
@@ -572,15 +617,16 @@ fn draw_folders(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look:
         listed(mut v, look, "f$at", folder, if s.prefs.only.is_empty() { state_of(s, folder) } else { "" }, Act.DropFolder { at })
     }
     v.row("add", ui.Box { gap: GAP, align: .Center }) { mut v =>
-        v.field("folder", "Another folder or network share, such as \\\\server\\share", s.page.folder, ui.FieldSpec { style: look.box(s.page.folder) }, { move text => say(Act.Folder { text }) })
+        v.field("folder", "Another folder, a network share such as \\\\server\\share, or a file list (.efu)", s.page.folder, ui.FieldSpec { style: look.box(s.page.folder) }, { move text => say(Act.Folder { text }) })
         v.on_key(.Enter, ui.Mods {}, say(Act.AddFolder))
         v.button_styled("browse", "Browse...", look.button, say(Act.Browse { into: .Search }))
+        v.button_styled("list", "File list...", look.button, say(Act.Browse { into: .List }))
         v.button_styled("add", "Add", look.button, say(Act.AddFolder))
     }
 }
 
 fn draw_left_out(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: Look) {
-    v.text("note", "Everything in them stays out of searches too. A name counts wherever a folder is called that; * stands for any text.", look.quiet)
+    v.text("note", "Folders are left out with everything in them. A name counts wherever a folder is called that; * stands for any text.", look.quiet)
     for at in 0..s.prefs.now.left_out.len() {
         let one = s.prefs.now.left_out[at].clone()
         listed(mut v, look, "o$at", one, if one.contains("\\") { "Only this folder" } else { "Every folder with this name" }, Act.DropOut { at })
@@ -596,6 +642,19 @@ fn draw_left_out(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look
         for at in 0..USUAL.len {
             if !hunter.settings.holds(s.prefs.now.left_out, USUAL[at]) { v.button_styled("u$at", USUAL[at], look.button, say(Act.OutUsual { at })) }
         }
+    }
+    v.row("files", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        v.field("files", "Files to leave out, such as *.tmp; thumbs.db", s.page.files, ui.FieldSpec { style: look.box(s.page.files) }, { move text => say(Act.Files { text }) })
+        v.on_key(.Enter, ui.Mods {}, say(Act.KeepFiles))
+        v.field("only", "Search only these files, such as *.jpg; *.png", s.page.only, ui.FieldSpec { style: look.box(s.page.only) }, { move text => say(Act.Only { text }) })
+        v.on_key(.Enter, ui.Mods {}, say(Act.KeepFiles))
+        let edited = s.page.files != std.text.join(s.prefs.now.left_files, "; ") || s.page.only != std.text.join(s.prefs.now.only_files, "; ")
+        v.button_styled("keep", "Apply", if edited { look.lit } else { look.button }, say(Act.KeepFiles))
+    }
+    v.row("kinds", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        v.text("label", "Also leave out", look.quiet)
+        v.button_styled("hidden", "Hidden items", if s.prefs.now.skip_hidden { look.lit } else { look.button }, say(Act.SkipHidden))
+        v.button_styled("system", "System items", if s.prefs.now.skip_system { look.lit } else { look.button }, say(Act.SkipSystem))
     }
 }
 
@@ -689,7 +748,7 @@ pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
                 draw_folders(s, mut v, look)
             }
             v.col("out", ui.Box { gap: 12.0 }) { mut v =>
-                v.text("title", "Folders to leave out", look.title)
+                v.text("title", "What to leave out", look.title)
                 draw_left_out(s, mut v, look)
             }
             v.col("searching", ui.Box { gap: 12.0 }) { mut v =>

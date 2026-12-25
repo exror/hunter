@@ -1,0 +1,44 @@
+/// Results as a file: a table for Excel, a file list for Hunter or Everything, or just the paths.
+namespace hunter.export
+
+/// One CSV line. Windows names can hold commas but never quotes, so quoting the path is always enough.
+fn csv_line(path: str, dir: bool, size: u64, modified: str) -> str {
+    let bytes = if dir { "" } else { "$size" }
+    "\"$path\",$bytes,$modified\r\n"
+}
+
+/// What to write to a file with this name; its ending says in which form.
+pub fn text(ix: hunter.index.Index, ids: Vec<u32>, file: str) -> str needs { std.sys.Clock } {
+    let low = std.text.ascii_lower_str(file)
+    if low.ends_with(".efu") { return hunter.efu.print(ix, ids) }
+    if low.ends_with(".txt") {
+        let out = "\u{feff}"
+        for id in ids { out.push("${ix.path(id)}\r\n") }
+        return out
+    }
+    // The mark at the start tells Excel the file is UTF-8.
+    let out = "\u{feff}Path,Size,Modified\r\n"
+    for id in ids { out.push(csv_line(ix.path(id), ix.is_dir(id), ix.size(id), hunter.order.local_text(ix.modified(id)))) }
+    out
+}
+
+/// Write results down. False when the file couldn't be written.
+pub fn save(ix: hunter.index.Index, ids: Vec<u32>, file: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let all = text(ix, ids, file)
+    let bytes: [u8] = all
+    (try std.sys.Fs.write_atomic(file, bytes)) is .Ok(_)
+}
+
+test "exported lines keep commas inside the path and leave folder sizes blank" {
+    assert csv_line("C:\\a, b.txt", false, 5, "2026-12-25 08:00") == "\"C:\\a, b.txt\",5,2026-12-25 08:00\r\n"
+    assert csv_line("C:\\src", true, 0, "") == "\"C:\\src\",,\r\n"
+}
+
+test "the file's ending decides what is written" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:\\", hunter.index.NO_PARENT, true)
+    let id = ix.add("a.txt", root, false)
+    provide { std.sys.Clock.Fixed } {
+        assert text(ix, [id], "x.TXT") == "\u{feff}C:\\a.txt\r\n" && text(ix, [id], "x.efu").starts_with("Filename,") && text(ix, [id], "x").contains("Path,Size")
+    }
+}

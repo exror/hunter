@@ -1,0 +1,175 @@
+/// The list of changes Windows keeps for every NTFS and ReFS drive. Without administrator rights it doesn't tell the names of
+/// what changed, only the folder each change happened in. That is enough: Hunter lists those folders again.
+namespace hunter.journal
+
+const INVALID_HANDLE: u64 = 0xffff_ffff_ffff_ffff
+const READ_ATTRIBUTES: u32 = 0x80
+const SHARE_ALL: u32 = 7
+const OPEN_EXISTING: u32 = 3
+const BACKUP_SEMANTICS: u32 = 0x0200_0000
+const QUERY: u32 = 0x900f4
+const READ_UNPRIVILEGED: u32 = 0x903ab
+const ROOM: u64 = 1048576
+/// More folders than this take longer to list than reading the whole drive anew.
+const MOST_FOLDERS: u64 = 20000
+/// Fixed part of a record, before the name. Drives with 128-bit file numbers use the longer one.
+const SHORT: u64 = 60
+const LONG: u64 = 76
+
+/// A place in a drive's journal. Zero when there is none.
+@derive(Copy, Eq)
+pub struct Mark { id: u64 = 0, next: i64 = 0 }
+
+/// FILE_ID_DESCRIPTOR.
+@repr(C)
+pub struct FileId { size: u32, kind: u32, low: u64, high: u64 }
+
+pub extern service Volumes {
+    fn open(path: hunter.scan.LongText, access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn control(handle: u64, code: u32, input: [u8], mut output: [u8], mut returned: u32, overlapped: u64) -> i32 = "DeviceIoControl";
+    fn open_by_id(volume: u64, id: FileId, access: u32, share: u32, security: u64, flags: u32) -> u64 = "OpenFileById";
+    fn path_of(handle: u64, mut out: hunter.scan.LongText, room: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW";
+    fn close(handle: u64) -> i32 = "CloseHandle";
+}
+
+/// Where a journal stands, and how much it keeps before it forgets the oldest changes.
+@derive(Copy)
+pub struct Standing { id: u64, first: i64, next: i64, size: u64 }
+
+fn number(d: [u8], at: u64, bytes: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..bytes { out = out | (d[at + i].to_u64() << (8 * i)) }
+    out
+}
+
+/// A number of up to eight bytes, padded with zeros after that.
+fn put(mut b: Vec<u8>, v: u64, bytes: u64) { for i in 0..bytes { b.push(if i < 8 { ((v >> (i * 8)) & 0xff).to_u8() } else { 0 }) } }
+
+fn open_folder(root: str) -> u64 needs { Volumes } {
+    let path = hunter.scan.no_path()
+    if !hunter.scan.set_exact(mut path, root) { return INVALID_HANDLE }
+    Volumes.open(path, READ_ATTRIBUTES, SHARE_ALL, 0, OPEN_EXISTING, BACKUP_SEMANTICS, 0)
+}
+
+fn standing_of(handle: u64) -> Option<Standing> needs { Volumes } {
+    let reply = Vec.zeroed_u8(80)
+    let got: u32 = 0
+    if Volumes.control(handle, QUERY, [], mut reply.view_of_mut(), mut got, 0) == 0 || got < 56 { return .None }
+    let d = reply.view_of()
+    .Some(Standing { id: number(d, 0, 8), first: number(d, 8, 8).to_i64(), next: number(d, 16, 8).to_i64(), size: number(d, 40, 8) })
+}
+
+/// Where the journal of the drive that holds `root` stands. `None` for network, USB and other drives without one.
+pub fn standing(root: str) -> Option<Standing> needs { Volumes } {
+    let handle = open_folder(root)
+    if handle == INVALID_HANDLE { return .None }
+    defer Volumes.close(handle)
+    standing_of(handle)
+}
+
+pub fn Standing.mark(s: Standing) -> Mark { Mark { id: s.id, next: s.next } }
+
+/// Whether the journal still has everything since `mark`.
+pub fn Standing.reaches(s: Standing, mark: Mark) -> bool { mark.id != 0 && mark.id == s.id && mark.next >= s.first && mark.next <= s.next }
+
+/// Folders in which something changed, with when that was last, and where the journal stood then.
+pub struct Touched { folders: Vec<(str, i64)>, mark: Mark }
+
+/// Collect the folder and time of every change in one reply. Returns where to go on.
+fn decode(d: [u8], mut folders: Map<(u64, u64), i64>) -> i64 {
+    let at: u64 = 8
+    while at + SHORT <= d.len {
+        let size = number(d, at, 4)
+        let version = number(d, at + 4, 2)
+        let long = version == 3
+        if size < SHORT || at + size > d.len || (long && size < LONG) || (version != 2 && !long) { break }
+        let parent = if long { (number(d, at + 24, 8), number(d, at + 32, 8)) } else { (number(d, at + 16, 8), 0u64) }
+        let ticks = number(d, at + if long { 48 } else { 32 }, 8)
+        folders.insert(parent, hunter.scan.unix_ns((ticks & 0xffff_ffff).to_u32(), (ticks >> 32).to_u32()))
+        at = at + size
+    }
+    number(d, 0, 8).to_i64()
+}
+
+/// Everything that changed on the drive that holds `root` since `from`. `None` when the journal doesn't reach back that far,
+/// or so much changed that reading the drive anew is quicker.
+pub fn since(root: str, from: Mark) -> Option<Touched> needs { Volumes } {
+    let handle = open_folder(root)
+    if handle == INVALID_HANDLE { return .None }
+    defer Volumes.close(handle)
+    let .Some(now) = standing_of(handle) else { return .None }
+    if !now.reaches(from) { return .None }
+    let ids = Map<(u64, u64), i64>.new()
+    let at = from.next
+    let reply = Vec.zeroed_u8(ROOM)
+    while at < now.next {
+        // READ_USN_JOURNAL_DATA_V1: from where, which reasons, only closed files, waiting, the journal, record versions.
+        let request = Vec<u8>.new()
+        put(mut request, at.to_u64(), 8)
+        put(mut request, 0xffff_ffff, 4)
+        put(mut request, 0, 20)
+        put(mut request, from.id, 8)
+        put(mut request, 2, 2)
+        put(mut request, 3, 2)
+        // The structure ends on a multiple of eight.
+        put(mut request, 0, 4)
+        let got: u32 = 0
+        if Volumes.control(handle, READ_UNPRIVILEGED, request.view_of(), mut reply.view_of_mut(), mut got, 0) == 0 || got < 8 { return .None }
+        let next = decode(reply.view_of()[0..got.to_u64()], mut ids)
+        if next <= at { break }
+        at = next
+    }
+    if ids.len() > MOST_FOLDERS { return .None }
+    let out = Touched { folders: [], mark: Mark { id: from.id, next: now.next } }
+    let name = hunter.scan.no_path()
+    for id in ids.keys_view() {
+        let when = ids.lookup(id) ?? 0
+        // A folder that is gone can't be opened; whatever held it changed too.
+        let folder = Volumes.open_by_id(handle, FileId { size: 24, kind: if id.1 == 0 { 0 } else { 2 }, low: id.0, high: id.1 }, READ_ATTRIBUTES, SHARE_ALL, 0, BACKUP_SEMANTICS)
+        if folder == INVALID_HANDLE { continue }
+        let len = Volumes.path_of(folder, mut name, 32768, 0).to_u64()
+        let _ = Volumes.close(folder)
+        if len <= 4 || len >= 32768 { continue }
+        // Without the "\\?\" in front.
+        out.folders.push((std.utf16.utf16_to_utf8_lossy(name.units[4..len]), when))
+    }
+    .Some(out)
+}
+
+fn put_record(mut b: Vec<u8>, version: u64, parent: u64, high: u64, ticks: u64) {
+    let long = version == 3
+    let fixed = if long { LONG } else { SHORT }
+    let size = (fixed + 7) / 8 * 8
+    put(mut b, size, 4)
+    put(mut b, version, 2)
+    put(mut b, 0, 2)
+    put(mut b, 11, if long { 16 } else { 8 })
+    put(mut b, parent, 8)
+    if long { put(mut b, high, 8) }
+    put(mut b, 0, 8)
+    put(mut b, ticks, 8)
+    put(mut b, 0, size - if long { 56 } else { 40 })
+}
+
+test "both kinds of record give their folder and time" {
+    // 2000-01-01 00:00 UTC.
+    let ticks: u64 = 125911584000000000
+    let b = Vec<u8>.new()
+    put(mut b, 777, 8)
+    put_record(mut b, 2, 5, 0, ticks)
+    put_record(mut b, 3, 6, 9, ticks + 10000000)
+    put_record(mut b, 2, 5, 0, ticks + 20000000)
+    let ids = Map<(u64, u64), i64>.new()
+    assert decode(b.view_of(), mut ids) == 777 && ids.len() == 2
+    assert ids.lookup((5, 0)) == .Some(946684802000000000) && ids.lookup((6, 9)) == .Some(946684801000000000)
+    // Half a record at the end is ignored.
+    b.truncate(b.len() - 30)
+    let fewer = Map<(u64, u64), i64>.new()
+    assert decode(b.view_of(), mut fewer) == 777 && fewer.lookup((5, 0)) == .Some(946684800000000000)
+}
+
+test "a journal that forgot or was replaced can't be followed" {
+    let s = Standing { id: 9, first: 100, next: 500, size: 1000 }
+    assert s.reaches(Mark { id: 9, next: 100 }) && s.reaches(s.mark())
+    for bad in [Mark { id: 9, next: 99 }, Mark { id: 8, next: 200 }, Mark { id: 9, next: 501 }, Mark {}] { assert !s.reaches(bad) }
+}

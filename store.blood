@@ -1,11 +1,13 @@
 namespace hunter.store
 
-/// "HUNTIDX5", read as a little-endian number. Change the last digit when the layout changes.
-const MAGIC: u64 = 0x3558_4449_544e_5548
-/// The layout before that, from 0.0.12 on, which lacks the last three facts. It is still read, so an update doesn't
-/// have to wait for a scan; the first rescan replaces it.
+/// "HUNTIDX6", read as a little-endian number. Change the last digit when the layout changes.
+const MAGIC: u64 = 0x3658_4449_544e_5548
+/// Earlier layouts are still read, so an update doesn't have to wait for a scan; the first rescan replaces them.
+/// 5, from 0.0.16, lacks the journal's place. 4, from 0.0.12 on, also lacks the last three facts.
+const MAGIC_5: u64 = 0x3558_4449_544e_5548
 const OLD_MAGIC: u64 = 0x3458_4449_544e_5548
-const HEADER: u64 = 40
+const HEADER: u64 = 56
+const OLD_HEADER: u64 = 40
 /// Name length, parent, size, modified time and flags for one entry; then its other two times and its attributes.
 const OLD_PER_ENTRY: u64 = 25
 const PER_ENTRY: u64 = 45
@@ -21,7 +23,8 @@ fn u32_at(d: [u8], at: u64) -> u32 {
 
 fn u64_at(d: [u8], at: u64) -> u64 { u32_at(d, at).to_u64() | (u32_at(d, at + 4).to_u64() << 32) }
 
-/// Layout: magic, entry count, name bytes, unreadable folders, scan start, then one fixed-size record per entry, then all names.
+/// Layout: magic, entry count, name bytes, unreadable folders, scan start, journal and place in it, then one fixed-size record
+/// per entry, then all names.
 pub fn encode(ix: hunter.index.Index) -> std.bytes.Bytes {
     let count = ix.len()
     let out = std.bytes.Bytes.with_capacity(HEADER + count * PER_ENTRY + ix.names.len())
@@ -30,6 +33,8 @@ pub fn encode(ix: hunter.index.Index) -> std.bytes.Bytes {
     out.push_u64_le(ix.names.len())
     out.push_u64_le(ix.skipped)
     out.push_u64_le(ix.scanned_at.to_u64())
+    out.push_u64_le(ix.mark.id)
+    out.push_u64_le(ix.mark.next.to_u64())
     for i in 0..count {
         out.push_u32_le((ix.starts[i + 1] - ix.starts[i]).to_u32())
         out.push_u32_le(ix.parents[i])
@@ -46,14 +51,18 @@ pub fn encode(ix: hunter.index.Index) -> std.bytes.Bytes {
 
 /// Rebuild an index. Anything inconsistent is refused, so the caller can scan again instead.
 pub fn decode(d: [u8]) -> hunter.index.Index fails { BadIndex } {
-    if d.len < HEADER || (u64_at(d, 0) != MAGIC && u64_at(d, 0) != OLD_MAGIC) { fail BadIndex {} }
-    let old = u64_at(d, 0) == OLD_MAGIC
+    if d.len < OLD_HEADER { fail BadIndex {} }
+    let magic = u64_at(d, 0)
+    if magic != MAGIC && magic != MAGIC_5 && magic != OLD_MAGIC { fail BadIndex {} }
+    let header = if magic == MAGIC { HEADER } else { OLD_HEADER }
+    if d.len < header { fail BadIndex {} }
+    let old = magic == OLD_MAGIC
     let per_entry = if old { OLD_PER_ENTRY } else { PER_ENTRY }
     let count = u64_at(d, 8)
     let name_bytes = u64_at(d, 16)
     // Bound both counts by the file size first, so the sum below can't overflow.
     if count > d.len / per_entry || name_bytes > d.len { fail BadIndex {} }
-    let names_at = HEADER + count * per_entry
+    let names_at = header + count * per_entry
     if names_at + name_bytes != d.len { fail BadIndex {} }
 
     let ix = hunter.index.Index {
@@ -64,11 +73,12 @@ pub fn decode(d: [u8]) -> hunter.index.Index fails { BadIndex } {
         created: Vec<i64>.with_capacity(count), accessed: Vec<i64>.with_capacity(count), attributes: Vec<u32>.with_capacity(count)
         skipped: u64_at(d, 24)
         scanned_at: u64_at(d, 32).to_i64()
+        mark: if magic == MAGIC { hunter.journal.Mark { id: u64_at(d, 40), next: u64_at(d, 48).to_i64() } } else { hunter.journal.Mark {} }
     }
     let end: u64 = 0
     ix.starts.push(0)
     for i in 0..count {
-        let at = HEADER + i * per_entry
+        let at = header + i * per_entry
         end = end + u32_at(d, at).to_u64()
         let parent = u32_at(d, at + 4)
         // Scans list a folder before its contents, so a later parent means damage and could loop.
@@ -120,7 +130,7 @@ pub fn load(path: str, root: str) -> Option<hunter.index.Index> needs { std.sys.
     let made_for = ""
     for id in ix.roots {
         if !made_for.is_empty() { made_for.push("|") }
-        made_for.push(ix.name(id))
+        made_for.push(ix.root_name(id))
     }
     if made_for.is_empty() || std.text.ascii_lower_str(made_for) != std.text.ascii_lower_str(root) { return .None }
     .Some(ix)
@@ -151,20 +161,35 @@ pub struct Source {
     unwatched: bool = true
     /// Since when it is, as a date.
     watching_since: i64 = 0
+    /// Up to where the drive's journal is known to be taken in, and where it stood at the scan behind the saved index.
+    mark: hunter.journal.Mark = hunter.journal.Mark {}
+    saved_mark: hunter.journal.Mark = hunter.journal.Mark {}
+    /// A later place that will do as `mark` once everything reported before it has been taken in.
+    next_mark: hunter.journal.Mark = hunter.journal.Mark {}
+    /// Changes since `mark` still have to be collected from the journal.
+    behind: bool = false
+    /// The journal works, so there is no need to scan again and again.
+    follows: bool = false
+    /// Something changed on it since the last look at the journal. Drives where nothing happens are left asleep.
+    stirred: bool = false
+    /// Date of a file list, to notice when it is replaced.
+    list_stamp: i64 = 0
 }
 
 /// Everything being searched.
 pub struct Sources {
     items: Vec<Source> = []
     exe: str = ""
-    /// Folders to leave out, as chosen and ready for use.
-    left_out: Vec<str> = []
+    /// What to leave out, as chosen and ready for use.
+    left_out: hunter.rules.Choice = hunter.rules.Choice {}
     rules: hunter.rules.Rules = hunter.rules.Rules {}
     /// When the scan behind the last index from `poll` began.
     arrived: i64 = 0
 }
 
 const RESCAN_NS: u64 = 600000000000
+/// A drive whose journal can be followed is only scanned to keep its saved index fresh.
+const FOLLOWED_RESCAN_NS: u64 = 86400000000000
 /// Network folders are slower to scan, and somebody else's disk.
 const REMOTE_RESCAN_NS: u64 = 1800000000000
 /// Shortest time between two rescans, however often one is asked for.
@@ -172,8 +197,36 @@ const RESCAN_GAP_NS: u64 = 60000000000
 /// How often to see whether a missing drive or server is back.
 const MISSING_NS: u64 = 300000000000
 
+/// Make up for changes that were lost: from the journal, or else with a scan.
 fn Source.rescan_soon(mut s: Source) {
-    s.next_scan_ns = std.num.min(s.next_scan_ns, s.last_scan_ns + RESCAN_GAP_NS)
+    if s.follows { s.behind = true } else { s.next_scan_ns = std.num.min(s.next_scan_ns, s.last_scan_ns + RESCAN_GAP_NS) }
+}
+
+/// Whether a drive or folder can be read, or a file list is there.
+pub fn is_there(root: str) -> bool needs { std.sys.Fs } {
+    if hunter.efu.is_list(root) { std.sys.Fs.exists(root) ?? false } else { (try std.sys.Fs.list(root)) is .Ok(_) }
+}
+
+/// Read drives, folders and file lists, separated by `|`, from disk.
+pub fn read(root: str, rules: hunter.rules.Rules) -> hunter.index.Index needs { std.sys.Fs, hunter.scan.Files } {
+    let ix = hunter.index.Index.new()
+    for part in root.split("|") {
+        if part.is_empty() { continue }
+        if !hunter.efu.is_list(part) {
+            ix.append(hunter.scan.folder(part, rules))
+            continue
+        }
+        let data: Option<Vec<u8>> = try std.sys.Fs.read(part)
+        let list: Option<hunter.index.Index> = match move data { .Some(d) => hunter.efu.read(d.view_of(), part), .None => .None }
+        match move list {
+            .Some(more) => {
+                rules.prune(mut more)
+                ix.append(more)
+            },
+            .None => { ix.skipped = ix.skipped + 1 },
+        }
+    }
+    ix
 }
 
 /// Bring the next rescan forward, because changes were lost. Network folders keep to their own pace.
@@ -190,10 +243,10 @@ pub fn stamp_of(path: str) -> i64 needs { std.sys.Fs } {
 fn source_of(root: str) -> Source needs { std.sys.Env, std.sys.Fs, hunter.scan.Drives } {
     let remote = hunter.scan.is_remote(root)
     let path = path_for(root) ?? ""
-    Source { root: root.clone(), path, remote, stamp: if path.is_empty() { 0 } else { stamp_of(path) }, unwatched: !remote }
+    Source { root: root.clone(), path, remote, stamp: if path.is_empty() { 0 } else { stamp_of(path) }, unwatched: !remote && !hunter.efu.is_list(root) }
 }
 
-pub fn follow(roots: Vec<str>, left_out: Vec<str>, exe: str) -> Sources needs { std.sys.Env, std.sys.Fs, hunter.scan.Drives } {
+pub fn follow(roots: Vec<str>, left_out: hunter.rules.Choice, exe: str) -> Sources needs { std.sys.Env, std.sys.Fs, hunter.scan.Drives } {
     let s = Sources { exe: exe.clone(), left_out: left_out.clone(), rules: hunter.rules.of(left_out) }
     for root in roots { s.items.push(source_of(root)) }
     s
@@ -203,6 +256,57 @@ fn Source.took(mut s: Source, ix: hunter.index.Index) {
     s.ready = true
     s.scanned_at = ix.scanned_at
     s.skipped = ix.skipped
+    s.mark = ix.mark
+    s.saved_mark = ix.mark
+    s.next_mark = hunter.journal.Mark {}
+    s.behind = ix.mark.id != 0
+}
+
+/// Take in what changed on the drives since they were scanned, or since changes were lost. Watching must have begun,
+/// so nothing falls in between. True when the index changed.
+pub fn Sources.catch_up(mut s: Sources, mut ix: hunter.index.Index, mut recent: hunter.recent.Recent) -> bool needs { hunter.journal.Volumes, hunter.scan.Files } {
+    let changed = false
+    for i in 0..s.items.len() {
+        if !s.items[i].behind || !s.items[i].ready || s.items[i].unwatched { continue }
+        s.items[i].behind = false
+        let now = std.perf.now_ns()
+        match hunter.journal.since(s.items[i].root, s.items[i].mark) {
+            .Some(touched) => {
+                let root = s.items[i].root.clone()
+                if hunter.live.relist(mut ix, touched.folders, root, s.rules, mut recent) { changed = true }
+                s.items[i].mark = touched.mark
+                if !s.items[i].follows { s.items[i].next_scan_ns = now + FOLLOWED_RESCAN_NS }
+                s.items[i].follows = true
+            },
+            .None => {
+                s.items[i].follows = false
+                s.items[i].next_scan_ns = 0
+            },
+        }
+    }
+    changed
+}
+
+/// Note that something changed at this path.
+pub fn Sources.stirred(mut s: Sources, path: str) {
+    for i in 0..s.items.len() { if s.items[i].follows && !s.items[i].stirred && path.starts_with(s.items[i].root) { s.items[i].stirred = true } }
+}
+
+/// Move the known places in the journals along, once a second and only on drives that are busy anyway.
+/// `calm` when every change reported so far has been taken in.
+pub fn Sources.advance(mut s: Sources, calm: bool) needs { hunter.journal.Volumes } {
+    if !calm { return }
+    for i in 0..s.items.len() {
+        let one = s.items[i].clone()
+        if !one.follows || !one.stirred || one.behind { continue }
+        s.items[i].stirred = false
+        let .Some(now) = hunter.journal.standing(one.root) else { continue }
+        // Windows may still be about to report the latest changes, so the place before this one is the safe one.
+        if one.next_mark.id == now.id { s.items[i].mark = one.next_mark }
+        s.items[i].next_mark = now.mark()
+        // Scan in time, before the journal forgets what the saved index lacks.
+        if now.next - one.saved_mark.next > (now.size / 2).to_i64() && one.asked_at == 0 { s.items[i].next_scan_ns = 0 }
+    }
 }
 
 /// Everything saved from earlier, at once. Whatever has no index yet arrives through `poll`.
@@ -216,7 +320,7 @@ pub fn Sources.open(mut s: Sources) -> hunter.index.Index needs { std.sys.Fs, st
             s.items[at].took(ix)
             out.append(ix)
         } else if s.items[at].path.is_empty() {
-            let ix = hunter.scan.folder(s.items[at].root, s.rules)
+            let ix = read(s.items[at].root, s.rules)
             s.items[at].took(ix)
             out.append(ix)
         }
@@ -227,15 +331,13 @@ pub fn Sources.open(mut s: Sources) -> hunter.index.Index needs { std.sys.Fs, st
     out
 }
 
-/// Leave other folders out from now on. True when that changed what `ix` holds.
-pub fn Sources.leave_out(mut s: Sources, list: Vec<str>, mut ix: hunter.index.Index) -> bool {
-    if s.left_out == list { return false }
+/// Leave other things out from now on. True when that changed what `ix` holds.
+pub fn Sources.leave_out(mut s: Sources, choice: hunter.rules.Choice, mut ix: hunter.index.Index) -> bool {
+    if s.left_out == choice { return false }
     // What comes back in has to be read first; what goes out can go at once.
-    let returning = false
-    for one in s.left_out { if !list.contains(one) { returning = true } }
-    if returning { for i in 0..s.items.len() { s.items[i].next_scan_ns = 0 } }
-    s.left_out = list.clone()
-    s.rules = hunter.rules.of(list)
+    if s.left_out.brings_back(choice) { for i in 0..s.items.len() { s.items[i].next_scan_ns = 0 } }
+    s.left_out = choice.clone()
+    s.rules = hunter.rules.of(choice)
     s.rules.prune(mut ix)
     true
 }
@@ -244,11 +346,12 @@ fn Source.ask(mut s: Source, exe: str) needs { std.sys.Clock, hunter.shell.Shell
     if s.path.is_empty() || exe.is_empty() { return }
     let now = std.perf.now_ns()
     let since = now - s.last_scan_ns
+    if s.behind { return }
     // Until there is an index ask again now and then, in case the process making it was stopped.
     if now < s.next_scan_ns && !(!s.ready && since >= RESCAN_GAP_NS) && !(s.missing && since >= MISSING_NS) { return }
     // A first scan, or a long one over the network, that another Hunter process is already making will do.
     let share = !s.ready || s.remote
-    s.next_scan_ns = now + if s.remote { REMOTE_RESCAN_NS } else { RESCAN_NS }
+    s.next_scan_ns = now + if s.remote { REMOTE_RESCAN_NS } else if s.follows || hunter.efu.is_list(s.root) { FOLLOWED_RESCAN_NS } else { RESCAN_NS }
     s.last_scan_ns = now
     s.asked_at = std.sys.Clock.wall().ns
     let _ = hunter.shell.run_hidden(exe, "--update-index ${hunter.shell.quoted(s.root)}${if share { " --shared" } else { "" }}")
@@ -281,7 +384,18 @@ fn Source.newer(mut s: Source, rules: hunter.rules.Rules) -> Option<hunter.index
 
 /// Start the rescans that are due. When one has finished, returns a copy of `ix` with that drive's files replaced.
 pub fn Sources.poll(mut s: Sources, ix: hunter.index.Index) -> Option<hunter.index.Index> needs { std.sys.Clock, std.sys.Fs, hunter.shell.Shell32 } {
-    for i in 0..s.items.len() { s.items[i].ask(s.exe) }
+    for i in 0..s.items.len() {
+        if hunter.efu.is_list(s.items[i].root) {
+            // A list only changes when somebody writes a new one.
+            let stamp = stamp_of(s.items[i].root)
+            if stamp != s.items[i].list_stamp {
+                s.items[i].list_stamp = stamp
+                // One that was written before it was last read needs no second look.
+                s.items[i].next_scan_ns = if s.items[i].ready && stamp < s.items[i].scanned_at { std.perf.now_ns() + FOLLOWED_RESCAN_NS } else { 0 }
+            }
+        }
+        s.items[i].ask(s.exe)
+    }
     for i in 0..s.items.len() {
         match s.items[i].newer(s.rules) {
             .Some(newer) => {
@@ -432,6 +546,7 @@ fn sample() -> hunter.index.Index {
     ix.mark_unlisted(docs)
     ix.skipped = 3
     ix.scanned_at = 1798185065483886000
+    ix.mark = hunter.journal.Mark { id: 0xf234_5678_9abc_def0, next: 25112096000 }
     ix
 }
 
@@ -474,7 +589,7 @@ test "a saved index comes back the same" {
     let data = encode(sample())
     let ix = decode(data.view_of())?
     assert ix.len() == 4
-    assert ix.scanned_at == 1798185065483886000
+    assert ix.scanned_at == 1798185065483886000 && ix.mark == sample().mark
     assert ix.skipped == 3 && ix.gap_text() == "3 folders couldn't be read"
     assert ix.path(2) == "C:\\Home\\Docs\\\u{c9}t\u{e9} Plan.TXT"
     assert ix.facts(2) == sample().facts(2) && ix.size(2) == 5000000000
@@ -487,12 +602,20 @@ test "a saved index comes back the same" {
     assert ix.search(["\u{c9}T\u{c9}"]).len() == 1
 }
 
-test "an index from an older version is still read" {
+test "indexes from older versions are still read" {
+    let first = encode(sample())
+    let five = Vec<u8>.new()
+    for i in 0..8u64 { five.push(((MAGIC_5 >> (i * 8).to_u32()) & 0xff).to_u8()) }
+    five.push_bytes(first.view_of()[8..OLD_HEADER])
+    five.push_bytes(first.view_of()[HEADER..first.len()])
+    let last = decode(five.view_of())?
+    assert last.path(2) == sample().path(2) && last.facts(2) == sample().facts(2) && last.mark.id == 0
+
     let data = encode(sample())
     let new = data.view_of()
     let old = Vec<u8>.new()
     for i in 0..8u64 { old.push(((OLD_MAGIC >> (i * 8).to_u32()) & 0xff).to_u8()) }
-    old.push_bytes(new[8..HEADER])
+    old.push_bytes(new[8..OLD_HEADER])
     for i in 0..4u64 { old.push_bytes(new[HEADER + i * PER_ENTRY..HEADER + i * PER_ENTRY + OLD_PER_ENTRY]) }
     old.push_bytes(new[HEADER + 4 * PER_ENTRY..new.len])
     let ix = decode(old.view_of())?

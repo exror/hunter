@@ -9,6 +9,7 @@ pub fn refresh(mut ix: hunter.index.Index, path: str, created: bool, rules: hunt
     let here = ""
     let at: u32 = hunter.index.NO_PARENT
     for root in ix.roots {
+        if ix.is_list(root) { continue }
         let name = ix.name(root)
         while name.ends_with("\\") { name = name[0..name.len() - 1].clone() }
         let base = hunter.fold.text(name)
@@ -29,7 +30,7 @@ pub fn refresh(mut ix: hunter.index.Index, path: str, created: bool, rules: hunt
         here.push("\\")
         here.push(parts[i])
         // It has something in it, so it is a folder. Checked first: programs can change thousands of files in there.
-        if !last && !rules.is_empty() && rules.leaves_out(ix, at, hunter.fold.text(parts[i])) { return .None }
+        if !last && !rules.is_empty() && rules.leaves_folder(ix, at, hunter.fold.text(parts[i])) { return .None }
         let known = ix.child(at, parts[i])
         if !last && known is .Some(id) {
             at = id
@@ -50,7 +51,7 @@ pub fn refresh(mut ix: hunter.index.Index, path: str, created: bool, rules: hunt
 
 fn put(mut ix: hunter.index.Index, parent: u32, known: Option<u32>, asked: str, found: hunter.scan.Found, reread: bool, rules: hunter.rules.Rules) -> Option<u32> needs { hunter.scan.Files } {
     let entry = known
-    if found.dir && rules.leaves_out(ix, parent, hunter.fold.text(found.name)) {
+    if rules.leaves_out(ix, parent, hunter.fold.text(found.name), found.dir, found.facts.attributes) {
         if entry is .Some(id) { ix.remove_tree(id) }
         ix.mark_unlisted(parent)
         return .None
@@ -71,6 +72,82 @@ fn put(mut ix: hunter.index.Index, parent: u32, known: Option<u32>, asked: str, 
     ix.set_facts(id, found.facts)
     if found.enters { hunter.scan.fill(mut ix, id, rules) } else if found.dir { ix.mark_unlisted(id) }
     .Some(id)
+}
+
+/// List folders again in which something changed while nobody was watching, and bring everything directly in them up to date.
+/// Only those below `root` count. True when the index changed.
+pub fn relist(mut ix: hunter.index.Index, folders: Vec<(str, i64)>, root: str, rules: hunter.rules.Rules, mut recent: hunter.recent.Recent) -> bool needs { hunter.scan.Files } {
+    let base = hunter.fold.text(root)
+    let below = if base.ends_with("\\") { base.clone() } else { "$base\\" }
+    let paths = Vec<str>.new()
+    let times = Vec<i64>.new()
+    for (path, when) in folders {
+        let low = hunter.fold.text(path)
+        if low != base && !low.starts_with(below) { continue }
+        paths.push(low)
+        times.push(when)
+    }
+    if paths.is_empty() { return false }
+    // One pass for the folders and one for what is in them, however many there are.
+    let found = hunter.recent.find(ix, paths)
+    let places = Map<u32, u64>.new()
+    let children = Vec<Vec<u32>>.new()
+    for i in 0..found.len() {
+        places.insert(found[i].1, i)
+        children.push([])
+    }
+    for i in 0..ix.len() {
+        let parent = ix.parents[i]
+        if !ix.live[i] || parent == hunter.index.NO_PARENT { continue }
+        if places.lookup(parent) is .Some(at) { children[at].push(i.to_u32()) }
+    }
+    let changed = false
+    for at in 0..found.len() {
+        let (place, id) = found[at]
+        if !ix.is_live(id) { continue }
+        let .Some(now) = hunter.scan.list(ix.path(id)) else { continue }
+        let known = Map<str, u32>.new()
+        for child in children[at] { known.insert(ix.name(child), child) }
+        for one in now {
+            let old = known.lookup(one.name)
+            if rules.leaves_out(ix, id, hunter.fold.text(one.name), one.dir, one.facts.attributes) {
+                ix.mark_unlisted(id)
+                continue
+            }
+            if old is .Some(entry) && ix.is_dir(entry) == one.dir {
+                let _ = known.remove(one.name)
+                if ix.facts(entry) == one.facts { continue }
+                ix.set_facts(entry, one.facts)
+                note(mut ix, mut recent, entry, times[place])
+                // Something in a folder changed its date; that alone is no news.
+                changed = true
+                continue
+            }
+            let entry = ix.add(one.name, id, one.dir)
+            ix.set_facts(entry, one.facts)
+            if one.enters { hunter.scan.fill(mut ix, entry, rules) } else if one.dir { ix.mark_unlisted(entry) }
+            note(mut ix, mut recent, entry, times[place])
+            changed = true
+        }
+        // Whatever is left wasn't on disk any more, or is now something else.
+        for name in known.keys_view() {
+            if known.lookup(name) is .Some(entry) { ix.remove(entry) }
+            changed = true
+        }
+    }
+    // Contents of folders that are gone go too. They come after their folder, so one pass finds them all.
+    if changed {
+        for i in 0..ix.len() {
+            let parent = ix.parents[i]
+            if ix.live[i] && parent != hunter.index.NO_PARENT && !ix.live[parent.to_u64()] { ix.live[i] = false }
+        }
+    }
+    changed
+}
+
+fn note(mut ix: hunter.index.Index, mut recent: hunter.recent.Recent, id: u32, when: i64) {
+    ix.changed.insert(id, when)
+    recent.changed(ix.path(id), when)
 }
 
 struct Change { path: str, created: bool, when: i64 }
@@ -98,6 +175,7 @@ pub fn Tracker.pump(mut t: Tracker, mut w: watch.Watch, mut ix: hunter.index.Ind
     if !batch.is_empty() {
         let when = std.sys.Clock.wall().ns
         for e in batch {
+            sources.stirred(e.path)
             let created = e.kind is .Create
             t.queue.push(Change { path: e.path.clone(), created, when })
             t.log.push(Change { path: e.path.clone(), created, when })
@@ -179,6 +257,26 @@ fn live_paths(ix: hunter.index.Index) -> Vec<str> {
     out
 }
 
+/// Read a folder, wait while it changes, take the changes from the drive's journal, and compare with a completely new scan.
+/// Exit codes: 0 identical, 1 different, 4 no journal.
+pub fn check_journal(root: str, seconds: u64) -> u8 needs { hunter.scan.Files, hunter.journal.Volumes, std.sys.Clock, std.sys.Stdio } {
+    let .Some(before) = hunter.journal.standing(root) else { return 4 }
+    let all = hunter.rules.Rules {}
+    let ix = hunter.scan.folder(root, all)
+    try {
+        std.sys.Stdio.write_out("read ${ix.len()} items\n")?
+        std.sys.Clock.sleep(std.time.Duration { ns: (seconds * 1000000000).to_i64() })
+        let start = std.perf.now_ns()
+        let .Some(touched) = hunter.journal.since(root, before.mark()) else { return 4 }
+        let asked = std.perf.now_ns()
+        let recent = hunter.recent.Recent {}
+        let _ = relist(mut ix, touched.folders, root, all, mut recent)
+        let done = std.perf.now_ns()
+        std.sys.Stdio.write_out("${touched.folders.len()} folders changed; asking took ${(asked - start) / 1000000} ms, listing them ${(done - asked) / 1000000} ms\n")?
+        differences(live_paths(ix), live_paths(hunter.scan.folder(root, all)))?
+    } catch { std.sys.IoError { .. } => 4 }
+}
+
 /// Follow a folder for some seconds, then compare the result with a completely new scan.
 /// Exit codes: 0 identical, 1 different, 4 couldn't watch.
 pub fn follow(root: str, seconds: u64) -> u8 needs { hunter.scan.Files, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -217,6 +315,10 @@ fn compare(root: str, seconds: u64) -> u8 needs { hunter.scan.Files, std.os.Libc
     let mine = live_paths(ix)
     let real = live_paths(hunter.scan.folder(root, all))
     std.sys.Stdio.write_out("$events changes in ${busy / 1000000} ms, $overflows overflows; followed ${mine.len()}, on disk ${real.len()}\n")?
+    differences(mine, real)?
+}
+
+fn differences(mine: Vec<str>, real: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let wrong: u64 = 0
     let a: u64 = 0
     let b: u64 = 0

@@ -30,6 +30,11 @@ pub struct Settings {
     folders: Vec<str> = []
     /// Folders not to search: a name, for every folder called that, or the full path of one.
     left_out: Vec<str> = []
+    /// Files not to search, and the only ones to search, by name or pattern.
+    left_files: Vec<str> = []
+    only_files: Vec<str> = []
+    skip_hidden: bool = false
+    skip_system: bool = false
     names: Vec<Name> = []
     /// Show every path in full, without any short names.
     full_paths: bool = false
@@ -61,6 +66,10 @@ fn print(s: Settings) -> str {
     for one in s.skipped { out.push("skip drive = $one\n") }
     for one in s.folders { out.push("folder = $one\n") }
     for one in s.left_out { out.push("leave out = $one\n") }
+    for one in s.left_files { out.push("leave out files = $one\n") }
+    for one in s.only_files { out.push("only files = $one\n") }
+    if s.skip_hidden { out.push("leave out hidden items = yes\n") }
+    if s.skip_system { out.push("leave out system items = yes\n") }
     for one in s.names { out.push("name = ${one.folder} > ${one.label}\n") }
     out.push("full paths = ${yes(s.full_paths)}\n")
     out.push("usual names = ${yes(s.usual_names)}\n")
@@ -90,6 +99,10 @@ fn parse(text: str) -> Settings {
         else if key == "skip drive" { s.skipped.push(value.clone()) }
         else if key == "folder" { s.folders.push(value.clone()) }
         else if key == "leave out" { s.left_out.push(value.clone()) }
+        else if key == "leave out files" { s.left_files.push(value.clone()) }
+        else if key == "only files" { s.only_files.push(value.clone()) }
+        else if key == "leave out hidden items" { s.skip_hidden = value == "yes" }
+        else if key == "leave out system items" { s.skip_system = value == "yes" }
         else if key == "name" {
             let at = std.text.find(value, ">") ?? continue
             let folder = value[0..at].trim()
@@ -145,7 +158,8 @@ pub fn Settings.roots(s: Settings, drives: Vec<str>) -> Vec<str> {
     for drive in drives { if !holds(s.skipped, drive) { out.push(drive.clone()) } }
     for folder in s.folders {
         let covered = false
-        for root in out { if is_within(folder, root) { covered = true } }
+        // A file list describes files somewhere else, so the drive it is on doesn't cover it.
+        if !hunter.efu.is_list(folder) { for root in out { if is_within(folder, root) { covered = true } } }
         if !covered { out.push(folder.clone()) }
     }
     out
@@ -183,11 +197,11 @@ pub fn Settings.add_folder(mut s: Settings, text: str, drives: Vec<str>) fails {
         return
     }
     for root in s.roots(drives) {
-        if is_within(folder, root) {
+        if same(folder, root) || (is_within(folder, root) && !hunter.efu.is_list(folder)) {
             fail Refused { why: if same(folder, root) { "Hunter already searches that folder" } else { "Hunter already searches that folder, because it's in $root" } }
         }
     }
-    s.folders.retain({ one => !is_within(one, folder) })
+    s.folders.retain({ one => hunter.efu.is_list(one) || !is_within(one, folder) })
     s.folders.push(folder)
 }
 
@@ -206,6 +220,23 @@ pub fn Settings.leave_out(mut s: Settings, text: str) fails { Refused } {
     }
     if holds(s.left_out, kept) { fail Refused { why: "$kept is already left out" } }
     s.left_out.push(kept)
+}
+
+/// What to leave out, for `rules`.
+pub fn Settings.left(s: Settings) -> hunter.rules.Choice {
+    hunter.rules.Choice { folders: s.left_out.clone(), files: s.left_files.clone(), only: s.only_files.clone(), hidden: s.skip_hidden, system: s.skip_system }
+}
+
+/// Names and patterns typed as "*.tmp; thumbs.db".
+pub fn patterns(text: str) -> Vec<str> fails { Refused } {
+    let out = Vec<str>.new()
+    for part in text.replace(",", ";").split(";") {
+        let one = part.trim()
+        if one.is_empty() || holds(out, one) { continue }
+        for bad in ["|", "<", ">", "\\", "/", ":", "\""] { if one.contains(bad) { fail Refused { why: "A file's name can't contain $bad. Write patterns such as *.tmp" } } }
+        out.push(one.clone())
+    }
+    out
 }
 
 /// Turn one built-in drive off or on.
@@ -307,7 +338,7 @@ test "settings survive being written and read, and junk lines are skipped" {
     let s = Settings {
         theme: "My = theme", skipped: ["E:\\"], folders: ["\\\\nas\\my music", "D:\\Work"], full_paths: true, usual_names: false, remember: false, shortcut: 2, graphics_card: true
         names: [Name { folder: "C:\\my stuff", label: "my stuff > all" }], left_out: ["node_modules", "D:\\Old = new"]
-        columns: [4, 0], pictures: true, preview: true, ways: [1, 5], words: [hunter.query.Macro { name: "photos", search: "ext:jpg size:>=1mb" }]
+        left_files: ["*.tmp", "Thumbs.db"], only_files: ["*.jpg"], skip_hidden: true, skip_system: true, columns: [4, 0], pictures: true, preview: true, ways: [1, 5], words: [hunter.query.Macro { name: "photos", search: "ext:jpg size:>=1mb" }]
     }
     assert parse(print(s)) == s && parse(print(Settings { columns: [] })).columns.is_empty()
     assert parse("junk\n = \nshortcut = Ctrl+Q\nname = C:\\x\nfolder =\n") == Settings {}
@@ -360,6 +391,10 @@ test "each file is searched once, however folders overlap" {
     assert s.roots(drives) == ["C:\\", "\\\\NAS\\music", "D:\\Work"]
     s.add_folder("d:", drives)?
     assert s.roots(drives) == ["C:\\", "D:\\", "\\\\NAS\\music"]
+    // A file list is searched besides the drive it is on.
+    s.add_folder("C:\\lists\\old disk.efu", drives)?
+    assert s.roots(drives).contains("C:\\lists\\old disk.efu")
+    assert patterns(" *.tmp; thumbs.db,*.TMP;")? == ["*.tmp", "thumbs.db"] && patterns("")?.is_empty() && (try patterns("a/b")) is .Err(_)
     // Names that merely start alike are different folders.
     assert !is_within("D:\\Workshop", "D:\\Work")
 }

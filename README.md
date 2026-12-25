@@ -23,8 +23,8 @@ Hunter starts when you sign in unless you turn that off. If another app already 
 Click the gear in the search window, or press **Ctrl+,**. Quick search follows the same settings.
 
 - **Theme:** start from one of eleven themes, change any color, and save the result under a name of your own.
-- **Folders to search:** switch drives off, and add folders or network shares such as `\\server\share`.
-- **Folders to leave out:** hide every folder with some name, such as `node_modules` or `build-*`, or a single folder such as `D:\Backups`, with everything in it.
+- **Folders to search:** switch drives off, and add folders, network shares such as `\\server\share`, or file lists.
+- **What to leave out:** hide every folder with some name, such as `node_modules` or `build-*`, or a single folder such as `D:\Backups`, with everything in it. Leave out files by pattern, such as `*.tmp`, keep to some kinds of file only, or skip hidden and system items.
 - **How searches work:** make capitals, accents, whole words or the full path count in every search, use regular expressions, or write AND, OR, NOT and round brackets. Give long searches a word of your own: `photos:` can stand for `ext:jpg;png size:>1mb`.
 - **Columns:** choose what the list shows: folder, size, dates, type, attributes, and how often you opened a file from Hunter.
 - **How folders are shown:** show full paths, or give folders your own names, so `C:\my stuff\photos` reads `my stuff\photos`. Names only change what you see: opening, copying and searching use the real path.
@@ -36,13 +36,22 @@ Click the gear in the search window, or press **Ctrl+,**. Quick search follows t
 
 Hunter indexes a share once and searches that index, so searching stays fast and works while the server is off. Files changed by others usually show up within seconds; Hunter also rescans shares every half hour, for servers that don't report changes. If a server can't be reached, Hunter keeps showing the files it had and says so.
 
+### File lists
+
+A file list is a table of paths, sizes and dates, in the EFU format that Everything uses. Add one in Settings to search a drive that isn't connected, such as an old backup disk or a DVD. To make one, search for `D:\` and press **Ctrl+S**, or use `--export` below.
+
+### How Hunter keeps up
+
+Hunter reads your drives once. After that, Windows tells it what changes, and when you start Hunter again it asks the drive what changed in the meantime. That takes well under a second, so new files are there right away. Drives that don't keep track of changes, such as USB sticks and network shares, are read again now and then.
+
 ## From a terminal
 
 ```powershell
 hunter --background                 # stay by the clock and wait for Ctrl+Space, searching every built-in drive
 hunter --window                     # open the full search window
 hunter "C:\Program Files" ext:exe   # print matching paths
-hunter --export big.csv "D:" "size:>1gb"   # save matches as a CSV file
+hunter --export big.csv "D:" "size:>1gb"   # save matches as a table; .txt saves only the paths
+hunter --export disk.efu "D:" "*"   # save a file list of a whole drive
 hunter --start-at-sign-in off       # don't start when you sign in ("on" to start)
 ```
 
@@ -66,6 +75,7 @@ hunter --start-at-sign-in off       # don't start when you sign in ("on" to star
 | Alt+P | Show or hide the preview |
 | Ctrl+D | Save this search, or remove it |
 | Ctrl+H | Show saved and recent searches, and a form that builds a search for you |
+| Ctrl+S | Save the results, or the selected ones, as a table, a file list or plain paths |
 | Ctrl+, | Open or close Settings |
 | Esc | Hide quick search |
 
@@ -139,7 +149,6 @@ Pick and edit themes in Settings. Each theme you save is a small text file in `%
 
 ## What's missing
 
-- Files added while Hunter was closed appear once its first background rescan finishes. Later changes show up within seconds.
 - Folders that need administrator rights, such as `C:\Program Files\WindowsApps`, are skipped. Hunter tells you when that happens.
 - Direct NTFS indexing is only a timing command so far, and needs an elevated terminal.
 - `content:` skips files that are only online, because reading them would download them. Older Office files, PDF, RTF and mail are read with the text filters in Windows. Name some file types first: reading every file on a drive is slow.

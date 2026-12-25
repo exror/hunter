@@ -1,9 +1,9 @@
 Package {
     name: "hunter"
-    version: "0.0.17"
+    version: "0.0.18"
     entry: "hunter.main"
     ffi: Ffi {
-        symbols: ["CreateFileW", "DeviceIoControl", "CloseHandle", "GetLastError", "GetLogicalDrives", "GetDriveTypeW", "FindFirstFileExW", "FindNextFileW", "FindClose", "ShellExecuteW", "GetSystemMetrics", "GetDpiForSystem", "FindWindowExW", "GetWindowThreadProcessId", "GetCurrentProcessId", "GetModuleHandleW", "LoadImageW", "SendMessageW", "SetForegroundWindow", "DwmSetWindowAttribute", "RegSetKeyValueW", "RegDeleteKeyValueW", "FreeConsole", "GetCurrentProcess", "SetPriorityClass", "OpenProcessToken", "LookupPrivilegeValueW", "AdjustTokenPrivileges", "CreateEventW", "OpenEventW", "SetEvent", "WaitForSingleObject", "GetFileAttributesW", "ReadFile", "RegGetValueW", "IsIconic", "ShowWindow", "SetEnvironmentVariableW", "hunter_tray_*", "hunter_host_*", "hunter_pick_folder", "hunter_menu_*", "hunter_rename", "hunter_thumb_*", "GetDpiForWindow", "GetLocaleInfoEx", "hunter_main_thread", "hunter_known_folder", "hunter_doc_*", "hunter_file_*"]
+        symbols: ["CreateFileW", "DeviceIoControl", "OpenFileById", "GetFinalPathNameByHandleW", "CloseHandle", "GetLastError", "GetLogicalDrives", "GetDriveTypeW", "FindFirstFileExW", "FindNextFileW", "FindClose", "ShellExecuteW", "GetSystemMetrics", "GetDpiForSystem", "FindWindowExW", "GetWindowThreadProcessId", "GetCurrentProcessId", "GetModuleHandleW", "LoadImageW", "SendMessageW", "SetForegroundWindow", "DwmSetWindowAttribute", "RegSetKeyValueW", "RegDeleteKeyValueW", "FreeConsole", "GetCurrentProcess", "SetPriorityClass", "OpenProcessToken", "LookupPrivilegeValueW", "AdjustTokenPrivileges", "CreateEventW", "OpenEventW", "SetEvent", "WaitForSingleObject", "GetFileAttributesW", "ReadFile", "RegGetValueW", "IsIconic", "ShowWindow", "SetEnvironmentVariableW", "hunter_tray_*", "hunter_host_*", "hunter_pick", "hunter_menu_*", "hunter_rename", "hunter_thumb_*", "GetDpiForWindow", "GetLocaleInfoEx", "hunter_main_thread", "hunter_known_folder", "hunter_doc_*", "hunter_file_*"]
         windows: Link {
             c_sources: ["native/tray.c", "native/pick.c", "native/menu.c", "native/read.c", "native/thumbs.c"]
             c_flags: ["-std=c23", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]

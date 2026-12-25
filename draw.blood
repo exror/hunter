@@ -406,6 +406,7 @@ pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) needs { s
         for ch in [99u32, 67] { v.key(.Char { ch }, ui.Mods { cmd: true, shift: true }, hunter.window.Msg.Copy) }
         v.key(.Char { ch: 100 }, ui.Mods { cmd: true }, hunter.window.Msg.Save)
         v.key(.Char { ch: 104 }, ui.Mods { cmd: true }, hunter.window.Msg.Shelf)
+        v.key(.Char { ch: 115 }, ui.Mods { cmd: true }, hunter.window.Msg.Export)
         v.key(.Char { ch: 112 }, ui.Mods { opt: true }, say_page(hunter.page.Act.Preview))
     }
 
@@ -458,6 +459,7 @@ pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) needs { s
             v.text("status", status_text(s), quiet)
             v.spacer("gap", .Fill, .Hug)
             if !s.shelf {
+                v.button_styled("export", "Save results", head, hunter.window.Msg.Export)
                 v.button_styled("pictures", if s.prefs.now.pictures { "List" } else { "Pictures" }, head, say_page(hunter.page.Act.Pictures))
                 v.button_styled("preview", "Preview", if s.prefs.now.preview { lit } else { head }, say_page(hunter.page.Act.Preview))
             }

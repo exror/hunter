@@ -1,16 +1,47 @@
-/// Folders the user wants left out of searches, with everything in them.
+/// What the user wants left out of searches: folders with everything in them, kinds of file, and hidden or system items.
 namespace hunter.rules
 
+/// As chosen in Settings.
+@derive(Eq)
+pub struct Choice {
+    /// Folders by name, for every folder called that, or one by its full path.
+    folders: Vec<str> = []
+    /// Names or patterns of files, such as *.tmp.
+    files: Vec<str> = []
+    /// Only files that fit one of these are searched, when there are any.
+    only: Vec<str> = []
+    hidden: bool = false
+    system: bool = false
+}
+
+/// Whether switching to `new` brings anything back, which then has to be read from disk first.
+pub fn Choice.brings_back(old: Choice, new: Choice) -> bool {
+    for one in old.folders { if !new.folders.contains(one) { return true } }
+    for one in old.files { if !new.files.contains(one) { return true } }
+    // Fewer kinds to keep to only takes away; none at all brings everything back.
+    if !old.only.is_empty() && new.only.is_empty() { return true }
+    if !old.only.is_empty() { for one in new.only { if !old.only.contains(one) { return true } } }
+    (old.hidden && !new.hidden) || (old.system && !new.system)
+}
+
+const HIDDEN: u32 = 2
+const SYSTEM: u32 = 4
+
+/// The same, ready for use.
 pub struct Rules {
     /// Lowercase folder names, left out wherever they are. `*` and `?` work as in a search.
     names: Vec<str> = []
     /// Lowercase full paths of single folders, each with its last part.
     paths: Vec<(str, str)> = []
+    files: Vec<str> = []
+    only: Vec<str> = []
+    /// Attributes that leave an item out.
+    attributes: u32 = 0
 }
 
-pub fn of(list: Vec<str>) -> Rules {
-    let r = Rules {}
-    for one in list {
+pub fn of(choice: Choice) -> Rules {
+    let r = Rules { attributes: (if choice.hidden { HIDDEN } else { 0 }) | (if choice.system { SYSTEM } else { 0 }) }
+    for one in choice.folders {
         let text = hunter.fold.text(one)
         if text.contains("\\") {
             let d: [u8] = text
@@ -20,17 +51,31 @@ pub fn of(list: Vec<str>) -> Rules {
             r.paths.push((text, last))
         } else { r.names.push(text) }
     }
+    for one in choice.files { r.files.push(hunter.fold.text(one)) }
+    for one in choice.only { r.only.push(hunter.fold.text(one)) }
     r
 }
 
-pub fn Rules.is_empty(r: Rules) -> bool { r.names.is_empty() && r.paths.is_empty() }
+pub fn Rules.is_empty(r: Rules) -> bool { r.names.is_empty() && r.paths.is_empty() && r.files.is_empty() && r.only.is_empty() && r.attributes == 0 }
 
-/// Whether a folder called `name`, in lowercase, directly inside the indexed folder `parent` is left out.
-pub fn Rules.leaves_out(r: Rules, ix: hunter.index.Index, parent: u32, name: [u8]) -> bool {
-    for one in r.names {
+fn fits(list: Vec<str>, name: [u8]) -> bool {
+    for one in list {
         let n: [u8] = one
         if n == name || ((one.contains("*") || one.contains("?")) && hunter.query.glob(n, name)) { return true }
     }
+    false
+}
+
+/// Whether something called `name`, in lowercase, directly inside the indexed folder `parent` is left out.
+pub fn Rules.leaves_out(r: Rules, ix: hunter.index.Index, parent: u32, name: [u8], dir: bool, attributes: u32) -> bool {
+    if (attributes & r.attributes) != 0 { return true }
+    if !dir { return fits(r.files, name) || (!r.only.is_empty() && !fits(r.only, name)) }
+    r.leaves_folder(ix, parent, name)
+}
+
+/// The same for a folder of which nothing but its name is known.
+pub fn Rules.leaves_folder(r: Rules, ix: hunter.index.Index, parent: u32, name: [u8]) -> bool {
+    if fits(r.names, name) { return true }
     for one in r.paths {
         let last: [u8] = one.1
         // Names are cheap to compare; build the path only when the name fits.
@@ -43,7 +88,7 @@ pub fn Rules.leaves_out(r: Rules, ix: hunter.index.Index, parent: u32, name: [u8
     false
 }
 
-/// Take left-out folders off an index. The folders they were in are no longer known in full, so `empty:` won't claim them.
+/// Take what is left out off an index. The folders it was in are no longer known in full, so `empty:` won't claim them.
 pub fn Rules.prune(r: Rules, mut ix: hunter.index.Index) {
     if r.is_empty() { return }
     // Folders come before their contents, so one pass takes whole trees.
@@ -51,7 +96,7 @@ pub fn Rules.prune(r: Rules, mut ix: hunter.index.Index) {
         let parent = ix.parents[i]
         if !ix.live[i] || parent == hunter.index.NO_PARENT { continue }
         if !ix.live[parent.to_u64()] { ix.live[i] = false }
-        else if ix.dirs[i] && r.leaves_out(ix, parent, ix.folded_name(i.to_u32())) {
+        else if r.leaves_out(ix, parent, ix.folded_name(i.to_u32()), ix.dirs[i], ix.attributes[i]) {
             ix.live[i] = false
             ix.mark_unlisted(parent)
         }
@@ -69,12 +114,36 @@ test "folders are left out by name, pattern or path, with everything in them" {
     let build = ix.add("build-x64", root, true)
     let old = ix.add("Backup", root, true)
     let copy = ix.add("backup", site, true)
-    // A file is never left out, whatever its name.
+    // A folder's name doesn't leave out a file called the same.
     let file = ix.add("node_modules", root, false)
-    of(["node_modules", "build-*", "c:\\backup"]).prune(mut ix)
+    of(Choice { folders: ["node_modules", "build-*", "c:\\backup"] }).prune(mut ix)
     for id in [mods, deep, inner, build, old] { assert !ix.is_live(id) }
     for id in [root, site, page, copy, file] { assert ix.is_live(id) }
     assert ix.unlisted[site.to_u64()] && ix.unlisted[root.to_u64()] && !ix.unlisted[copy.to_u64()]
+}
+
+test "files are left out by pattern, hidden items with everything in them" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:\\", hunter.index.NO_PARENT, true)
+    let tmp = ix.add("A.TMP", root, false)
+    let doc = ix.add("a.txt", root, false)
+    let secret = ix.add("secret", root, true)
+    ix.set_facts(secret, hunter.index.Facts { attributes: 0x12 })
+    let inside = ix.add("b.txt", secret, false)
+    let folder = ix.add("x.tmp", root, true)
+    let one = ix.clone()
+    of(Choice { files: ["*.tmp"], hidden: true }).prune(mut one)
+    assert !one.is_live(tmp) && one.is_live(doc) && !one.is_live(secret) && !one.is_live(inside) && one.is_live(folder)
+    let two = ix.clone()
+    of(Choice { only: ["*.tmp", "b.*"] }).prune(mut two)
+    assert two.is_live(tmp) && !two.is_live(doc) && two.is_live(secret) && two.is_live(inside) && two.is_live(folder)
+}
+
+test "only what comes back needs the disk" {
+    let some = Choice { folders: ["a"], files: ["*.tmp"], only: ["*.jpg", "*.png"], hidden: true }
+    assert !Choice {}.brings_back(some) && some.brings_back(Choice {})
+    assert !some.brings_back(Choice { folders: ["a", "b"], files: ["*.tmp"], only: ["*.jpg"], hidden: true, system: true })
+    assert some.brings_back(Choice { folders: ["a"], files: ["*.tmp"], only: ["*.jpg", "*.png", "*.gif"], hidden: true })
 }
 
 test "a folder that only held something left out isn't called empty" {
@@ -83,6 +152,6 @@ test "a folder that only held something left out isn't called empty" {
     let app = ix.add("app", root, true)
     let _ = ix.add("node_modules", app, true)
     let void = ix.add("void", root, true)
-    of(["node_modules"]).prune(mut ix)
+    of(Choice { folders: ["node_modules"] }).prune(mut ix)
     provide { std.tasks.PoolTasks } { assert hunter.catalog.find(ix, hunter.query.parse("empty:")?) == [void] }
 }

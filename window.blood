@@ -36,6 +36,8 @@ pub enum Msg {
     Copy
     /// Copy, cut or delete the files themselves, or show their properties.
     Files { deed: hunter.menu.Deed }
+    /// Save the results, or the selected ones of them, as a file.
+    Export
     Kind { at: u64 }
     /// Show or hide saved and recent searches.
     Shelf
@@ -84,6 +86,7 @@ pub enum Errand {
     Forget
     Menu { pointed: bool }
     Files { deed: hunter.menu.Deed }
+    Export
     Drag
     GiveName { path: str }
     GiveNames
@@ -351,7 +354,7 @@ fn kept(s: State, replaced: bool) -> Kept {
 /// Search the drives and folders chosen now, without those left out.
 fn refolder(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives } {
     let k = kept(s, true)
-    let fewer = s.sources.leave_out(s.prefs.now.left_out, mut s.ix)
+    let fewer = s.sources.leave_out(s.prefs.now.left(), mut s.ix)
     let roots = s.prefs.roots()
     let same = s.sources.are(roots)
     if same && !fewer { return }
@@ -708,6 +711,7 @@ pub fn update(mut s: State, move msg: Msg) needs { std.sys.Clock, std.tasks.Task
         },
         Msg.Copy => { s.copy = std.text.join(chosen_paths(s), "\r\n") },
         Msg.Files { deed } => { if is_listing(s) && s.picked.count() > 0 { s.errand = .Files { deed } } },
+        Msg.Export => { if is_listing(s) && !s.hits.is_empty() { s.errand = .Export } },
         Msg.Close => { if s.quick.on { put_away(mut s) } else { s.errand = .Quit } },
         Msg.Show => { s.errand = .Show },
         Msg.SignIn => { s.errand = .SignIn },
@@ -748,7 +752,7 @@ pub fn prepare(mut s: State, window: u64, fit: Fit) -> bool needs { hunter.insid
 fn items(count: u64) -> str { if count == 1 { "1 item" } else { "$count items" } }
 
 /// Carry out what `update` left for the main loop.
-pub fn run_errand(mut s: State, move errand: Errand) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, hunter.inside.Reader, hunter.menu.Menus, hunter.scan.Files, hunter.shell.Shell32, hunter.shell.Desktop } {
+pub fn run_errand(mut s: State, move errand: Errand) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, hunter.inside.Reader, hunter.menu.Menus, hunter.page.Picker, hunter.scan.Files, hunter.shell.Shell32, hunter.shell.Desktop } {
     match move errand {
         .Menu { pointed } if s.menu_for.is_empty() => {
             // Draw the selection first, so it's clear which items the menu is about.
@@ -778,6 +782,12 @@ pub fn run_errand(mut s: State, move errand: Errand) needs { std.sys.Clock, std.
                 .Recycle => { s.notice = "Moved to the Recycle Bin. Ctrl+Z in Explorer brings them back" },
                 .Delete | .Properties => {},
             }
+        },
+        .Export => {
+            let .Some(file) = hunter.page.browse("Hunter", hunter.page.SAVE) else { return }
+            // One selected row is just where the keyboard is.
+            let ids = if s.picked.count() > 1 { chosen(s) } else { s.hits.clone() }
+            s.notice = if hunter.export.save(s.ix, ids, file) { "Saved ${items(ids.len())} to ${hunter.batch.name_in(file)}" } else { "Couldn't write that file" }
         },
         .Drag => {
             let ids = chosen(s)

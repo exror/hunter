@@ -126,6 +126,8 @@ pub fn find(ix: hunter.index.Index, paths: Vec<str>) -> Vec<(u64, u32)> {
     let places = Map<str, Vec<u64>>.new()
     for i in 0..paths.len() {
         likely[std.hash.fnv1a(name_of(paths[i])) % SLOTS] = true
+        // A folder that is searched by itself goes by its whole path.
+        likely[std.hash.fnv1a(paths[i]) % SLOTS] = true
         let same = places.lookup(paths[i]) ?? []
         same.push(i)
         places.insert(paths[i].clone(), same)

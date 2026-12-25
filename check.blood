@@ -75,7 +75,8 @@ fn Checker.enter(mut c: Checker, ix: hunter.index.Index, q: hunter.query.Query, 
         c.root = ix.parent(c.root)
         steps = steps + 1
     }
-    c.depth = steps + depth_of_root(ix.name(c.root))
+    // A file list only holds the drives in it, so it doesn't count as a folder.
+    c.depth = if ix.is_list(c.root) { steps - 1 } else { steps + depth_of_root(ix.name(c.root)) }
     let here = c.path.view_of()
     c.inside.clear()
     for op in q.ops {
@@ -163,6 +164,7 @@ pub fn Checker.check(mut c: Checker, ix: hunter.index.Index, q: hunter.query.Que
     let i = id.to_u64()
     let parent = ix.parents[i]
     let top = parent == hunter.index.NO_PARENT
+    if top && ix.is_list(id) { return NO }
     if c.uses_folder && !top && (!c.has_folder || parent != c.folder) { c.enter(ix, q, parent) }
     // Keep the place in the short list of names with accents next to this entry.
     while c.accent < ix.accented.len() && ix.accented[c.accent] < id { c.accent = c.accent + 1 }
