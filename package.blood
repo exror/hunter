@@ -1,6 +1,6 @@
 Package {
     name: "hunter"
-    version: "0.0.7"
+    version: "0.0.8"
     entry: "hunter.main"
     ffi: Ffi {
         symbols: ["CreateFileW", "DeviceIoControl", "CloseHandle", "GetLastError", "GetLogicalDrives", "GetDriveTypeW", "FindFirstFileExW", "FindNextFileW", "FindClose", "ShellExecuteW", "GetSystemMetrics", "GetDpiForSystem", "FindWindowExW", "GetWindowThreadProcessId", "GetCurrentProcessId", "GetModuleHandleW", "LoadImageW", "SendMessageW", "SetForegroundWindow", "DwmSetWindowAttribute", "RegSetKeyValueW", "RegDeleteKeyValueW", "FreeConsole", "GetCurrentProcess", "SetPriorityClass", "OpenProcessToken", "LookupPrivilegeValueW", "AdjustTokenPrivileges"]

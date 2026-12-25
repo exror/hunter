@@ -10,7 +10,7 @@ Press **Ctrl+Space**, type part of a name, press **Enter**.
 
 ## Use it
 
-Download `hunter.exe` from the releases page and run it from a terminal:
+Download the zip from the releases page, extract it and double-click `hunter.exe` to open the search window. For quick search with Ctrl+Space, and everything else, use a terminal:
 
 ```powershell
 hunter --background                 # wait for Ctrl+Space, searching every built-in drive

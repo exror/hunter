@@ -1,6 +1,6 @@
 namespace hunter
 
-const USAGE: str = "usage:\n  hunter FOLDER QUERY                      print matching paths\n  hunter --export FILE FOLDER QUERY        save matches as a CSV file\n  hunter --window [FOLDER] [QUERY] [THEME] open the search window\n  hunter --background [FOLDER] [THEME]     wait for Ctrl+Space\n  hunter --start-at-sign-in on|off         run in the background after sign-in\n  hunter --read-volume [DRIVE]             time an NTFS read (elevated)\n  hunter --bench                           time a million-entry search\n  hunter --time FOLDER QUERY...            time searches over real files\n  hunter --follow FOLDER                   follow changes for 12 s, then check against a new scan\nTHEME is light, dark, dracula or a theme file.\n"
+const USAGE: str = "usage:\n  hunter                                   open the search window\n  hunter FOLDER QUERY                      print matching paths\n  hunter --export FILE FOLDER QUERY        save matches as a CSV file\n  hunter --window [FOLDER] [QUERY] [THEME] open the search window\n  hunter --background [FOLDER] [THEME]     wait for Ctrl+Space\n  hunter --start-at-sign-in on|off         run in the background after sign-in\n  hunter --read-volume [DRIVE]             time an NTFS read (elevated)\n  hunter --bench                           time a million-entry search\n  hunter --time FOLDER QUERY...            time searches over real files\n  hunter --follow FOLDER                   follow changes for 12 s, then check against a new scan\nTHEME is light, dark, dracula or a theme file.\n"
 
 fn complain(text: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_err_bytes(text)
@@ -148,10 +148,11 @@ fn set_startup(choice: str) -> u8 needs { std.sys.Process, std.sys.Stdio, hunter
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let .Some(command) = std.sys.Env.arg(0) else {
-        complain(USAGE)
-        return 2
+    // Double-clicked: open the window, and let go of the console Windows made for it.
+    if std.sys.Env.arg(0) is .None {
+        let _ = provide { hunter.startup.Console } { hunter.startup.Console.detach() }
     }
+    let command = std.sys.Env.arg(0) ?? "--window"
     if command == "--bench" {
         return provide { std.tasks.PoolTasks } { hunter.catalog.bench() }
     }
