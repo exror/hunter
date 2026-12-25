@@ -17,7 +17,9 @@ pub enum Msg {
     Tick
 }
 
-pub const TICK: std.time.Duration = std.time.Duration { ns: 10000000000 }
+pub const TICK: std.time.Duration = std.time.Duration { ns: 1000000000 }
+/// Sorting the whole index takes a while, so a sorted window takes in changes this often.
+const SORTED_NS: u64 = 5000000000
 
 /// Row of a file after the index was replaced, since ids change; the first row when it's gone.
 pub fn row_of(ix: hunter.index.Index, hits: Vec<u32>, path: str) -> u64 {
@@ -38,6 +40,8 @@ pub struct State {
     ix: hunter.index.Index
     places: hunter.places.Places = hunter.places.Places {}
     source: hunter.store.Source = hunter.store.Source {}
+    live: hunter.live.Tracker = hunter.live.Tracker {}
+    applied_ns: u64 = 0
     query: str = ""
     hits: Vec<u32> = []
     bad_query: bool = false
@@ -81,14 +85,21 @@ fn next_theme(t: hunter.theme.Theme, own: hunter.theme.Theme) -> hunter.theme.Th
 
 /// Swap in a newer index, keeping the search and the selected file.
 fn tick(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, hunter.shell.Shell32 } {
-    let newer = s.source.poll()
+    let newer = s.source.poll(s.ix.scanned_at)
     if !(newer is .Some(_)) { return }
-    let kept = if s.selected < s.hits.len() { s.ix.path(s.hits[s.selected]) } else { "" }
+    let kept = selected_path(s)
     match move newer {
         .Some(ix) => { s.ix = ix },
         .None => {},
     }
-    // Every id has changed, so nothing computed from the old index may survive an unfinished search.
+    s.live.replay(s.ix.scanned_at)
+    show_again(mut s, kept)
+}
+
+fn selected_path(s: State) -> str { if s.selected < s.hits.len() { s.ix.path(s.hits[s.selected]) } else { "" } }
+
+/// Search again after the index changed. Old hits may point at entries that are gone, so none are kept.
+fn show_again(mut s: State, kept: str) needs { std.sys.Clock, std.tasks.Tasks } {
     s.hits = []
     if s.by != .Found { s.order = hunter.order.all(s.ix, s.by, s.down) }
     refresh(mut s)
@@ -237,7 +248,11 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     }
 }
 
-pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop } {
+pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, query: str, theme: hunter.theme.Theme) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, std.os.Libc } {
+    let w = watch.Watch.open(hunter.live.config()) ?? return 4
+    defer watch.Watch.close(move w)
+    // Without a watch the regular rescans still pick changes up.
+    if !source.root.is_empty() { let _ = w.attach(source.root) }
     let s = State { ix, source, places, query: query.clone(), theme, own: theme }
     refresh(mut s)
     let has_icon = false
@@ -255,6 +270,14 @@ pub fn open(move ix: hunter.index.Index, move source: hunter.store.Source, move 
         if !has_icon && r.is_open(0) {
             hunter.shell.set_icon("Hunter")
             has_icon = true
+        }
+        let now = std.perf.now_ns()
+        let kept = if s.live.waiting() || s.by != .Found { selected_path(s) } else { "" }
+        let ready = s.by == .Found || now - s.applied_ns > SORTED_NS
+        if s.live.pump(mut w, mut s.ix, mut s.source, ready) {
+            s.applied_ns = now
+            show_again(mut s, if kept.is_empty() { selected_path(s) } else { kept })
+            r.invalidate(0)
         }
     }
     if r.open_error_count() > 0 { 2 } else { 0 }

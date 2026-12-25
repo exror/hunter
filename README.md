@@ -57,7 +57,7 @@ hunter --window "$HOME" "" themes\ember.theme
 
 ## What's missing
 
-- New files can take about 10 minutes to appear. Hunter rescans in the background instead of watching for changes.
+- Files added while Hunter was closed appear once its first background rescan finishes. Later changes show up within seconds.
 - Folders that need administrator rights, such as `C:\Program Files\WindowsApps`, are skipped. Hunter tells you when that happens.
 - Direct NTFS indexing is only a timing command so far, and needs an elevated terminal.
 - No content search, bookmarks or exports.

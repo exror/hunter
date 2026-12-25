@@ -26,6 +26,7 @@ pub struct State {
     ix: hunter.index.Index
     places: hunter.places.Places = hunter.places.Places {}
     source: hunter.store.Source = hunter.store.Source {}
+    live: hunter.live.Tracker = hunter.live.Tracker {}
     theme: hunter.theme.Theme = hunter.theme.DARK
     visible: bool = false
     /// Set once the panel has had focus, so losing it can hide the panel.
@@ -111,14 +112,21 @@ fn hide(mut s: State) {
 
 /// Swap in a newer index, keeping the search and the selected file.
 fn tick(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, hunter.shell.Shell32 } {
-    let newer = s.source.poll()
+    let newer = s.source.poll(s.ix.scanned_at)
     if !(newer is .Some(_)) { return }
-    let kept = if s.selected < s.best.len() { s.ix.path(s.best[s.selected]) } else { "" }
+    let kept = selected_path(s)
     match move newer {
         .Some(ix) => { s.ix = ix },
         .None => {},
     }
-    // Every id has changed, so the old results can't stay, even while a search is unfinished.
+    s.live.replay(s.ix.scanned_at)
+    show_again(mut s, kept)
+}
+
+fn selected_path(s: State) -> str { if s.selected < s.best.len() { s.ix.path(s.best[s.selected]) } else { "" } }
+
+/// Search again after the index changed. Old results may point at entries that are gone, so none are kept.
+fn show_again(mut s: State, kept: str) needs { std.sys.Clock, std.tasks.Tasks } {
     s.best = []
     s.total = 0
     search(mut s)
@@ -206,7 +214,11 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 /// Stay in the background and show the panel on Ctrl+Space. Returns 3 when another app owns the shortcut.
-pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, theme: hunter.theme.Theme) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop } {
+pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move places: hunter.places.Places, theme: hunter.theme.Theme) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, std.os.Libc } {
+    let w = watch.Watch.open(hunter.live.config()) ?? return 4
+    defer watch.Watch.close(move w)
+    // Without a watch the regular rescans still pick changes up.
+    if !source.root.is_empty() { let _ = w.attach(source.root) }
     let s = State { ix, source, places, theme }
     let (screen_w, screen_h) = hunter.shell.screen()
     let origin = ui.app.Point.new((screen_w - WIDTH) / 2.0, screen_h * 0.2)
@@ -232,6 +244,12 @@ pub fn run(move ix: hunter.index.Index, move source: hunter.store.Source, move p
             // On Windows Blood's `cmd` modifier is the Ctrl key.
             let _ = r.with_window(0, { mut sh => registered = sh.register_hotkey(HOTKEY, VK_SPACE, ui.Mods { cmd: true }) })
             if !registered { return 3 }
+        }
+        if s.live.pump(mut w, mut s.ix, mut s.source, true) {
+            // Applying changes never moves an entry, so the selected one can still be named.
+            let kept = selected_path(s)
+            show_again(mut s, kept)
+            r.invalidate(0)
         }
         if s.visible && !raised { let _ = hunter.shell.raise(TITLE) }
         raised = s.visible

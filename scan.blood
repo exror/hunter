@@ -34,7 +34,10 @@ pub struct LongText { units: [u16; 32768] }
 
 /// Write a search pattern for a folder. Full paths get the `\\?\` form, which lifts the 260-character limit.
 /// That form is taken literally by Windows, so paths with `..` keep the ordinary one.
-fn set_pattern(mut out: LongText, folder: str) -> bool {
+fn set_pattern(mut out: LongText, folder: str) -> bool { set_path(mut out, folder, true) }
+
+/// The same for one exact path, or with `star` for everything in a folder.
+fn set_path(mut out: LongText, folder: str, star: bool) -> bool {
     let d: [u8] = folder
     let drive = d.len >= 3 && d[1] == 58 && (d[2] == 92 || d[2] == 47)
     let network = folder.starts_with("\\\\") && !folder.starts_with("\\\\?\\") && !folder.starts_with("\\\\.\\")
@@ -43,7 +46,7 @@ fn set_pattern(mut out: LongText, folder: str) -> bool {
         else if drive { "\\\\?\\$folder" }
         else if network { "\\\\?\\UNC\\${folder[2..folder.len()]}" }
         else { folder.clone() }
-    text.push(if text.ends_with("\\") || text.ends_with("/") { "*" } else { "\\*" })
+    if star { text.push(if text.ends_with("\\") || text.ends_with("/") { "*" } else { "\\*" }) }
     let units = std.utf16.utf8_to_utf16(text)
     if units.len() >= 32768 { return false }
     for i in 0..units.len() {
@@ -134,11 +137,50 @@ fn enters(attributes: u32, tag: u32) -> bool {
     (attributes & ATTR_REPARSE) == 0 || (tag != TAG_JUNCTION && tag != TAG_SYMLINK)
 }
 
+/// One file or folder as it is on disk right now.
+pub struct Found { name: str, dir: bool, enters: bool, size: u64, modified: i64 }
+
+/// `Unknown` means Windows wouldn't say, so nothing should be concluded from it.
+pub enum Look { Gone, Unknown, There { found: Found } }
+
+fn found_in(data: FindData) -> Found {
+    let len: u64 = 0
+    while len < 260 && data.name[len] != 0 { len = len + 1 }
+    let dir = (data.attributes & ATTR_DIRECTORY) != 0
+    Found {
+        name: std.utf16.utf16_to_utf8_lossy(data.name[0..len])
+        dir
+        enters: enters(data.attributes, data.tag)
+        size: if dir { 0 } else { (data.size_high.to_u64() << 32) | data.size_low.to_u64() }
+        modified: unix_ns(data.written[0], data.written[1])
+    }
+}
+
+pub fn look(path: str) -> Look needs { Files } {
+    let pattern = LongText { units: [0; 32768] }
+    if !set_path(mut pattern, path, false) { return .Unknown }
+    let data = blank()
+    let handle = Files.find_first(pattern, INFO_BASIC, mut data, 0, 0, 0)
+    if handle == INVALID_HANDLE {
+        let code = Files.last_error()
+        return if code == FILE_NOT_FOUND || code == PATH_NOT_FOUND { .Gone } else { .Unknown }
+    }
+    let _ = Files.find_close(handle)
+    .There { found: found_in(data) }
+}
+
 /// Index a folder tree. Folders that can't be read are listed, stay empty and are counted in `skipped`.
 pub fn folder(root: str) -> hunter.index.Index needs { Files } {
     let ix = hunter.index.Index.new()
+    let top = ix.add(root, hunter.index.NO_PARENT, true)
+    fill(mut ix, top)
+    ix
+}
+
+/// Add everything below a folder that is already in the index.
+pub fn fill(mut ix: hunter.index.Index, top: u32) needs { Files } {
     let pending = Vec<u32>.new()
-    pending.push(ix.add(root, hunter.index.NO_PARENT, true))
+    pending.push(top)
     let data = blank()
     let pattern = LongText { units: [0; 32768] }
     while !pending.is_empty() {
@@ -168,7 +210,6 @@ pub fn folder(root: str) -> hunter.index.Index needs { Files } {
         }
         let _ = Files.find_close(handle)
     }
-    ix
 }
 
 test "file times convert to unix time" {

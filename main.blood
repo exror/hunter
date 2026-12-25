@@ -1,6 +1,6 @@
 namespace hunter
 
-const USAGE: str = "usage:\n  hunter FOLDER QUERY                      print matching paths\n  hunter --window [FOLDER] [QUERY] [THEME] open the search window\n  hunter --background [FOLDER] [THEME]     wait for Ctrl+Space\n  hunter --start-at-sign-in on|off         run in the background after sign-in\n  hunter --read-volume [DRIVE]             time an NTFS read (elevated)\n  hunter --bench                           time a million-entry search\n  hunter --time FOLDER QUERY...            time searches over real files\nTHEME is light, dark, dracula or a theme file.\n"
+const USAGE: str = "usage:\n  hunter FOLDER QUERY                      print matching paths\n  hunter --window [FOLDER] [QUERY] [THEME] open the search window\n  hunter --background [FOLDER] [THEME]     wait for Ctrl+Space\n  hunter --start-at-sign-in on|off         run in the background after sign-in\n  hunter --read-volume [DRIVE]             time an NTFS read (elevated)\n  hunter --bench                           time a million-entry search\n  hunter --time FOLDER QUERY...            time searches over real files\n  hunter --follow FOLDER                   follow changes for 12 s, then check against a new scan\nTHEME is light, dark, dracula or a theme file.\n"
 
 fn complain(text: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_err_bytes(text)
@@ -34,25 +34,28 @@ fn print_matches(root: str, query: str) -> u8 needs { std.sys.Clock, std.sys.Fs,
 }
 
 /// Rescan a folder and replace its saved index.
-fn update_index(root: str) -> u8 needs { std.sys.Env, std.sys.Fs, hunter.scan.Files } {
+fn update_index(root: str) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Files } {
     let .Some(path) = hunter.store.path_for(root) else { return 2 }
     // An unreadable folder, such as an unplugged drive, must not wipe a good index.
     if (try std.sys.Fs.list(root)) is .Err(_) { return 1 }
-    if hunter.store.save(path, hunter.scan.folder(root)) { 0 } else { 1 }
+    if hunter.store.save(path, scan_now(root)) { 0 } else { 1 }
 }
 
-/// Open the saved index at once and refresh it in a separate process, or scan now if there is none.
-fn open_index(root: str) -> hunter.index.Index needs { std.sys.Env, std.sys.Fs, std.sys.Process, hunter.scan.Files, hunter.shell.Shell32 } {
+fn scan_now(root: str) -> hunter.index.Index needs { std.sys.Clock, hunter.scan.Files } {
+    let began = std.sys.Clock.wall().ns
+    let ix = hunter.scan.folder(root)
+    ix.scanned_at = began
+    ix
+}
+
+/// Open the saved index at once, or scan now if there is none. `Source.poll` refreshes it afterwards.
+fn open_index(root: str) -> hunter.index.Index needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Files } {
     let .Some(path) = hunter.store.path_for(root) else { return hunter.scan.folder(root) }
     let saved = hunter.store.load(path, root)
     match move saved {
-        .Some(ix) => {
-            let exe = std.sys.Process.self_path() ?? ""
-            if !exe.is_empty() { let _ = hunter.shell.run_hidden(exe, "--update-index ${hunter.shell.quoted(root)}") }
-            ix
-        },
+        .Some(ix) => ix,
         .None => {
-            let ix = hunter.scan.folder(root)
+            let ix = scan_now(root)
             let _ = hunter.store.save(path, ix)
             ix
         },
@@ -94,6 +97,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         let ix = provide { hunter.scan.Files } { hunter.scan.folder(root) }
         return provide { std.tasks.PoolTasks } { hunter.catalog.time_searches(ix, queries) }
     }
+    if command == "--follow" {
+        let root = std.sys.Env.arg(1) ?? "."
+        return provide { hunter.scan.Files, std.os.Libc } { hunter.live.follow(root, 12) }
+    }
     if command == "--read-volume" {
         let drive = std.sys.Env.arg(1) ?? "C"
         return provide { hunter.volume.Win32 } { hunter.volume.report(drive) }
@@ -108,7 +115,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         let source = hunter.store.follow(root)
         let ix = provide { hunter.scan.Files, hunter.shell.Shell32 } { open_index(root) }
         let places = hunter.places.of_user()
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop } { hunter.window.open(move ix, move source, move places, query, theme) }
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, std.os.Libc } { hunter.window.open(move ix, move source, move places, query, theme) }
     }
     if command == "--update-index" {
         let root = std.sys.Env.arg(1) ?? ""
@@ -134,7 +141,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         let source = hunter.store.follow(root)
         let ix = provide { hunter.scan.Files, hunter.shell.Shell32 } { open_index(root) }
         let places = hunter.places.of_user()
-        let code = provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop } { hunter.panel.run(move ix, move source, move places, theme) }
+        let code = provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, std.os.Libc } { hunter.panel.run(move ix, move source, move places, theme) }
         if code == 3 { complain("hunter: another app already uses Ctrl+Space\n") }
         return code
     }

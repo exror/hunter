@@ -15,6 +15,8 @@ pub struct Index {
     times: Vec<i64> = []
     /// Folders that couldn't be read, so whatever they hold is missing here.
     skipped: u64 = 0
+    /// When the scan began, in nanoseconds since 1970. Changes after this may not be in it.
+    scanned_at: i64 = 0
 }
 
 pub fn Index.new() -> Index { Index {} }
@@ -46,6 +48,27 @@ pub fn Index.add(mut ix: Index, name: str, parent: u32, dir: bool) -> u32 {
 /// Hide a deleted entry; ids of other entries stay valid.
 pub fn Index.remove(mut ix: Index, id: u32) {
     ix.live[id.to_u64()] = false
+}
+
+/// Hide an entry and everything below it. Children always come after their folder, so one pass finds them all.
+pub fn Index.remove_tree(mut ix: Index, id: u32) {
+    ix.live[id.to_u64()] = false
+    if !ix.dirs[id.to_u64()] { return }
+    for i in (id.to_u64() + 1)..ix.len() {
+        let parent = ix.parents[i]
+        if ix.live[i] && parent != NO_PARENT && !ix.live[parent.to_u64()] { ix.live[i] = false }
+    }
+}
+
+/// The live entry with exactly this name directly inside a folder.
+pub fn Index.child(ix: Index, parent: u32, name: str) -> Option<u32> {
+    let want: [u8] = name
+    for i in (parent.to_u64() + 1)..ix.len() {
+        if ix.parents[i] == parent && ix.live[i] && ix.names.view_of()[ix.starts[i]..ix.starts[i + 1]] == want {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
 }
 
 pub fn Index.set_parent(mut ix: Index, id: u32, parent: u32) {
@@ -136,6 +159,22 @@ test "paths follow parent links" {
     assert ix.path(file) == "C:\\Docs\\March Report.txt"
     assert ix.folder(file) == "C:\\Docs"
     assert ix.folder(root) == ""
+}
+
+test "removing a folder hides everything inside it and nothing else" {
+    let ix = Index.new()
+    let root = ix.add("C:", NO_PARENT, true)
+    let old = ix.add("old", root, true)
+    let keep = ix.add("keep", root, true)
+    let deep = ix.add("deep", old, true)
+    let lost = ix.add("a.txt", deep, false)
+    let safe = ix.add("a.txt", keep, false)
+    ix.remove_tree(old)
+    assert !ix.is_live(old) && !ix.is_live(deep) && !ix.is_live(lost)
+    assert ix.is_live(keep) && ix.is_live(safe)
+    assert ix.child(root, "old") is .None
+    assert ix.child(keep, "a.txt") == .Some(safe)
+    assert ix.child(root, "KEEP") is .None
 }
 
 test "search ignores case, needs every term and skips removed entries" {

@@ -1,8 +1,8 @@
 namespace hunter.store
 
-/// "HUNTIDX2", read as a little-endian number. Change the last digit when the layout changes.
-const MAGIC: u64 = 0x3258_4449_544e_5548
-const HEADER: u64 = 32
+/// "HUNTIDX3", read as a little-endian number. Change the last digit when the layout changes.
+const MAGIC: u64 = 0x3358_4449_544e_5548
+const HEADER: u64 = 40
 /// Name length, parent, size, time and flags for one entry.
 const PER_ENTRY: u64 = 25
 const FLAG_DIR: u8 = 1
@@ -16,7 +16,7 @@ fn u32_at(d: [u8], at: u64) -> u32 {
 
 fn u64_at(d: [u8], at: u64) -> u64 { u32_at(d, at).to_u64() | (u32_at(d, at + 4).to_u64() << 32) }
 
-/// Layout: magic, entry count, name bytes, unreadable folders, then one fixed-size record per entry, then all names.
+/// Layout: magic, entry count, name bytes, unreadable folders, scan start, then one fixed-size record per entry, then all names.
 pub fn encode(ix: hunter.index.Index) -> std.bytes.Bytes {
     let count = ix.len()
     let out = std.bytes.Bytes.with_capacity(HEADER + count * PER_ENTRY + ix.names.len())
@@ -24,6 +24,7 @@ pub fn encode(ix: hunter.index.Index) -> std.bytes.Bytes {
     out.push_u64_le(count)
     out.push_u64_le(ix.names.len())
     out.push_u64_le(ix.skipped)
+    out.push_u64_le(ix.scanned_at.to_u64())
     for i in 0..count {
         out.push_u32_le((ix.starts[i + 1] - ix.starts[i]).to_u32())
         out.push_u32_le(ix.parents[i])
@@ -51,6 +52,7 @@ pub fn decode(d: [u8]) -> hunter.index.Index fails { BadIndex } {
         dirs: Vec<bool>.with_capacity(count), live: Vec<bool>.with_capacity(count)
         sizes: Vec<u64>.with_capacity(count), times: Vec<i64>.with_capacity(count)
         skipped: u64_at(d, 24)
+        scanned_at: u64_at(d, 32).to_i64()
     }
     let end: u64 = 0
     ix.starts.push(0)
@@ -99,9 +101,17 @@ pub struct Source {
     /// Date of the copy in use.
     stamp: i64 = 0
     next_scan_ns: u64 = 0
+    last_scan_ns: u64 = 0
 }
 
 const RESCAN_NS: u64 = 600000000000
+/// Shortest time between two rescans, however often one is asked for.
+const RESCAN_GAP_NS: u64 = 60000000000
+
+/// Bring the next rescan forward, because changes were lost.
+pub fn Source.rescan_soon(mut s: Source) {
+    s.next_scan_ns = std.num.min(s.next_scan_ns, s.last_scan_ns + RESCAN_GAP_NS)
+}
 
 fn stamp_of(path: str) -> i64 needs { std.sys.Fs } {
     let st = std.sys.Fs.stat(path) ?? return 0
@@ -109,24 +119,29 @@ fn stamp_of(path: str) -> i64 needs { std.sys.Fs } {
 }
 
 /// Call before opening the index: a copy that lands in between is then noticed instead of missed.
+/// The first `poll` starts a rescan. By then changes are being watched, so none fall between the two.
 pub fn follow(root: str) -> Source needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(path) = path_for(root) else { return Source {} }
     let stamp = stamp_of(path)
-    Source { path, root: root.clone(), exe: std.sys.Process.self_path() ?? "", stamp, next_scan_ns: std.perf.now_ns() + RESCAN_NS }
+    Source { path, root: root.clone(), exe: std.sys.Process.self_path() ?? "", stamp }
 }
 
-/// The newer index, if one has been saved. Also starts the next background rescan when it is due.
-pub fn Source.poll(mut s: Source) -> Option<hunter.index.Index> needs { std.sys.Fs, hunter.shell.Shell32 } {
+/// An index whose scan began after `current`, if one has been saved. Also starts the next rescan when it is due.
+pub fn Source.poll(mut s: Source, current: i64) -> Option<hunter.index.Index> needs { std.sys.Fs, hunter.shell.Shell32 } {
     if s.path.is_empty() { return .None }
     let now = std.perf.now_ns()
     if now >= s.next_scan_ns && !s.exe.is_empty() {
         s.next_scan_ns = now + RESCAN_NS
+        s.last_scan_ns = now
         let _ = hunter.shell.run_hidden(s.exe, "--update-index ${hunter.shell.quoted(s.root)}")
     }
     let stamp = stamp_of(s.path)
     if stamp == 0 || stamp == s.stamp { return .None }
     s.stamp = stamp
-    load(s.path, s.root)
+    let newer = load(s.path, s.root)
+    // A slow, older scan can finish after a newer one.
+    let fresh = match newer { .Some(ix) => ix.scanned_at > current, .None => false }
+    if fresh { newer } else { .None }
 }
 
 /// Replace the saved index in one step, so a crash can't leave half a file.
@@ -148,6 +163,7 @@ fn sample() -> hunter.index.Index {
     let gone = ix.add("old.txt", root, false)
     ix.remove(gone)
     ix.skipped = 3
+    ix.scanned_at = 1798185065483886000
     ix
 }
 
@@ -155,6 +171,7 @@ test "a saved index comes back the same" {
     let data = encode(sample())
     let ix = decode(data.view_of())?
     assert ix.len() == 4
+    assert ix.scanned_at == 1798185065483886000
     assert ix.skipped == 3 && ix.gap_text() == "3 folders couldn't be read"
     assert ix.path(2) == "C:\\Home\\Docs\\\u{c9}t\u{e9} Plan.TXT"
     assert ix.size(2) == 5000000000 && ix.modified(2) == 946684800000000000

@@ -1,0 +1,206 @@
+namespace hunter.live
+
+/// Bring one path in the index up to date with the disk. An event only says where to look; the disk decides.
+/// `created` means a folder may be new or replaced, so its contents are read again: Windows reports a folder
+/// that was moved in, but not the files that came with it.
+pub fn refresh(mut ix: hunter.index.Index, path: str, created: bool) needs { hunter.scan.Files } {
+    let here = ix.name(0)
+    while here.ends_with("\\") { here = here[0..here.len() - 1].clone() }
+    let low = hunter.fold.text(path)
+    let base = hunter.fold.text(here)
+    base.push("\\")
+    if !low.starts_with(base) || low.len() == base.len() { return }
+    let rest = path[base.len()..path.len()].clone()
+    let parts = Vec<str>.new()
+    for part in rest.split("\\") { if !part.is_empty() { parts.push(part.clone()) } }
+
+    let at: u32 = 0
+    for i in 0..parts.len() {
+        let last = i + 1 == parts.len()
+        here.push("\\")
+        here.push(parts[i])
+        let known = ix.child(at, parts[i])
+        if !last && known is .Some(id) {
+            at = id
+            continue
+        }
+        // Either the path itself, or its highest folder that isn't indexed yet.
+        match hunter.scan.look(here) {
+            .Unknown => return,
+            .Gone => {
+                if known is .Some(id) { ix.remove_tree(id) }
+                return
+            },
+            .There { found } => {
+                put(mut ix, at, known, parts[i], found, created && last)
+                return
+            },
+        }
+    }
+}
+
+fn put(mut ix: hunter.index.Index, parent: u32, known: Option<u32>, asked: str, found: hunter.scan.Found, reread: bool) needs { hunter.scan.Files } {
+    let entry = known
+    if found.name != asked {
+        // Renamed only in upper or lower case: the old spelling is no longer there.
+        if entry is .Some(id) { ix.remove_tree(id) }
+        entry = ix.child(parent, found.name)
+    }
+    if entry is .Some(id) {
+        if ix.is_dir(id) == found.dir && !(reread && found.enters) {
+            ix.set_facts(id, found.size, found.modified)
+            return
+        }
+        ix.remove_tree(id)
+    }
+    let id = ix.add(found.name, parent, found.dir)
+    ix.set_facts(id, found.size, found.modified)
+    if found.enters { hunter.scan.fill(mut ix, id) }
+}
+
+struct Change { path: str, created: bool, when: i64 }
+
+/// Changes waiting to be applied, and a log of recent ones to replay onto a newer index.
+pub struct Tracker {
+    queue: Vec<Change> = []
+    at: u64 = 0
+    log: Vec<Change> = []
+}
+
+const SLICE_NS: u64 = 8000000
+const MAX_WAITING: u64 = 20000
+const MAX_LOG: u64 = 100000
+/// File dates and the clock can disagree slightly, so replay a little more than needed.
+const OVERLAP_NS: i64 = 2000000000
+
+/// Collect new changes and, when `apply` is set, work through the queue for a few milliseconds.
+/// True when the index changed. Anything lost or too much to follow asks for a full rescan instead.
+pub fn Tracker.pump(mut t: Tracker, mut w: watch.Watch, mut ix: hunter.index.Index, mut source: hunter.store.Source, apply: bool) -> bool needs { hunter.scan.Files, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let batch: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    if (try w.next_batch(mut batch, 0)) is .Err(_) { source.rescan_soon() }
+    if w.take_overflow(mut lost) > 0 { source.rescan_soon() }
+    if !batch.is_empty() {
+        let when = std.sys.Clock.wall().ns
+        for e in batch {
+            let created = e.kind is .Create
+            t.queue.push(Change { path: e.path.clone(), created, when })
+            t.log.push(Change { path: e.path.clone(), created, when })
+        }
+    }
+    if t.queue.len() - t.at > MAX_WAITING || t.log.len() > MAX_LOG {
+        t.queue.clear()
+        t.log.clear()
+        t.at = 0
+        source.rescan_soon()
+    }
+    if !apply || t.at == t.queue.len() { return false }
+    let start = std.perf.now_ns()
+    while t.at < t.queue.len() && std.perf.now_ns() - start < SLICE_NS {
+        let path = t.queue[t.at].path.clone()
+        refresh(mut ix, path, t.queue[t.at].created)
+        t.at = t.at + 1
+    }
+    if t.at == t.queue.len() {
+        t.queue.clear()
+        t.at = 0
+    }
+    true
+}
+
+pub fn Tracker.waiting(t: Tracker) -> bool { t.at < t.queue.len() }
+
+/// After loading an index whose scan began at `since`: apply again whatever changed from then on.
+pub fn Tracker.replay(mut t: Tracker, since: i64) {
+    let from = since - OVERLAP_NS
+    let kept = Vec<Change>.new()
+    t.queue.clear()
+    t.at = 0
+    for c in t.log {
+        if c.when >= from {
+            kept.push(Change { path: c.path.clone(), created: c.created, when: c.when })
+            t.queue.push(Change { path: c.path.clone(), created: c.created, when: c.when })
+        }
+    }
+    // Older changes are part of the loaded scan.
+    t.log = kept
+}
+
+test "only changes since the scan began are replayed" {
+    let t = Tracker {}
+    for i in 0..5i64 { t.log.push(Change { path: "C:\\$i", created: true, when: i * 10000000000 }) }
+    t.replay(30000000000)
+    assert t.queue.len() == 2 && t.log.len() == 2 && t.waiting()
+    assert t.queue[0].path == "C:\\3"
+}
+
+pub fn config() -> watch.Config { watch.Config { ignore: [], coalesce_ms: 50, gitignore: false } }
+
+fn live_paths(ix: hunter.index.Index) -> Vec<str> {
+    let out = Vec<str>.new()
+    for i in 0..ix.len() {
+        if ix.is_live(i.to_u32()) { out.push(ix.path(i.to_u32())) }
+    }
+    out.sort()
+    out
+}
+
+/// Follow a folder for some seconds, then compare the result with a completely new scan.
+/// Exit codes: 0 identical, 1 different, 4 couldn't watch.
+pub fn follow(root: str, seconds: u64) -> u8 needs { hunter.scan.Files, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try { compare(root, seconds)? } catch { std.sys.IoError { .. } => 4 }
+}
+
+fn compare(root: str, seconds: u64) -> u8 needs { hunter.scan.Files, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let w = watch.Watch.open(config())?
+    defer watch.Watch.close(move w)
+    // Listen before scanning, so nothing can change unseen in between.
+    if w.attach(root) is .None { return 4 }
+    let ix = hunter.scan.folder(root)
+    std.sys.Stdio.write_out("following ${ix.len()} items\n")?
+    let until = std.perf.now_ns() + seconds * 1000000000
+    let batch: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    let events: u64 = 0
+    let overflows: u64 = 0
+    let busy: u64 = 0
+    while std.perf.now_ns() < until {
+        let _ = w.next_batch(mut batch, 200)?
+        let dropped = w.take_overflow(mut lost)
+        lost.clear()
+        let start = std.perf.now_ns()
+        if dropped > 0 {
+            // Some changes were never reported, so only a new scan can be trusted. The app does this in the background.
+            overflows = overflows + dropped
+            ix = hunter.scan.folder(root)
+        }
+        for e in batch { refresh(mut ix, e.path, e.kind is .Create) }
+        if !batch.is_empty() { busy = busy + (std.perf.now_ns() - start) }
+        events = events + batch.len()
+        batch.clear()
+    }
+    let mine = live_paths(ix)
+    let real = live_paths(hunter.scan.folder(root))
+    std.sys.Stdio.write_out("$events changes in ${busy / 1000000} ms, $overflows overflows; followed ${mine.len()}, on disk ${real.len()}\n")?
+    let wrong: u64 = 0
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < mine.len() || b < real.len() {
+        let order = if a == mine.len() { std.Ordering.Greater } else if b == real.len() { std.Ordering.Less } else { std.text.cmp(mine[a], real[b]) }
+        match order {
+            .Equal => { a = a + 1; b = b + 1 },
+            .Less => {
+                if wrong < 10 { std.sys.Stdio.write_out("not on disk: ${mine[a]}\n")? }
+                wrong = wrong + 1
+                a = a + 1
+            },
+            .Greater => {
+                if wrong < 10 { std.sys.Stdio.write_out("MISSED: ${real[b]}\n")? }
+                wrong = wrong + 1
+                b = b + 1
+            },
+        }
+    }
+    std.sys.Stdio.write_out("differences: $wrong\n")?
+    if wrong == 0 { 0 } else { 1 }
+}
