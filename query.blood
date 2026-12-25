@@ -3,6 +3,8 @@ namespace hunter.query
 /// One step of a compiled query, in postfix order.
 pub enum Op {
     Text { needle: str, wild: bool, path: bool }
+    /// A name ending, from a wildcard such as `*.txt`.
+    Ends { tail: str }
     /// File extensions, each stored as ".jpg".
     Ext { any: Vec<str> }
     /// File size in bytes, both ends included.
@@ -100,6 +102,13 @@ fn push_term(mut p: Parser, text: str, wild: bool, path: bool, at: u64) fails { 
             p.ops.push(Op.And)
         }
         return
+    }
+    if wild && !path && text.starts_with("*") {
+        let tail = text[1..text.len()].clone()
+        if !tail.contains("*") && !tail.contains("?") {
+            p.ops.push(Op.Ends { tail })
+            return
+        }
     }
     p.ops.push(Op.Text { needle: text.clone(), wild, path })
 }
@@ -238,6 +247,35 @@ pub fn glob(pat: [u8], text: [u8]) -> bool {
     pat[0] == text[0] && glob(pat[1..pat.len], text[1..text.len])
 }
 
+/// Plain words every match must have in its name.
+/// Any `|`, or a `!` in front of a group, makes that unsafe to claim, so those return none.
+pub fn required(ops: Vec<Op>) -> Vec<str> {
+    let words = Vec<str>.new()
+    for i in 0..ops.len() {
+        match ops[i] {
+            .Or => return [],
+            .Not => {
+                if i == 0 || ops[i - 1] is .And | .Not { return [] }
+            },
+            .Text { needle, wild, path } => {
+                let negated = i + 1 < ops.len() && ops[i + 1] is .Not
+                if !negated && !wild && !path && !needle.is_empty() { words.push(needle.clone()) }
+            },
+            // Endings are checked properly afterwards; here they only narrow down where to look.
+            .Ends { tail } => {
+                let negated = i + 1 < ops.len() && ops[i + 1] is .Not
+                if !negated && !tail.is_empty() { words.push(tail.clone()) }
+            },
+            .Ext { any } => {
+                let negated = i + 1 < ops.len() && ops[i + 1] is .Not
+                if !negated && any.len() == 1 { words.push(any[0].clone()) }
+            },
+            _ => {},
+        }
+    }
+    words
+}
+
 /// Whether any term has to be matched against the full path.
 pub fn uses_path(ops: Vec<Op>) -> bool {
     for op in ops {
@@ -246,19 +284,77 @@ pub fn uses_path(ops: Vec<Op>) -> bool {
     false
 }
 
+/// Whether any term asks about file size.
+pub fn uses_size(ops: Vec<Op>) -> bool {
+    for op in ops {
+        if op is .Size { .. } { return true }
+    }
+    false
+}
+
+/// Whether any wildcard has to be matched against the full path.
+pub fn uses_wild_path(ops: Vec<Op>) -> bool {
+    for op in ops {
+        if op is .Text { wild: true, path: true, .. } { return true }
+    }
+    false
+}
+
+const NO: u8 = 0
+const YES: u8 = 1
+/// Holds when the name starts with whatever follows the term's last backslash.
+const BY_NAME: u8 = 2
+
+fn after_slash(needle: [u8]) -> u64 {
+    let at = needle.len
+    while at > 0 && needle[at - 1] != 92 { at = at - 1 }
+    at
+}
+
+/// Decide each path term for a whole folder at once. `folder` ends with a backslash.
+/// Names can't contain a backslash, so a term is either inside the folder path or runs from its end into the name.
+pub fn settle(ops: Vec<Op>, folder: [u8], mut inside: Vec<u8>) {
+    inside.clear()
+    for op in ops {
+        inside.push(match op {
+            .Text { needle, wild, path } => {
+                let n: [u8] = needle
+                let cut = after_slash(n)
+                if !path || wild { NO }
+                else if contains(folder, n) { YES }
+                else if cut < n.len && folder.len >= cut && folder[folder.len - cut..folder.len] == n[0..cut] { BY_NAME }
+                else { NO }
+            },
+            _ => NO,
+        })
+    }
+}
+
 /// Evaluate against an already lowercased name and full path. `stack` is scratch space to reuse between calls.
 pub fn matches(ops: Vec<Op>, name: [u8], path: [u8], facts: Facts, mut stack: Vec<bool>) -> bool {
+    matches_in(ops, name, path, [], facts, mut stack)
+}
+
+/// Like `matches`, given what `settle` decided for the folder. `path` is then only read by path wildcards.
+pub fn matches_in(ops: Vec<Op>, name: [u8], path: [u8], inside: [u8], facts: Facts, mut stack: Vec<bool>) -> bool {
     stack.clear()
-    for op in ops {
-        match op {
+    for step in 0..ops.len() {
+        match ops[step] {
             .Text { needle, wild, path: on_path } => {
                 let n: [u8] = needle
-                let hit = if on_path {
+                let hit = if on_path && !wild && step < inside.len {
+                    let rest = n[after_slash(n)..n.len]
+                    inside[step] == YES || (inside[step] == BY_NAME && name.len >= rest.len && name[0..rest.len] == rest)
+                } else if on_path {
                     if wild { glob(n, path) } else { contains(path, n) }
                 } else {
                     if wild { glob(n, name) } else { contains(name, n) }
                 }
                 stack.push(hit)
+            },
+            .Ends { tail } => {
+                let t: [u8] = tail
+                stack.push(name.len >= t.len && name[name.len - t.len..name.len] == t)
             },
             .Ext { any } => {
                 let hit = false
@@ -321,6 +417,21 @@ test "wildcards match the whole name" {
     assert hit("*.mp3", "c:\\song.mp3")?
     assert !hit("*.mp3", "c:\\song.mp3.bak")?
     assert hit("s?ng.*", "c:\\song.mp3")?
+    assert hit("*", "c:\\song.mp3")?
+    assert hit("*song.mp3", "c:\\song.mp3")?
+    assert !hit("*a song.mp3", "c:\\song.mp3")?
+    assert hit("!*.mp3 | *.MP3", "c:\\song.mp3")?
+}
+
+test "a required word is only claimed when every match must contain it" {
+    assert required(parse("a report size:>1kb")?) == ["a", "report"]
+    assert required(parse("cat !catalogue")?) == ["cat"]
+    assert required(parse("cat | dog")?).is_empty()
+    assert required(parse("!<cat dog>")?).is_empty()
+    assert required(parse("*.txt \\music")?) == [".txt"]
+    assert required(parse("ext:exe !*.dll")?) == [".exe"]
+    assert required(parse("ext:exe;dll")?).is_empty()
+    assert required(parse("!cat")?).is_empty()
 }
 
 test "ext takes a list and only matches files" {

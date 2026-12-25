@@ -127,8 +127,8 @@ pub fn marked<M>(mut v: ui.View<M>, name: str, query: str, plain: ui.StyleId, ho
 
 /// A result's folder as shown on screen: shortened, or in full for the selected result.
 pub fn folder_text(places: hunter.places.Places, folder: str, selected: bool, width: f32) -> str {
-    // About 6.4 points per character at these text sizes.
-    let max = std.num.max((width / 6.4).to_i64(), 12).to_u64()
+    // Paths average just under 5.9 points per character at these text sizes.
+    let max = std.num.max((width / 5.9).to_i64(), 12).to_u64()
     if selected { hunter.places.fit(folder, max) } else { hunter.places.fit(places.short(folder), max) }
 }
 

@@ -1,6 +1,6 @@
 namespace hunter
 
-const USAGE: str = "usage:\n  hunter FOLDER QUERY                      print matching paths\n  hunter --window [FOLDER] [QUERY] [THEME] open the search window\n  hunter --background [FOLDER] [THEME]     wait for Ctrl+Space\n  hunter --start-at-sign-in on|off         run in the background after sign-in\n  hunter --read-volume [DRIVE]             time an NTFS read (elevated)\n  hunter --bench                           time a million-entry search\nTHEME is light, dark, dracula or a theme file.\n"
+const USAGE: str = "usage:\n  hunter FOLDER QUERY                      print matching paths\n  hunter --window [FOLDER] [QUERY] [THEME] open the search window\n  hunter --background [FOLDER] [THEME]     wait for Ctrl+Space\n  hunter --start-at-sign-in on|off         run in the background after sign-in\n  hunter --read-volume [DRIVE]             time an NTFS read (elevated)\n  hunter --bench                           time a million-entry search\n  hunter --time FOLDER QUERY...            time searches over real files\nTHEME is light, dark, dracula or a theme file.\n"
 
 fn complain(text: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_err_bytes(text)
@@ -55,6 +55,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
     }
     if command == "--bench" {
         return provide { std.tasks.PoolTasks } { hunter.catalog.bench() }
+    }
+    if command == "--time" {
+        let root = std.sys.Env.arg(1) ?? "."
+        let queries = Vec<str>.new()
+        let at: u64 = 2
+        while std.sys.Env.arg(at) is .Some(query) {
+            queries.push(query.clone())
+            at = at + 1
+        }
+        let ix = provide { hunter.scan.Files } { hunter.scan.folder(root) }
+        return provide { std.tasks.PoolTasks } { hunter.catalog.time_searches(ix, queries) }
     }
     if command == "--read-volume" {
         let drive = std.sys.Env.arg(1) ?? "C"

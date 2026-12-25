@@ -43,8 +43,26 @@ fn score(name: [u8], text: [u8]) -> u64 {
     class * 0x1_0000_0000 + name.len
 }
 
-/// The `count` best hits in one pass, without sorting them all.
-fn best_of(ix: hunter.index.Index, hits: Vec<u32>, query: str, count: u64) -> Vec<u32> {
+const BLOCK: u64 = 32768
+
+/// The `count` best hits. Large results are ranked in blocks on all cores, then the block winners are ranked again.
+pub fn best(ix: hunter.index.Index, hits: Vec<u32>, query: str, count: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    if hits.len() <= BLOCK { return best_of(ix, hits.view_of(), query, count) }
+    let starts = Vec<u64>.new()
+    let at: u64 = 0
+    while at < hits.len() {
+        starts.push(at)
+        at = at + BLOCK
+    }
+    let winners = Vec<u32>.new()
+    for part in std.tasks.par_map_dynamic(starts.view_of(), 1, { from =>
+        best_of(ix, hits.view_of()[from..std.num.min(from + BLOCK, hits.len())], query, count)
+    }) { winners.append_copy(part) }
+    best_of(ix, winners.view_of(), query, count)
+}
+
+/// One pass over some hits, without sorting them all. Ties keep their order.
+fn best_of(ix: hunter.index.Index, hits: [u32], query: str, count: u64) -> Vec<u32> {
     let lower = std.text.ascii_lower_str(query)
     let text: [u8] = lower
     let top = Vec<(u64, u32)>.new()
@@ -77,7 +95,7 @@ fn search(mut s: State) needs { std.tasks.Tasks } {
         let ops = hunter.query.parse(s.query)?
         let hits = hunter.catalog.find(s.ix, ops)
         s.total = hits.len()
-        s.best = best_of(s.ix, hits, s.query.trim().clone(), SHOWN)
+        s.best = best(s.ix, hits, s.query.trim().clone(), SHOWN)
     } catch {
         // Half-typed: keep the last results.
         hunter.query.Unfinished { .. } => {},
@@ -211,6 +229,17 @@ test "best matches put prefixes first, then short names, and stay capped" {
     let long = ix.add("map of town.txt", root, false)
     let short = ix.add("Map.txt", root, false)
     let hits: Vec<u32> = [far, long, short]
-    assert best_of(ix, hits, "MAP", 7) == [short, long, far]
-    assert best_of(ix, hits, "map", 2) == [short, long]
+    assert best_of(ix, hits.view_of(), "MAP", 7) == [short, long, far]
+    assert best_of(ix, hits.view_of(), "map", 2) == [short, long]
+}
+
+test "ranking in blocks picks the same winners as one pass" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    let hits = Vec<u32>.new()
+    for i in 0..100000u64 { hits.push(ix.add(if i % 9 == 0 { "map $i" } else { "old map ${i % 500}" }, root, false)) }
+    provide { std.tasks.PoolTasks } {
+        assert best(ix, hits, "map", 7) == best_of(ix, hits.view_of(), "map", 7)
+        assert best(ix, hits, "old", 7) == best_of(ix, hits.view_of(), "old", 7)
+    }
 }
