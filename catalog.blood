@@ -94,7 +94,7 @@ fn Checker.passes(mut c: Checker, ix: hunter.index.Index, ops: Vec<hunter.query.
     let parent = ix.parent(id)
     // A root's name is its whole path.
     if !c.on_path || parent == hunter.index.NO_PARENT {
-        return hunter.query.matches(ops, name, name, facts, mut c.stack)
+        return hunter.query.matches(ops, name, ix.raw_name(id), name, facts, mut c.stack)
     }
     if !c.has_folder || parent != c.folder {
         let path = hunter.fold.text(ix.path(parent))
@@ -110,7 +110,7 @@ fn Checker.passes(mut c: Checker, ix: hunter.index.Index, ops: Vec<hunter.query.
         c.path.truncate(c.folder_len)
         c.path.push_bytes(name)
     }
-    hunter.query.matches_in(ops, name, c.path.view_of(), c.inside.view_of(), facts, mut c.stack)
+    hunter.query.matches_in(ops, name, ix.raw_name(id), c.path.view_of(), c.inside.view_of(), facts, mut c.stack)
 }
 
 fn find_chunk(ix: hunter.index.Index, ops: Vec<hunter.query.Op>, word: Option<str>, from: u64) -> Vec<u32> {
@@ -196,7 +196,7 @@ fn find_plainly(ix: hunter.index.Index, ops: Vec<hunter.query.Op>) -> Vec<u32> {
         if !ix.is_live(id) { continue }
         let path = hunter.fold.text(ix.path(id))
         let facts = hunter.query.Facts { size: ix.size(id), dir: ix.is_dir(id), modified: ix.modified(id) }
-        if hunter.query.matches(ops, ix.folded_name(id), path, facts, mut stack) { hits.push(id) }
+        if hunter.query.matches(ops, ix.folded_name(id), ix.raw_name(id), path, facts, mut stack) { hits.push(id) }
     }
     hits
 }
@@ -303,7 +303,7 @@ test "folder searches see every item's real path, in any order" {
             let id = i.to_u32()
             let path = hunter.fold.text(ix.path(id))
             let facts = hunter.query.Facts { dir: ix.is_dir(id) }
-            if hunter.query.matches(ops, ix.folded_name(id), path, facts, mut stack) { want.push(id) }
+            if hunter.query.matches(ops, ix.folded_name(id), ix.raw_name(id), path, facts, mut stack) { want.push(id) }
         }
         provide { std.tasks.PoolTasks } { assert find(ix, ops) == want }
     }

@@ -40,6 +40,8 @@ hunter --start-at-sign-in on        # run in the background after sign-in ("off"
 | `"two words"` | exact text |
 | `*.mp3`, `s?ng*` | wildcards, matched against the whole name |
 | `\music\ live` | a backslash searches the full path |
+| `path:work` | a word anywhere in the full path |
+| `case:README` | exact capitals, in names only |
 | `ext:jpg;png` | file types |
 | `size:>10mb`, `size:1mb..5mb` | file sizes |
 | `dm:today`, `dm:7d`, `dm:lastmonth` | when it was last modified, in your local time |

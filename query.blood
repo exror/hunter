@@ -3,6 +3,8 @@ namespace hunter.query
 /// One step of a compiled query, in postfix order.
 pub enum Op {
     Text { needle: str, wild: bool, path: bool }
+    /// Text compared with exact capitals.
+    Case { needle: str, wild: bool }
     /// A name ending, from a wildcard such as `*.txt`.
     Ends { tail: str }
     /// File extensions, each stored as ".jpg".
@@ -343,6 +345,17 @@ fn parse_text(src: [u8], mut p: Parser) fails { Unfinished } {
         }
         return
     }
+    if !literal && text.starts_with("case:") {
+        // Only names keep their capitals in the index, so a path can't be compared this way.
+        if raw.len() == 5 || path { fail Unfinished { at: open } }
+        p.ops.push(Op.Case { needle: std.text.from_utf8_lossy(raw.view_of()[5..raw.len()]), wild })
+        return
+    }
+    if !literal && text.starts_with("path:") {
+        if text.len() == 5 { fail Unfinished { at: open } }
+        p.ops.push(Op.Text { needle: text[5..text.len()].clone(), wild, path: true })
+        return
+    }
     if literal {
         p.ops.push(Op.Text { needle: text, wild, path })
     } else {
@@ -413,6 +426,10 @@ pub fn required(ops: Vec<Op>) -> Vec<str> {
             .Text { needle, wild, path } => {
                 let negated = i + 1 < ops.len() && ops[i + 1] is .Not
                 if !negated && !wild && !path && !needle.is_empty() { words.push(needle.clone()) }
+            },
+            .Case { needle, wild } => {
+                let negated = i + 1 < ops.len() && ops[i + 1] is .Not
+                if !negated && !wild { words.push(hunter.fold.text(needle)) }
             },
             // Endings are checked properly afterwards; here they only narrow down where to look.
             .Ends { tail } => {
@@ -492,26 +509,34 @@ pub fn settle(ops: Vec<Op>, folder: [u8], mut inside: Vec<u8>) {
 }
 
 /// Evaluate against an already lowercased name and full path. `stack` is scratch space to reuse between calls.
-pub fn matches(ops: Vec<Op>, name: [u8], path: [u8], facts: Facts, mut stack: Vec<bool>) -> bool {
-    matches_in(ops, name, path, [], facts, mut stack)
+/// `raw` is the name with its capitals.
+pub fn matches(ops: Vec<Op>, name: [u8], raw: [u8], path: [u8], facts: Facts, mut stack: Vec<bool>) -> bool {
+    matches_in(ops, name, raw, path, [], facts, mut stack)
 }
 
 /// Like `matches`, given what `settle` decided for the folder. `path` is then only read by path wildcards.
-pub fn matches_in(ops: Vec<Op>, name: [u8], path: [u8], inside: [u8], facts: Facts, mut stack: Vec<bool>) -> bool {
+pub fn matches_in(ops: Vec<Op>, name: [u8], raw: [u8], path: [u8], inside: [u8], facts: Facts, mut stack: Vec<bool>) -> bool {
     stack.clear()
     for step in 0..ops.len() {
         match ops[step] {
             .Text { needle, wild, path: on_path } => {
                 let n: [u8] = needle
                 let hit = if on_path && !wild && step < inside.len {
-                    let rest = n[after_slash(n)..n.len]
-                    inside[step] == YES || (inside[step] == BY_NAME && name.len >= rest.len && name[0..rest.len] == rest)
+                    let cut = after_slash(n)
+                    let rest = n[cut..n.len]
+                    // Without a backslash the word may sit anywhere in the name, not only at its start.
+                    inside[step] == YES || (cut == 0 && contains(name, n))
+                        || (cut > 0 && inside[step] == BY_NAME && name.len >= rest.len && name[0..rest.len] == rest)
                 } else if on_path {
                     if wild { glob(n, path) } else { contains(path, n) }
                 } else {
                     if wild { glob(n, name) } else { contains(name, n) }
                 }
                 stack.push(hit)
+            },
+            .Case { needle, wild } => {
+                let n: [u8] = needle
+                stack.push(if wild { glob(n, raw) } else { contains(raw, n) })
             },
             .Ends { tail } => {
                 let t: [u8] = tail
@@ -557,7 +582,7 @@ fn hit_with(query: str, path: str, facts: Facts) -> bool fails { Unfinished } {
     let cut: u64 = 0
     for i in 0..full.len { if full[i] == 92 { cut = i + 1 } }
     let stack = Vec<bool>.new()
-    matches(ops, full[cut..full.len], full, facts, mut stack)
+    matches(ops, full[cut..full.len], full[cut..full.len], full, facts, mut stack)
 }
 
 test "or binds tighter than and; groups override it" {
@@ -575,6 +600,15 @@ test "not applies to a term or a group" {
 test "searches ignore case in every alphabet" {
     assert hit("\u{c9}T\u{c9}", "c:\\\u{e9}t\u{e9}.txt")?
     assert hit("*\u{416}\u{423}\u{41a}", "c:\\\u{436}\u{443}\u{43a}")?
+}
+
+test "case: keeps capitals and path: looks in folders too" {
+    assert hit("case:READ", "c:\\README.md")? && !hit("case:Read", "c:\\README.md")?
+    assert hit("case:READ*.md", "c:\\README.md")? && !hit("case:*.MD", "c:\\README.md")?
+    assert !hit("!case:READ", "c:\\README.md")?
+    assert hit("path:work", "c:\\my work\\a.txt")? && hit("path:a.t", "c:\\my work\\a.txt")?
+    assert !hit("path:play", "c:\\my work\\a.txt")?
+    assert required(parse("case:READ")?) == ["read"]
 }
 
 test "regular expressions match names in any case and combine with other terms" {
@@ -639,7 +673,7 @@ fn dated(query: str, today: i64, day: i64) -> bool fails { Unfinished } {
     let stack = Vec<bool>.new()
     let ops = parse_on(query, today)?
     // The last nanosecond of the day, which an off-by-one would lose.
-    matches(ops, "a", "a", Facts { modified: day * DAY_NS + DAY_NS - 1 }, mut stack)
+    matches(ops, "a", "a", "a", Facts { modified: day * DAY_NS + DAY_NS - 1 }, mut stack)
 }
 
 test "dates cover whole days, months and years" {

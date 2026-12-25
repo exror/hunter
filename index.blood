@@ -97,6 +97,12 @@ pub fn Index.modified(ix: Index, id: u32) -> i64 { ix.times[id.to_u64()] }
 
 pub fn Index.is_dir(ix: Index, id: u32) -> bool { ix.dirs[id.to_u64()] }
 
+/// The name exactly as on disk, borrowed from the index.
+pub fn Index.raw_name(ix: Index, id: u32) -> [u8] {
+    let i = id.to_u64()
+    ix.names.view_of()[ix.starts[i]..ix.starts[i + 1]]
+}
+
 /// The lowercase name, borrowed from the index.
 pub fn Index.folded_name(ix: Index, id: u32) -> [u8] {
     let i = id.to_u64()
