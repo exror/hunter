@@ -1,0 +1,213 @@
+/// Renaming many files at once, with a pattern for the new names.
+namespace hunter.batch
+
+pub struct Item { path: str, dir: bool, modified: i64 }
+
+pub enum Act { Pattern { text: str }, Find { text: str }, Put { text: str }, Start { text: str }, Regex, Rename, Cancel }
+
+pub struct Batch {
+    items: Vec<Item> = []
+    pattern: str = PATTERN
+    find: str = ""
+    put: str = ""
+    regex: bool = false
+    /// The first number {n} stands for.
+    start: str = "1"
+}
+
+pub const PATTERN: str = "{name}{ext}"
+
+/// Where a path's last part begins.
+fn cut_of(path: str) -> u64 {
+    let d: [u8] = path
+    let at = d.len
+    while at > 0 && d[at - 1] != 92 { at = at - 1 }
+    at
+}
+
+pub fn name_in(path: str) -> str { path[cut_of(path)..path.len()].clone() }
+
+/// "{n}", "{nn}" and so on: how many digits at least.
+fn digits_in(token: str) -> Option<u64> {
+    if token.is_empty() { return .None }
+    let d: [u8] = token
+    for b in d { if b != 110 { return .None } }
+    .Some(d.len)
+}
+
+/// `with` can use $1 and so on for the pattern's groups.
+fn swap(text: str, find: str, with: str, matcher: Option<regex.Matcher>) -> str {
+    if find.is_empty() { return text.clone() }
+    let .Some(m) = matcher else { return text.replace(find, with) }
+    let out = ""
+    let at: u64 = 0
+    for found in m.captures_all(text) {
+        let .Some(whole) = found.get(0) else { continue }
+        out.push(text[at..whole.lo])
+        let d: [u8] = with
+        let i: u64 = 0
+        while i < d.len {
+            if d[i] == 36 && i + 1 < d.len && d[i + 1] >= 48 && d[i + 1] <= 57 {
+                if found.text(text, (d[i + 1] - 48).to_u64()) is .Some(part) { out.push(part) }
+                i = i + 2
+                continue
+            }
+            let next = i + 1
+            while next < d.len && d[next] != 36 { next = next + 1 }
+            out.push(with[i..next])
+            i = next
+        }
+        at = whole.hi
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// The new name of every item, in order. `None` when the pattern to find can't be read.
+pub fn Batch.names(b: Batch) -> Option<Vec<str>> {
+    let matcher: Option<regex.Matcher> = .None
+    if b.regex && !b.find.is_empty() {
+        let compiled = try regex.Matcher.compile(b.find, regex.CompileOptions { budget: .Runtime })
+        match move compiled {
+            .Ok(m) => { matcher = .Some(m) },
+            .Err(_) => return .None,
+        }
+    }
+    let first = std.num.parse_i64(b.start.trim()) ?? 1
+    let out = Vec<str>.new()
+    for i in 0..b.items.len() {
+        let item = b.items[i]
+        let old = name_in(item.path)
+        let stem = hunter.menu.stem(old, item.dir)
+        let name = swap(old[0..stem].clone(), b.find, b.put, matcher)
+        let made = ""
+        let at: u64 = 0
+        let p: [u8] = b.pattern
+        while at < p.len {
+            let end = std.bytes.find(p, at, p.len, "}")
+            if p[at] == 123 && end < p.len {
+                let token = b.pattern[at + 1..end]
+                let value: Option<str> = if token == "name" { .Some(name.clone()) }
+                    else if token == "ext" { .Some(old[stem..old.len()].clone()) }
+                    else if token == "date" { .Some(day_of(item.modified)) }
+                    else if token == "folder" { .Some(folder_of(item.path)) }
+                    else if digits_in(token) is .Some(digits) { .Some(numbered(first + i.to_i64(), digits)) }
+                    else { .None }
+                if value is .Some(text) {
+                    made.push(text)
+                    at = end + 1
+                    continue
+                }
+            }
+            let next = at + 1
+            while next < p.len && p[next] != 123 { next = next + 1 }
+            made.push(b.pattern[at..next])
+            at = next
+        }
+        out.push(made)
+    }
+    .Some(out)
+}
+
+fn numbered(n: i64, digits: u64) -> str {
+    let text = "$n"
+    while text.len() < digits { text = "0$text" }
+    text
+}
+
+fn day_of(ns: i64) -> str {
+    let text = hunter.order.time_text(ns)
+    if text.len() < 10 { "" } else { text[0..10].clone() }
+}
+
+fn folder_of(path: str) -> str {
+    let cut = cut_of(path)
+    if cut < 2 { return "" }
+    name_in(path[0..cut - 1].clone())
+}
+
+/// The order to rename in, so none takes a name that another still has. Fails with what stands in the way.
+pub fn Batch.steps(b: Batch, names: Vec<str>) -> Vec<u64> fails { hunter.settings.Refused } {
+    let now = Map<str, u64>.new()
+    for i in 0..b.items.len() { now.insert(hunter.fold.text(b.items[i].path), i) }
+    let wanted = Vec<str>.new()
+    let seen = Set<str>.new()
+    for i in 0..names.len() {
+        let why = hunter.menu.trouble(names[i])
+        if !why.is_empty() { fail hunter.settings.Refused { why } }
+        let path = b.items[i].path
+        let to = hunter.fold.text("${path[0..cut_of(path)]}${names[i]}")
+        if !seen.insert(to.clone()) { fail hunter.settings.Refused { why: "Two files would both be called ${names[i]}. Add {n} to number them" } }
+        wanted.push(to)
+    }
+    let out = Vec<u64>.new()
+    let done = Vec<bool>.with_capacity(names.len())
+    for i in 0..names.len() {
+        // Keeping its name needs no step.
+        done.push(names[i] == name_in(b.items[i].path))
+    }
+    loop {
+        let before = out.len()
+        let left = false
+        for i in 0..names.len() {
+            if done[i] { continue }
+            if now.lookup(wanted[i]) is .Some(holder) {
+                if holder != i && (!done[holder] || names[holder] == name_in(b.items[holder].path)) {
+                    if done[holder] { fail hunter.settings.Refused { why: "${names[i]} is already taken by another selected file" } }
+                    left = true
+                    continue
+                }
+            }
+            done[i] = true
+            out.push(i)
+        }
+        if !left { return out }
+        if out.len() == before { fail hunter.settings.Refused { why: "Some of these files would trade names, which takes two steps. Give them other names first" } }
+    }
+}
+
+fn batch(paths: Vec<str>) -> Batch {
+    let b = Batch {}
+    for path in paths { b.items.push(Item { path: path.clone(), dir: false, modified: 951782400000000000 }) }
+    b
+}
+
+fn renamed(b: Batch) -> Vec<str> { b.names() ?? [] }
+
+fn steps_of(b: Batch) -> Option<Vec<u64>> { try b.steps(renamed(b)) }
+
+test "patterns, numbers and replacements make the new names" {
+    let b = batch(["C:\\Trip\\IMG_1.jpg", "C:\\Trip\\IMG_2.jpg"])
+    assert renamed(b) == ["IMG_1.jpg", "IMG_2.jpg"]
+    b.pattern = "{folder} {nnn} {date}{ext} {what}"
+    b.start = "9"
+    assert renamed(b) == ["Trip 009 2000-02-29.jpg {what}", "Trip 010 2000-02-29.jpg {what}"]
+    b.pattern = PATTERN
+    b.find = "IMG_"
+    b.put = "Photo "
+    assert renamed(b) == ["Photo 1.jpg", "Photo 2.jpg"]
+    b.regex = true
+    b.find = "([A-Z]+)_(\\d)"
+    b.put = "$$2-$$1"
+    assert renamed(b) == ["1-IMG.jpg", "2-IMG.jpg"]
+    b.find = "("
+    assert b.names() is .None
+}
+
+test "files are renamed in an order that never overwrites, or not at all" {
+    let b = batch(["C:\\a\\1.txt", "C:\\a\\2.txt", "C:\\b\\2.txt"])
+    b.pattern = "{n}{ext}"
+    b.start = "2"
+    // 2 must make room before 1 becomes 2.
+    assert steps_of(b) == .Some([1, 2, 0])
+    b.pattern = "same{ext}"
+    assert steps_of(b) is .None
+    b.pattern = "{name}?"
+    assert steps_of(b) is .None
+    b.pattern = PATTERN
+    assert steps_of(b) == .Some([])
+    let two = batch(["C:\\a\\1.txt", "C:\\a\\2.txt"])
+    two.pattern = "{n}{ext}"
+    two.start = "0"
+    assert steps_of(two) == .Some([0, 1])
+}

@@ -1,0 +1,55 @@
+/// What the list can show about a file besides its name.
+namespace hunter.columns
+
+pub const TITLES: [str; 11] = ["Folder", "Size", "Modified", "Created", "Accessed", "Extension", "Type", "Attributes", "Run count", "Last run", "Recent change"]
+/// The folder takes the room that is left.
+pub const WIDTHS: [f32; 11] = [0.0, 84.0, 132.0, 132.0, 132.0, 84.0, 170.0, 84.0, 84.0, 132.0, 132.0]
+pub const FOLDER: u64 = 0
+pub const TYPE: u64 = 6
+
+pub fn by(column: u64) -> hunter.order.By {
+    match column { 0 => .Folder, 1 => .Size, 2 => .Modified, 3 => .Created, 4 => .Accessed, 5 => .Extension, 6 => .Type, 7 => .Attributes, 8 => .Runs, 9 => .LastRun, _ => .Changed }
+}
+
+/// Attributes as letters, in the order Explorer shows them.
+pub fn letters(bits: u32) -> str {
+    let out = ""
+    for (bit, letter) in [(0x1u32, "R"), (0x2, "H"), (0x4, "S"), (0x20, "A"), (0x100, "T"), (0x200, "P"), (0x400, "L"), (0x800, "C"), (0x1000, "O"), (0x2000, "I"), (0x4000, "E")] {
+        if (bits & bit) != 0 { out.push(letter) }
+    }
+    out
+}
+
+/// What comes after a file name's last dot. Nothing for folders, and for names that only start with a dot.
+pub fn extension(ix: hunter.index.Index, id: u32) -> str {
+    let name = std.text.from_utf8_lossy(ix.folded_name(id))
+    let at = hunter.menu.stem(name, ix.is_dir(id))
+    if at + 1 < name.len() { name[at + 1..name.len()].clone() } else { "" }
+}
+
+/// Files with the same key have the same type.
+pub fn type_key(ix: hunter.index.Index, id: u32) -> str { if ix.is_dir(id) { "\\" } else { extension(ix, id) } }
+
+/// The text of any column but the folder.
+pub fn text(ix: hunter.index.Index, id: u32, column: u64, types: Map<str, str>) -> str needs { std.sys.Clock } {
+    match column {
+        1 => if ix.is_dir(id) { "" } else { hunter.order.size_text(ix.size(id)) },
+        2 => hunter.order.local_text(ix.modified(id)),
+        3 => hunter.order.local_text(ix.created[id.to_u64()]),
+        4 => hunter.order.local_text(ix.accessed[id.to_u64()]),
+        5 => extension(ix, id),
+        6 => types.lookup(type_key(ix, id)) ?? "",
+        7 => letters(ix.attributes[id.to_u64()]),
+        8 => match ix.runs.lookup(id) { .Some(run) => "${run.count}", .None => "" },
+        9 => match ix.runs.lookup(id) { .Some(run) => hunter.order.local_text(run.last), .None => "" },
+        10 => hunter.order.local_text(ix.changed.lookup(id) ?? 0),
+        _ => ix.folder(id),
+    }
+}
+
+test "attributes and extensions read as in Explorer" {
+    assert letters(0x23) == "RHA" && letters(0x10) == "" && letters(0) == ""
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:\\", hunter.index.NO_PARENT, true)
+    assert extension(ix, ix.add("A.Tar.GZ", root, false)) == "gz" && extension(ix, ix.add(".env", root, false)) == "" && extension(ix, ix.add("site.com", root, true)) == ""
+}

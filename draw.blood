@@ -1,0 +1,491 @@
+/// Drawing the search window.
+namespace hunter.draw
+
+const ROW: f32 = 30.0
+fn ink(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
+
+/// Where the first plain search word sits in a name, as byte offsets. Terms with operators are skipped.
+fn match_in(name: str, query: str) -> Option<(u64, u64)> {
+    let words = hunter.query.plain(query)
+    // The name without accents, and where each of its bytes comes from.
+    let low = ""
+    let from = Vec<u64>.new()
+    let spot: u64 = 0
+    let one = Vec<u8>.new()
+    for c in hunter.fold.text(name).chars() {
+        one.clear()
+        hunter.accents.put(c, mut one)
+        let bare = hunter.accents.text(std.text.from_utf8_lossy(one.view_of()))
+        for _ in 0..bare.len() { from.push(spot) }
+        low.push(bare)
+        spot = spot + one.len()
+    }
+    from.push(name.len())
+    for word in words.split(" ") {
+        if word.is_empty() { continue }
+        let plain = true
+        let d: [u8] = word
+        for b in d {
+            // " ! * : < > ? \ |
+            if b == 34 || b == 33 || b == 42 || b == 58 || b == 60 || b == 62 || b == 63 || b == 92 || b == 124 { plain = false }
+        }
+        if !plain { continue }
+        if (try std.text.find(low, word)) is .Ok(at) { return .Some((from[at], from[at + word.len()])) }
+    }
+    .None
+}
+
+/// A file name with the matched letters in a second style.
+pub fn marked<M>(mut v: ui.View<M>, name: str, query: str, plain: ui.StyleId, hot: ui.StyleId) {
+    if match_in(name, query) is .Some(span) {
+        // Wider than any window, so a long name is clipped by its cell instead of wrapping.
+        v.row("marked", ui.Box { w: .Fixed { pt: 6000.0 } }) { mut v =>
+            if span.0 > 0 { v.text("a", name[0..span.0], plain) }
+            v.text("b", name[span.0..span.1], hot)
+            if span.1 < name.len() { v.text("c", name[span.1..name.len()], plain) }
+        }
+    } else {
+        v.text("marked", name, plain)
+    }
+}
+
+/// A result's folder as shown on screen: shortened, or in full for the selected result.
+pub fn folder_text(places: hunter.places.Places, folder: str, selected: bool, width: f32) -> str {
+    // Paths average just under 5.9 points per character at these text sizes.
+    if places.full { return folder.clone() }
+    let max = std.num.max((width / 5.9).to_i64(), 12).to_u64()
+    if selected { hunter.places.fit(folder, max) } else { hunter.places.fit(places.short(folder), max) }
+}
+
+fn heading(s: hunter.window.State, by: hunter.order.By, label: str) -> str {
+    if s.by != by { label.clone() } else if s.down { "$label ↓" } else { "$label ↑" }
+}
+
+/// Native title bar shade that suits the theme's background.
+pub fn chrome(t: hunter.theme.Theme) -> ui.tokens.Theme {
+    let sum = (t.background >> 16) + ((t.background >> 8) & 0xff) + (t.background & 0xff)
+    if sum > 384 { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+}
+
+/// Saved and recent searches, in place of the results.
+fn draw_shelf(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, shown: u64) {
+    let t = s.theme
+    let plain = v.style(ui.Style { color: ink(t.text) })
+    let quiet = v.style(ui.Style { color: ink(t.muted) })
+    let picked = v.style(ui.Style { bg: ink(t.selection), radius: 5.0, pad: ui.Insets.xy(8.0, 3.0), clip_children: true })
+    let normal = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), radius: 5.0, pad: ui.Insets.xy(8.0, 3.0), clip_children: true })
+    v.col("rows", ui.Box { h: .Fill }) { mut v =>
+        if s.searches.len() == 0 {
+            v.text("none", "Nothing here yet. Save a search with Ctrl+D; searches you open a result from are listed too.", quiet)
+        }
+        let first = s.shelf_at / shown * shown
+        for row in first..std.num.min(first + shown, s.searches.len()) {
+            v.row("s${row - first}", ui.Box { style: if row == s.shelf_at { picked } else { normal }, h: .Fixed { pt: ROW }, gap: 14.0, align: .Center }) { mut v =>
+                v.col("kind", ui.Box { w: .Fixed { pt: 60.0 } }) { mut v => v.text("t", if row < s.searches.saved.len() { "Saved" } else { "Recent" }, quiet) }
+                v.text_box("t", s.searches.at(row), .Fixed { pt: 6000.0 }, .Hug, plain)
+            }
+            v.on_click(hunter.window.Msg.Recall { row })
+        }
+    }
+}
+
+/// Choices from the icon by the clock, which may reach either window.
+pub fn tray_keys(mut v: ui.View<hunter.window.Msg>) {
+    v.key(.Hotkey { id: hunter.tray.OPEN }, ui.Mods {}, hunter.window.Msg.Show)
+    v.key(.Hotkey { id: hunter.tray.SIGN_IN }, ui.Mods {}, hunter.window.Msg.SignIn)
+    v.key(.Hotkey { id: hunter.tray.QUIT }, ui.Mods {}, hunter.window.Msg.Quit)
+}
+
+/// Space above and below the results: search row, buttons, headings, status and padding.
+const CHROME: f32 = 200.0
+/// Without column headings.
+const CHROME_TILES: f32 = 170.0
+/// Where the results start, measured from the top of the window's inside.
+const LIST_TOP: f32 = 134.0
+const TILES_TOP: f32 = 104.0
+/// A result in the picture view, and the largest picture in it.
+const TILE_W: f32 = 148.0
+const TILE_H: f32 = 156.0
+const TILE_PICTURE: f32 = 112.0
+/// The preview beside the results, and the largest picture in it.
+const SIDE_W: f32 = 320.0
+const SIDE_PICTURE: f32 = 288.0
+const GAP: f32 = 14.0
+const LEAST_NAME: f32 = 160.0
+const LEAST_FOLDER: f32 = 120.0
+/// Below this width the preview would leave no room for the results.
+const NARROW: f32 = 760.0
+
+fn side_of(s: hunter.window.State, width: f32) -> f32 { if s.prefs.now.preview && width >= NARROW { SIDE_W } else { 0.0 } }
+
+/// How many results fit in a window of this size.
+pub fn fit_of(s: hunter.window.State, width: f32, height: f32) -> hunter.window.Fit {
+    if !s.prefs.now.pictures { return hunter.window.Fit { shown: std.num.max(((height - CHROME) / ROW).to_i64(), 1).to_u64() } }
+    let side = side_of(s, width)
+    let across = std.num.max(((width - 24.0 - if side > 0.0 { side + GAP } else { 0.0 }) / TILE_W).to_i64(), 1).to_u64()
+    let lines = std.num.max(((height - CHROME_TILES) / TILE_H).to_i64(), 1).to_u64()
+    hunter.window.Fit { shown: across * lines, across }
+}
+
+/// The first result on screen. Pictures start at the beginning of a line, and a taller window may leave fewer below than fit.
+pub fn top_of(s: hunter.window.State, fit: hunter.window.Fit) -> u64 {
+    let all = (s.hits.len() + fit.across - 1) / fit.across * fit.across
+    if all > fit.shown { std.num.min(s.first / fit.across * fit.across, all - fit.shown) } else { 0 }
+}
+
+/// Below the selected row, about where its name starts.
+pub fn below_selected(s: hunter.window.State) -> (f32, f32) {
+    let place = if s.selected >= s.first { s.selected - s.first } else { 0 }
+    if s.prefs.now.pictures { (60.0, TILES_TOP + 40.0) } else { (60.0, LIST_TOP + (place + 1).to_f32() * ROW) }
+}
+
+fn wish(s: hunter.window.State, id: u32, points: f32, more: bool) -> hunter.thumbs.Wish {
+    hunter.thumbs.Wish { path: s.ix.path(id), version: s.ix.modified(id), size: (points * s.scale).to_i64().to_u32(), more }
+}
+
+/// The pictures that drawing needs: one of the selected item for the preview, and one for each result up to `last` in the picture view.
+pub fn wishes(s: hunter.window.State, last: u64) -> Vec<hunter.thumbs.Wish> {
+    let out = Vec<hunter.thumbs.Wish>.new()
+    if s.prefs.now.preview && s.selected < s.hits.len() { out.push(wish(s, s.hits[s.selected], SIDE_PICTURE, true)) }
+    if s.prefs.now.pictures { for row in s.first..last { out.push(wish(s, s.hits[row], TILE_PICTURE, false)) } }
+    out
+}
+
+/// A picture at its own size, or smaller to fit `most`.
+fn draw_picture(mut v: ui.View<hunter.window.Msg>, look: hunter.thumbs.Look, most: f32, scale: f32) {
+    if look.image.is_none() { return }
+    let w = look.width / scale
+    let h = look.height / scale
+    let by = std.num.min(1.0, std.num.min(most / std.num.max(w, 1.0), most / std.num.max(h, 1.0)))
+    v.image("picture", ui.Size { w: w * by, h: h * by }, look.image)
+}
+
+/// What the selected file looks like, and what is known about it.
+fn draw_side(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) needs { std.sys.Clock } {
+    let t = s.theme
+    let side = v.style(ui.Style { bg: ink(t.surface), radius: 8.0, pad: ui.Insets.all(16.0), clip_children: true })
+    let name = v.style(ui.Style { color: ink(t.text), font: ui.Font { size_pt: 15.0 } })
+    let plain = v.style(ui.Style { color: ink(t.text), font: ui.Font { size_pt: 12.0 } })
+    let quiet = v.style(ui.Style { color: ink(t.muted), font: ui.Font { size_pt: 12.0 } })
+    let cell = v.style(ui.Style { clip_children: true })
+    v.col("side", ui.Box { style: side, w: .Fixed { pt: SIDE_W }, h: .Fill, gap: 6.0 }) { mut v =>
+        if s.picked.count() > 1 {
+            v.text("count", "${s.picked.count()} selected", name)
+            return
+        }
+        if s.selected >= s.hits.len() { return }
+        let id = s.hits[s.selected]
+        let look = s.thumbs.looks.lookup(wish(s, id, SIDE_PICTURE, true).key())
+        let is_text = match look { .Some(l) => !l.lines.is_empty(), .None => false }
+        if !is_text {
+            v.row("frame", ui.Box { h: .Fixed { pt: SIDE_PICTURE * 0.75 }, align: .Center, justify: .Center }) { mut v =>
+                if look is .Some(l) { draw_picture(mut v, l, SIDE_PICTURE * 0.75, s.scale) }
+            }
+        }
+        v.text_box("name", s.ix.name(id), .Fill, .Hug, name)
+        let facts = Vec<(str, str)>.new()
+        if !s.ix.is_dir(id) { facts.push(("Size", hunter.order.size_text(s.ix.size(id)))) }
+        facts.push(("Modified", hunter.order.local_text(s.ix.modified(id))))
+        facts.push(("Created", hunter.order.local_text(s.ix.created[id.to_u64()])))
+        if look is .Some(l) { for fact in l.facts { facts.push(fact.clone()) } }
+        for i in 0..facts.len() {
+            if facts[i].1.is_empty() { continue }
+            v.row("f$i", ui.Box { style: cell, gap: 10.0 }) { mut v =>
+                v.col("k", ui.Box { w: .Fixed { pt: 76.0 } }) { mut v => v.text("t", facts[i].0, quiet) }
+                v.text_box("v", facts[i].1, .Fixed { pt: 2000.0 }, .Hug, plain)
+            }
+        }
+        if look is .Some(l) {
+            if !l.lines.is_empty() { v.spacer("gap", .Hug, .Fixed { pt: 6.0 }) }
+            for i in 0..l.lines.len() { v.text_box("l$i", if l.lines[i].is_empty() { " " } else { l.lines[i].clone() }, .Fixed { pt: 2000.0 }, .Hug, plain) }
+        }
+    }
+}
+
+/// Styles that a result needs.
+@derive(Copy)
+struct Ink { plain: ui.StyleId, hot: ui.StyleId, quiet: ui.StyleId, picked: ui.StyleId, normal: ui.StyleId, current: ui.StyleId, cell: ui.StyleId, edit: ui.StyleId }
+
+/// What the mouse does with a result.
+fn hear(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, row: u64, first: u64, fit: hunter.window.Fit) {
+    v.on_input({ move ev => match ev.kind {
+        ui.InputKind.Down { button: .Left, clicks } => ui.Reply.Send(hunter.window.Msg.Pick { row, open: clicks == 2, shift: ev.mods.shift, cmd: ev.mods.cmd }),
+        ui.InputKind.Up { button: .Left } => if s.loosen == .Some(row) { ui.Reply.Send(hunter.window.Msg.LetGo { row }) } else { ui.Reply.Pass },
+        ui.InputKind.Move => if s.over == .Some(row - first) { ui.Reply.Pass } else { ui.Reply.Send(hunter.window.Msg.Over { place: row - first, on: true }) },
+        ui.InputKind.Leave => ui.Reply.Send(hunter.window.Msg.Over { place: row - first, on: false }),
+        // Only the innermost handler gets the wheel, so rows can't leave it to the list.
+        ui.InputKind.Wheel { dy, precise, .. } => ui.Reply.Send(rolled(s, dy, precise, fit)),
+        _ => ui.Reply.Pass,
+    } })
+}
+
+/// One wheel notch arrives as 24 points; it scrolls three rows, as most Windows lists do, or one line of pictures.
+fn rolled(s: hunter.window.State, dy: f32, precise: bool, fit: hunter.window.Fit) -> hunter.window.Msg {
+    let height = if s.prefs.now.pictures { TILE_H } else { ROW }
+    hunter.window.Msg.Scroll { lines: if precise { dy / height } else { dy / 24.0 * if s.prefs.now.pictures { 1.0 } else { 3.0 } }, fit }
+}
+
+fn style_of(s: hunter.window.State, ink: Ink, row: u64) -> ui.StyleId { if s.picked.has(row) { ink.picked } else if row == s.selected { ink.current } else { ink.normal } }
+
+fn draw_name(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, ink: Ink, row: u64) {
+    if row == s.selected && !s.renaming.is_empty() {
+        v.text_field("rename", "New name", s.new_name, ui.FieldSpec { h: .Fixed { pt: ROW - 6.0 }, style: ink.edit }, { move change => hunter.window.Msg.NewName { change } })
+        v.on_key(.Enter, ui.Mods {}, hunter.window.Msg.GiveName)
+        v.on_key(.Escape, ui.Mods {}, hunter.window.Msg.KeepName)
+    } else {
+        marked(mut v, s.ix.name(s.hits[row]), s.query, ink.plain, ink.hot)
+    }
+}
+
+/// The results as a list with columns.
+fn draw_list(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, ink: Ink, head: ui.StyleId, first: u64, last: u64, fit: hunter.window.Fit, width: f32) needs { std.sys.Clock } {
+    // Columns that no longer fit beside a readable name are left out, the last ones first.
+    let columns = Vec<u64>.new()
+    let fixed: f32 = 0.0
+    let taken = LEAST_NAME
+    for one in s.prefs.now.columns {
+        let need = GAP + if one == hunter.columns.FOLDER { LEAST_FOLDER } else { hunter.columns.WIDTHS[one] }
+        if taken + need > width - 16.0 { break }
+        taken = taken + need
+        columns.push(one)
+        if one != hunter.columns.FOLDER { fixed = fixed + need }
+    }
+    let has_folder = columns.contains(hunter.columns.FOLDER)
+    // The name and the folder share what the other columns leave.
+    let left = width - fixed - 16.0
+    let name_w = if has_folder { std.num.max((left - GAP) * 0.42, LEAST_NAME) } else { left }
+    let folder_w = left - GAP - name_w
+    v.row("heads", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        v.col("name", ui.Box { w: .Fixed { pt: name_w + 8.0 } }) { mut v => v.button_styled("b", heading(s, .Name, "Name"), head, hunter.window.Msg.Sort { by: .Name }) }
+        for one in columns {
+            let by = hunter.columns.by(one)
+            v.col("c$one", ui.Box { w: .Fixed { pt: if one == hunter.columns.FOLDER { folder_w } else { hunter.columns.WIDTHS[one] } } }) { mut v => v.button_styled("b", heading(s, by, hunter.columns.TITLES[one]), head, hunter.window.Msg.Sort { by }) }
+        }
+    }
+    v.col("rows", ui.Box { h: .Fill }) { mut v =>
+        for row in first..last {
+            let id = s.hits[row]
+            v.row("r${row - first}", ui.Box { style: style_of(s, ink, row), h: .Fixed { pt: ROW }, gap: GAP, align: .Center }) { mut v =>
+                v.col("name", ui.Box { style: ink.cell, w: .Fixed { pt: name_w } }) { mut v => draw_name(s, mut v, ink, row) }
+                for one in columns {
+                    if one == hunter.columns.FOLDER {
+                        v.col("c$one", ui.Box { style: ink.cell, w: .Fixed { pt: folder_w } }) { mut v => v.text_box("t", folder_text(s.places, s.ix.folder(id), row == s.selected, folder_w), .Fixed { pt: 6000.0 }, .Hug, ink.quiet) }
+                    } else {
+                        v.col("c$one", ui.Box { style: ink.cell, w: .Fixed { pt: hunter.columns.WIDTHS[one] } }) { mut v => v.text_box("t", hunter.columns.text(s.ix, id, one, s.types), .Fixed { pt: 2000.0 }, .Hug, ink.quiet) }
+                    }
+                }
+            }
+            hear(s, mut v, row, first, fit)
+        }
+    }
+    listen(s, mut v, fit)
+}
+
+/// The results as pictures side by side.
+fn draw_tiles(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, ink: Ink, first: u64, last: u64, fit: hunter.window.Fit) {
+    v.col("rows", ui.Box { h: .Fill }) { mut v =>
+        let at = first
+        while at < last {
+            v.row("line${at - first}", ui.Box {}) { mut v =>
+                for row in at..std.num.min(at + fit.across, last) {
+                    v.col("r${row - first}", ui.Box { style: style_of(s, ink, row), w: .Fixed { pt: TILE_W }, h: .Fixed { pt: TILE_H }, gap: 4.0 }) { mut v =>
+                        v.row("frame", ui.Box { h: .Fixed { pt: TILE_PICTURE + 6.0 }, align: .Center, justify: .Center }) { mut v =>
+                            if s.thumbs.looks.lookup(wish(s, s.hits[row], TILE_PICTURE, false).key()) is .Some(look) { draw_picture(mut v, look, TILE_PICTURE, s.scale) }
+                        }
+                        v.col("name", ui.Box { style: ink.cell, h: .Fixed { pt: ROW - 6.0 } }) { mut v => draw_name(s, mut v, ink, row) }
+                    }
+                    hear(s, mut v, row, first, fit)
+                }
+            }
+            at = at + fit.across
+        }
+    }
+    listen(s, mut v, fit)
+}
+
+/// What the keyboard and wheel do with the list just drawn. These keys only count while it has the keyboard, not the search box.
+fn listen(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, fit: hunter.window.Fit) {
+    v.on_input({ move ev => match ev.kind {
+        ui.InputKind.Wheel { dy, precise, .. } => ui.Reply.Send(rolled(s, dy, precise, fit)),
+        ui.InputKind.Text { text } => ui.Reply.Send(hunter.window.Msg.TypeOn { text }),
+        _ => ui.Reply.Pass,
+    } })
+    v.on_key(.Backspace, ui.Mods {}, hunter.window.Msg.RubOut)
+    v.on_key(.Delete, ui.Mods {}, hunter.window.Msg.Files { deed: .Recycle })
+    v.on_key(.Delete, ui.Mods { shift: true }, hunter.window.Msg.Files { deed: .Delete })
+    v.on_key(.Char { ch: 97 }, ui.Mods { cmd: true }, hunter.window.Msg.All)
+    v.on_key(.Char { ch: 99 }, ui.Mods { cmd: true }, hunter.window.Msg.Files { deed: .Copy })
+    v.on_key(.Char { ch: 120 }, ui.Mods { cmd: true }, hunter.window.Msg.Files { deed: .Cut })
+    for extend in [false, true] {
+        let mods = ui.Mods { shift: extend }
+        v.on_key(.Home, mods, hunter.window.Msg.End { last: false, extend, fit })
+        v.on_key(.End, mods, hunter.window.Msg.End { last: true, extend, fit })
+        if fit.across > 1 {
+            v.on_key(.Left, mods, hunter.window.Msg.Move { by: -1, extend, fit })
+            v.on_key(.Right, mods, hunter.window.Msg.Move { by: 1, extend, fit })
+        }
+    }
+}
+
+/// How much is selected, when that is more than one item.
+fn picked_text(s: hunter.window.State) -> str {
+    let count = s.picked.count()
+    if count < 2 { return "" }
+    // Adding up a million sizes for every drawing would be slow.
+    if count > 20000 { return "$count selected, " }
+    let sum: u64 = 0
+    for id in hunter.window.chosen(s) { if !s.ix.is_dir(id) { sum = sum + s.ix.size(id) } }
+    "$count selected (${hunter.order.size_text(sum)}), "
+}
+
+fn status_text(s: hunter.window.State) -> str {
+    if !s.notice.is_empty() { return s.notice.clone() }
+    if s.ix.is_waiting() { return s.sources.waiting_text() }
+    if s.bad_query { return if s.bad_why.is_empty() { "Keep typing: that search isn't finished" } else { s.bad_why.clone() } }
+    if s.job.active() { return s.job.text(s.hits.len()) }
+    let out = "${picked_text(s)}${s.hits.len()} of ${s.ix.len()} items"
+    if s.ix.skipped > 0 { out.push(", ${s.ix.gap_text()}") }
+    out.push(s.sources.gap_text())
+    out
+}
+
+pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) needs { std.sys.Clock } {
+    let t = s.theme
+    let page = v.style(ui.Style { bg: ink(t.background), color: ink(t.text), pad: ui.Insets.all(12.0) })
+    let box_style = v.style(ui.Style { bg: ink(t.surface), color: ink(if s.query.is_empty() { t.muted } else { t.text }), border: ink(t.border), border_w: 1.0, radius: 8.0 })
+    let chip = v.style(ui.Style { bg: ink(t.surface), color: ink(t.accent), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0) })
+    let gear = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), radius: 8.0 })
+    let quiet = v.style(ui.Style { color: ink(t.muted) })
+    let head = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), color: ink(t.muted), hover_color: ink(t.text), radius: 5.0, pad: ui.Insets.xy(8.0, 3.0) })
+    let lit = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), color: ink(t.accent), radius: 5.0, pad: ui.Insets.xy(8.0, 3.0) })
+    let pad = if s.prefs.now.pictures { ui.Insets.all(6.0) } else { ui.Insets.xy(8.0, 3.0) }
+    let look = Ink {
+        plain: v.style(ui.Style { color: ink(t.text) })
+        hot: v.style(ui.Style { color: ink(t.accent) })
+        quiet
+        picked: v.style(ui.Style { bg: ink(t.selection), radius: 5.0, pad })
+        normal: v.style(ui.Style { pad })
+        // Where the keyboard is, on a row that isn't selected.
+        current: v.style(ui.Style { border: ink(t.border), border_w: 1.0, radius: 5.0, pad })
+        cell: v.style(ui.Style { clip_children: true })
+        edit: v.style(ui.Style { bg: ink(t.surface), color: ink(t.text), border: ink(t.accent), border_w: 1.0, radius: 4.0 })
+    }
+    let width = v.width()
+    let fit = fit_of(s, width, v.height())
+    let first = top_of(s, fit)
+    let last = std.num.min(first + fit.shown, s.hits.len())
+
+    tray_keys(mut v)
+    // On Windows Blood's `cmd` modifier is the Ctrl key.
+    v.key(.Char { ch: 44 }, ui.Mods { cmd: true }, say_page(hunter.page.Act.Toggle))
+    v.key(.Hotkey { id: hunter.menu.POINTED }, ui.Mods {}, hunter.window.Msg.Menu { pointed: true, first, fit })
+    v.key(.Hotkey { id: hunter.menu.SELECTED }, ui.Mods {}, hunter.window.Msg.Menu { pointed: false, first, fit })
+    v.key(.Hotkey { id: hunter.menu.RENAME }, ui.Mods {}, hunter.window.Msg.Rename { first, fit })
+    v.key(.Hotkey { id: hunter.menu.DRAG }, ui.Mods {}, hunter.window.Msg.Drag)
+    v.key(.Hotkey { id: hunter.thumbs.READY }, ui.Mods {}, hunter.window.Msg.Pictured)
+    if s.page.open {
+        v.key(.Escape, ui.Mods {}, say_page(hunter.page.Act.Toggle))
+    } else if s.sheet == .Names {
+        v.key(.Escape, ui.Mods {}, hunter.window.Msg.Batch { act: hunter.batch.Act.Cancel })
+    } else if s.sheet == .Form {
+        v.key(.Escape, ui.Mods {}, hunter.window.Msg.Form { act: hunter.form.Act.Cancel })
+    } else {
+        let line = fit.across.to_i64()
+        v.key(.F { n: 2 }, ui.Mods {}, hunter.window.Msg.Rename { first, fit })
+        for extend in [false, true] {
+            let mods = ui.Mods { shift: extend }
+            v.key(.Down, mods, hunter.window.Msg.Move { by: line, extend, fit })
+            v.key(.Up, mods, hunter.window.Msg.Move { by: -line, extend, fit })
+            v.key(.PageDown, mods, hunter.window.Msg.Move { by: fit.shown.to_i64(), extend, fit })
+            v.key(.PageUp, mods, hunter.window.Msg.Move { by: -fit.shown.to_i64(), extend, fit })
+        }
+        v.key(.Enter, ui.Mods {}, hunter.window.Msg.Open)
+        v.key(.Enter, ui.Mods { cmd: true }, hunter.window.Msg.Reveal)
+        v.key(.Enter, ui.Mods { opt: true }, hunter.window.Msg.Files { deed: .Properties })
+        // Shift can arrive as a capital letter.
+        for ch in [99u32, 67] { v.key(.Char { ch }, ui.Mods { cmd: true, shift: true }, hunter.window.Msg.Copy) }
+        v.key(.Char { ch: 100 }, ui.Mods { cmd: true }, hunter.window.Msg.Save)
+        v.key(.Char { ch: 104 }, ui.Mods { cmd: true }, hunter.window.Msg.Shelf)
+        v.key(.Char { ch: 112 }, ui.Mods { opt: true }, say_page(hunter.page.Act.Preview))
+    }
+
+    v.col("page", ui.Box { style: page, h: .Fill, gap: 8.0 }) { mut v =>
+        if s.page.open || s.sheet != .None {
+            if s.page.open { hunter.page.draw(s, mut v) } else if s.sheet == .Names { hunter.sheets.draw_names(s, mut v) } else { hunter.sheets.draw_form(s, mut v) }
+            v.text("status", if s.notice.is_empty() && s.page.open { "Changes are kept as you make them" } else { s.notice.clone() }, quiet)
+            return
+        }
+        v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.field("query", "Hunt for a file or folder", s.query, ui.FieldSpec { h: .Fixed { pt: 44.0 }, font: .Some(ui.Font { size_pt: 17.0 }), style: box_style }, { move text => hunter.window.Msg.Typed { text } })
+            v.row("gear", ui.Box { style: gear, w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.icon("icon", "gearshape", ui.Size { w: 20.0, h: 20.0 }, ui.IconSpec { pt_size: 18.0, tint: ui.IconTint.Color { color: ui.Color.from_rgb(t.muted, 1.0) } })
+            }
+            v.on_click(say_page(hunter.page.Act.Toggle))
+        }
+        v.row("kinds", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            for at in 0..hunter.window.KIND_NAMES.len {
+                v.button_styled("k$at", hunter.window.KIND_NAMES[at], if at == s.kind { chip } else { head }, hunter.window.Msg.Kind { at })
+            }
+            // The user's own filters, as far as there is room.
+            let room = width - 830.0
+            let own = hunter.window.own_filters(s)
+            for i in 0..own.len() {
+                room = room - 28.0 - own[i].len().to_f32() * 8.0
+                let at = hunter.window.KIND_NAMES.len + i
+                if room > 0.0 || at == s.kind { v.button_styled("k$at", own[i], if at == s.kind { chip } else { head }, hunter.window.Msg.Kind { at }) }
+            }
+            v.spacer("gap", .Fill, .Hug)
+            if s.shelf {
+                v.button_styled("form", "Build a search", head, hunter.window.Msg.OpenForm)
+                if !s.searches.recent.is_empty() { v.button_styled("forget", "Clear recent", head, hunter.window.Msg.Forget) }
+            } else if !hunter.window.full_query(s).is_empty() {
+                v.button_styled("save", if s.searches.has(hunter.window.full_query(s)) { "Saved" } else { "Save search" }, head, hunter.window.Msg.Save)
+            }
+            v.button_styled("shelf", "Searches", if s.shelf { chip } else { head }, hunter.window.Msg.Shelf)
+        }
+        if s.shelf {
+            draw_shelf(s, mut v, fit.shown)
+        } else {
+            let side = side_of(s, width)
+            v.row("middle", ui.Box { h: .Fill, gap: GAP }) { mut v =>
+                v.col("list", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                    if s.prefs.now.pictures { draw_tiles(s, mut v, look, first, last, fit) } else { draw_list(s, mut v, look, head, first, last, fit, width - 24.0 - if side > 0.0 { side + GAP } else { 0.0 }) }
+                }
+                if side > 0.0 { draw_side(s, mut v) }
+            }
+        }
+        v.row("foot", ui.Box { gap: GAP, align: .Center }) { mut v =>
+            v.text("status", status_text(s), quiet)
+            v.spacer("gap", .Fill, .Hug)
+            if !s.shelf {
+                v.button_styled("pictures", if s.prefs.now.pictures { "List" } else { "Pictures" }, head, say_page(hunter.page.Act.Pictures))
+                v.button_styled("preview", "Preview", if s.prefs.now.preview { lit } else { head }, say_page(hunter.page.Act.Preview))
+            }
+        }
+    }
+}
+
+fn say_page(move act: hunter.page.Act) -> hunter.window.Msg { hunter.window.Msg.Page { act } }
+
+test "pictures fill the window, and the preview takes its part" {
+    let s = hunter.window.State { ix: hunter.index.Index.new() }
+    assert fit_of(s, 1080.0, 660.0).shown == 15 && fit_of(s, 1080.0, 10.0).shown == 1
+    s.prefs.now.pictures = true
+    let fit = fit_of(s, 1080.0, 660.0)
+    assert fit.across == 7 && fit.shown == 21
+    for i in 0..30u64 { s.hits.push(0) }
+    s.first = 9
+    assert top_of(s, fit) == 7
+    s.first = 29
+    assert top_of(s, fit) == 14
+    s.prefs.now.preview = true
+    assert fit_of(s, 1080.0, 660.0).across == 4 && fit_of(s, 700.0, 660.0).across == 4
+}
+
+test "highlighting finds the first plain word and ignores operators" {
+    assert match_in("March Report.txt", "REPORT") == .Some((6, 12))
+    assert match_in("March Report.txt", "size:>1 *.txt march") == .Some((0, 5))
+    assert match_in("March Report.txt", "*.txt") is .None
+    assert match_in("\u{e9}t\u{e9} plan.txt", "plan") == .Some((6, 10)) && match_in("\u{e9}t\u{e9} plan.txt", "ETE") == .Some((0, 5))
+    assert match_in("r\u{e9}sum\u{e9}", "m\u{e9}") == .Some((5, 8)) && match_in("re\u{301}s", "e") == .Some((1, 4))
+}

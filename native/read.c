@@ -13,11 +13,16 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-// Every thread that reads files needs COM for itself.
+// Every thread that reads files needs COM for itself. On the main thread this changes nothing; see `hunter_main_thread`.
 static void ready(void) {
     static _Thread_local BOOL done;
-    if (!done) done = SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE));
+    if (!done) CoInitializeEx(NULL, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE);
+    done = TRUE;
 }
+
+// Call this first on the thread that owns the windows. Menus, dialogs, the clipboard and dragging only work when that thread
+// handles messages while it waits for Windows, and the first call that sets COM up decides about that for good.
+void hunter_main_thread(void) { OleInitialize(NULL); }
 
 // The shell and many filters don't take paths that start with \\?\. Returns the ordinary form, in `room` when it has to be put together.
 static PCWSTR ordinary(PCWSTR path, WCHAR room[MAX_PATH]) {

@@ -26,6 +26,7 @@ Click the gear in the search window, or press **Ctrl+,**. Quick search follows t
 - **Folders to search:** switch drives off, and add folders or network shares such as `\\server\share`.
 - **Folders to leave out:** hide every folder with some name, such as `node_modules` or `build-*`, or a single folder such as `D:\Backups`, with everything in it.
 - **How searches work:** make capitals, accents, whole words or the full path count in every search, use regular expressions, or write AND, OR, NOT and round brackets. Give long searches a word of your own: `photos:` can stand for `ext:jpg;png size:>1mb`.
+- **Columns:** choose what the list shows: folder, size, dates, type, attributes, and how often you opened a file from Hunter.
 - **How folders are shown:** show full paths, or give folders your own names, so `C:\my stuff\photos` reads `my stuff\photos`. Names only change what you see: opening, copying and searching use the real path.
 - **Quick search:** turn it off, so Hunter ends when you close the window, choose other keys than Ctrl+Space, and choose whether Hunter starts when you sign in.
 - **History:** stop remembering recent searches.
@@ -52,15 +53,25 @@ hunter --start-at-sign-in off       # don't start when you sign in ("on" to star
 | Key | Action |
 |---|---|
 | Ctrl+Space | Show or hide quick search |
-| Enter or double-click | Open the selected item |
+| Enter or double-click | Open what is selected |
 | Ctrl+Enter | Show it in Explorer |
 | Ctrl+Shift+C | Copy its full path |
 | Right-click, menu key or Shift+F10 | Windows' own menu for it: Open with, Copy, Delete, Properties and so on |
-| F2 | Rename it in place (window only) |
-| Ctrl+D | Save this search, or remove it (window only) |
-| Ctrl+H | Show saved and recent searches (window only) |
-| Ctrl+, | Open or close Settings (window only) |
+| Shift or Ctrl with a click or arrow key | Select several (window only, like everything below) |
+| Ctrl+A | Select all results |
+| Ctrl+C, Ctrl+X | Copy or cut the files themselves, to paste in Explorer |
+| Delete, Shift+Delete | Move to the Recycle Bin after asking, or delete for good |
+| F2 | Rename in place, or with several selected, give them all new names with a pattern |
+| Alt+Enter | Properties |
+| Alt+P | Show or hide the preview |
+| Ctrl+D | Save this search, or remove it |
+| Ctrl+H | Show saved and recent searches, and a form that builds a search for you |
+| Ctrl+, | Open or close Settings |
 | Esc | Hide quick search |
+
+Ctrl+A, Ctrl+C, Ctrl+X and Delete act on files once you've clicked a result or moved to one with the arrow keys. Before that, they edit the search as usual. Whatever you type always goes to the search.
+
+**Pictures** and **Preview** at the bottom of the window show results as thumbnails, and what the selected file looks like. You can also drag results to other programs.
 
 ## Search
 
@@ -112,6 +123,8 @@ hunter --start-at-sign-in off       # don't start when you sign in ("on" to star
 | `type:"text document"` | the type Explorer shows |
 | `filelist:"a.txt\|b.txt"` | any of these exact names |
 | `shell:downloads` | inside one of Windows' own folders, wherever it is |
+| `rc:today` | changed on disk while Hunter was running |
+| `runcount:>3`, `dr:lastweek` | how often you opened something from Hunter, and when last |
 | `count:100` | only the first 100 results |
 | `utf8content:`, `utf16content:`, `utf16becontent:`, `ansicontent:` | text inside files in one encoding |
 | `quot:`, `lt:`, `gt:`, `amp:`, `#65:`, `#x41:` | characters that otherwise mean something |
@@ -135,7 +148,6 @@ Pick and edit themes in Settings. Each theme you save is a small text file in `%
 - `dupe:` and `sizedupe:` compare names and sizes, not contents, so check files before deleting any. `dupe: sizedupe:` finds files that have a namesake and a file of equal size, which may be two different files.
 - `empty:` leaves out folders Hunter couldn't read and links to other folders, because it doesn't know what they hold.
 - Folders you leave out in Settings are left out of the window and quick search. A search from a terminal covers everything in the folder you name.
-- You can only select one result at a time.
 - Windows on x64 only. The program isn't signed, so Windows may warn before running it.
 
 ## Build it

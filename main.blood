@@ -193,7 +193,7 @@ struct Launch {
 }
 
 /// Open Hunter's windows. Exit codes: 0 done, 2 bad folder or theme, 4 couldn't watch for changes.
-fn show(how: Launch) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } {
+fn show(how: Launch) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } {
     let .Some(prefs) = settings_for(how.folder) else {
         complain(BAD_ROOT)
         return 2
@@ -236,10 +236,11 @@ fn show(how: Launch) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.s
     }
     let sources = hunter.store.follow(prefs.roots(), prefs.now.left_out, exe)
     let ix = sources.open()
-    let s = hunter.window.State { ix, sources, usual: hunter.places.of_user(), prefs, theme, fixed_theme: !how.theme.is_empty(), query: how.query.clone(), searches: hunter.searches.load(hunter.searches.path()), shown: how.window, quick, greet, notice }
+    let s = hunter.window.State { ix, sources, usual: hunter.places.of_user(), prefs, theme, fixed_theme: !how.theme.is_empty(), query: how.query.clone(), searches: hunter.searches.load(hunter.searches.path()), recent: hunter.recent.load(hunter.recent.path()), shown: how.window, quick, greet, notice }
     s.page.base = theme
     s.here = hunter.query.Habits { now: hunter.shell.calendar(), folders: hunter.shell.known_folders() }
     let _ = s.follow_settings()
+    s.recent.apply(mut s.ix)
     hunter.app.run(move s, exe, claim)
 }
 
@@ -290,7 +291,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
             // Started by Windows at sign-in: nobody needs the console window.
             Launch { folder: std.sys.Env.arg(1) ?? "", theme: std.sys.Env.arg(2) ?? "", stay: true, console: command != "--sign-in" }
         }
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } { show(how) }
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } { show(how) }
     }
     if command == "--update-index" {
         let root = std.sys.Env.arg(1) ?? ""

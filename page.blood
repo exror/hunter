@@ -62,6 +62,12 @@ pub enum Act {
     FullPaths
     UsualNames
     Remember
+    /// Show a column, or take it away.
+    Column { at: u64 }
+    /// Switch between a list and pictures.
+    Pictures
+    /// Show or hide the preview.
+    Preview
     GraphicsCard
     Shortcut { at: u64 }
     /// Turn quick search on or off.
@@ -304,7 +310,24 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> Change needs
         },
         Act.Remember => {
             s.prefs.now.remember = !s.prefs.now.remember
-            if !s.prefs.now.remember { let _ = s.searches.forget_recent() }
+            if !s.prefs.now.remember {
+                let _ = s.searches.forget_recent()
+                let _ = s.recent.forget_runs(mut s.ix)
+            }
+            keep(mut s)
+        },
+        Act.Column { at } => {
+            s.prefs.now.flip_column(at)
+            keep(mut s)
+        },
+        Act.Pictures => {
+            s.prefs.now.pictures = !s.prefs.now.pictures
+            // Pictures side by side start at the beginning of a line.
+            s.first = s.selected
+            keep(mut s)
+        },
+        Act.Preview => {
+            s.prefs.now.preview = !s.prefs.now.preview
             keep(mut s)
         },
         Act.GraphicsCard => {
@@ -344,14 +367,34 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> Change needs
 
 /// Styles used all over the page.
 @derive(Copy)
-struct Look {
+pub struct Look {
     plain: ui.StyleId
     quiet: ui.StyleId
+    /// The name of the page, and of a part of it.
+    heading: ui.StyleId
     title: ui.StyleId
     button: ui.StyleId
     /// A button for something that is on or chosen.
     lit: ui.StyleId
     field: ui.StyleId
+    /// A box nothing was typed in yet, so its hint doesn't look like text.
+    empty: ui.StyleId
+}
+
+/// The style for a box with this text in it.
+pub fn Look.box(l: Look, text: str) -> ui.StyleId { if text.is_empty() { l.empty } else { l.field } }
+
+pub fn look_of(t: hunter.theme.Theme, mut v: ui.View<hunter.window.Msg>) -> Look {
+    Look {
+        plain: v.style(ui.Style { color: ink(t.text) })
+        quiet: v.style(ui.Style { color: ink(t.muted) })
+        heading: v.style(ui.Style { color: ink(t.text), font: ui.Font { size_pt: 20.0 } })
+        title: v.style(ui.Style { color: ink(t.accent), font: ui.Font { size_pt: 16.0 } })
+        button: v.style(ui.Style { bg: ink(t.surface), hover_bg: ink(t.selection), color: ink(t.text), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0) })
+        lit: v.style(ui.Style { bg: ink(t.selection), color: ink(t.accent), border: ink(t.accent), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 7.0) })
+        field: v.style(ui.Style { bg: ink(t.surface), color: ink(t.text), border: ink(t.border), border_w: 1.0, radius: 8.0 })
+        empty: v.style(ui.Style { bg: ink(t.surface), color: ink(t.muted), border: ink(t.border), border_w: 1.0, radius: 8.0 })
+    }
 }
 
 fn say(move act: Act) -> hunter.window.Msg { hunter.window.Msg.Page { act } }
@@ -468,7 +511,7 @@ fn draw_picker(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: 
         v.on_drag({ e => if e.kind == .Cancel { .None } else { .Some(say(Act.Hue { at: e.ratio_x() })) } })
         v.row("hex", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             v.text("label", "Color code", look.quiet)
-            v.field("code", "#rrggbb", s.page.hex, ui.FieldSpec { style: look.field }, { move text => say(Act.Hex { text }) })
+            v.field("code", "#rrggbb", s.page.hex, ui.FieldSpec { style: look.box(s.page.hex) }, { move text => say(Act.Hex { text }) })
         }
     }
 }
@@ -494,7 +537,7 @@ fn draw_colors(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: 
     }
     let own = !(hunter.theme.preset(s.prefs.now.theme) is .Some(_))
     v.row("keep", ui.Box { gap: GAP, align: .Center }) { mut v =>
-        v.field("title", "Theme name", s.page.title, ui.FieldSpec { w: .Fixed { pt: 240.0 }, style: look.field }, { move text => say(Act.Title { text }) })
+        v.field("title", "Theme name", s.page.title, ui.FieldSpec { w: .Fixed { pt: 240.0 }, style: look.box(s.page.title) }, { move text => say(Act.Title { text }) })
         v.on_key(.Enter, ui.Mods {}, say(Act.SaveTheme))
         v.button_styled("save", if own && s.page.title == s.prefs.now.theme { "Save" } else { "Save as my theme" }, if s.theme != s.page.base { look.lit } else { look.button }, say(Act.SaveTheme))
         if s.theme != s.page.base { v.button_styled("undo", "Undo changes", look.button, say(Act.UndoTheme)) }
@@ -529,7 +572,7 @@ fn draw_folders(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look:
         listed(mut v, look, "f$at", folder, if s.prefs.only.is_empty() { state_of(s, folder) } else { "" }, Act.DropFolder { at })
     }
     v.row("add", ui.Box { gap: GAP, align: .Center }) { mut v =>
-        v.field("folder", "Another folder or network share, such as \\\\server\\share", s.page.folder, ui.FieldSpec { style: look.field }, { move text => say(Act.Folder { text }) })
+        v.field("folder", "Another folder or network share, such as \\\\server\\share", s.page.folder, ui.FieldSpec { style: look.box(s.page.folder) }, { move text => say(Act.Folder { text }) })
         v.on_key(.Enter, ui.Mods {}, say(Act.AddFolder))
         v.button_styled("browse", "Browse...", look.button, say(Act.Browse { into: .Search }))
         v.button_styled("add", "Add", look.button, say(Act.AddFolder))
@@ -543,7 +586,7 @@ fn draw_left_out(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look
         listed(mut v, look, "o$at", one, if one.contains("\\") { "Only this folder" } else { "Every folder with this name" }, Act.DropOut { at })
     }
     v.row("add-out", ui.Box { gap: GAP, align: .Center }) { mut v =>
-        v.field("out", "A name such as node_modules, or a folder such as D:\\Backups", s.page.out, ui.FieldSpec { style: look.field }, { move text => say(Act.OutText { text }) })
+        v.field("out", "A name such as node_modules, or a folder such as D:\\Backups", s.page.out, ui.FieldSpec { style: look.box(s.page.out) }, { move text => say(Act.OutText { text }) })
         v.on_key(.Enter, ui.Mods {}, say(Act.AddOut))
         v.button_styled("browse", "Browse...", look.button, say(Act.Browse { into: .LeaveOut }))
         v.button_styled("add", "Add", look.button, say(Act.AddOut))
@@ -565,10 +608,10 @@ fn draw_names(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: L
         listed(mut v, look, "n$at", s.prefs.now.names[at].label, s.prefs.now.names[at].folder, Act.DropName { at })
     }
     v.row("add-name", ui.Box { gap: GAP, align: .Center }) { mut v =>
-        v.field("folder", "Folder, such as C:\\my stuff", s.page.name_folder, ui.FieldSpec { style: look.field }, { move text => say(Act.NameFolder { text }) })
+        v.field("folder", "Folder, such as C:\\my stuff", s.page.name_folder, ui.FieldSpec { style: look.box(s.page.name_folder) }, { move text => say(Act.NameFolder { text }) })
         v.on_key(.Enter, ui.Mods {}, say(Act.AddName))
         v.button_styled("browse", "Browse...", look.button, say(Act.Browse { into: .Name }))
-        v.field("label", "Name to show", s.page.name_label, ui.FieldSpec { w: .Fixed { pt: 180.0 }, style: look.field }, { move text => say(Act.NameLabel { text }) })
+        v.field("label", "Name to show", s.page.name_label, ui.FieldSpec { w: .Fixed { pt: 180.0 }, style: look.box(s.page.name_label) }, { move text => say(Act.NameLabel { text }) })
         v.on_key(.Enter, ui.Mods {}, say(Act.AddName))
         v.button_styled("add", "Add", look.button, say(Act.AddName))
     }
@@ -585,11 +628,23 @@ fn draw_searching(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, loo
         listed(mut v, look, "s$at", "${s.prefs.now.words[at].name}:", s.prefs.now.words[at].search, Act.DropWord { at })
     }
     v.row("add-word", ui.Box { gap: GAP, align: .Center }) { mut v =>
-        v.field("word", "Word, such as photos", s.page.word_name, ui.FieldSpec { w: .Fixed { pt: 200.0 }, style: look.field }, { move text => say(Act.WordName { text }) })
+        v.field("word", "Word, such as photos", s.page.word_name, ui.FieldSpec { w: .Fixed { pt: 200.0 }, style: look.box(s.page.word_name) }, { move text => say(Act.WordName { text }) })
         v.on_key(.Enter, ui.Mods {}, say(Act.AddWord))
-        v.field("search", "What it searches for", s.page.word_search, ui.FieldSpec { style: look.field }, { move text => say(Act.WordSearch { text }) })
+        v.field("search", "What it searches for", s.page.word_search, ui.FieldSpec { style: look.box(s.page.word_search) }, { move text => say(Act.WordSearch { text }) })
         v.on_key(.Enter, ui.Mods {}, say(Act.AddWord))
         v.button_styled("add", "Add", look.button, say(Act.AddWord))
+    }
+}
+
+fn draw_columns(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: Look) {
+    v.text("note", "Shown in the order you switch them on. Click a heading above the results to sort by it.", look.quiet)
+    let at: u64 = 0
+    let count = hunter.columns.TITLES.len
+    while at < count {
+        v.row("c$at", ui.Box { gap: GAP }) { mut v =>
+            for i in at..std.num.min(at + 7, count) { v.button_styled("b$i", hunter.columns.TITLES[i], if s.prefs.now.columns.contains(i) { look.lit } else { look.button }, say(Act.Column { at: i })) }
+        }
+        at = at + 7
     }
 }
 
@@ -616,18 +671,10 @@ fn draw_quick(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: L
 }
 
 pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
-    let t = s.theme
-    let look = Look {
-        plain: v.style(ui.Style { color: ink(t.text) })
-        quiet: v.style(ui.Style { color: ink(t.muted) })
-        title: v.style(ui.Style { color: ink(t.accent), font: ui.Font { size_pt: 16.0 } })
-        button: v.style(ui.Style { bg: ink(t.surface), hover_bg: ink(t.selection), color: ink(t.text), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0) })
-        lit: v.style(ui.Style { bg: ink(t.selection), color: ink(t.accent), border: ink(t.accent), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 7.0) })
-        field: v.style(ui.Style { bg: ink(t.surface), color: ink(t.text), border: ink(t.border), border_w: 1.0, radius: 8.0 })
-    }
+    let look = look_of(s.theme, mut v)
     v.row("top", ui.Box { gap: 14.0, align: .Center }) { mut v =>
         v.button_styled("back", "Back", look.button, say(Act.Toggle))
-        v.text("title", "Settings", v.style(ui.Style { color: ink(t.text), font: ui.Font { size_pt: 20.0 } }))
+        v.text("title", "Settings", look.heading)
     }
     v.scroll("settings", ui.Box { h: .Fill }) { mut v =>
         v.col("all", ui.Box { gap: 26.0, pad: ui.Insets { left: 2.0, top: 8.0, right: 18.0, bottom: 20.0 } }) { mut v =>
@@ -649,6 +696,10 @@ pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
                 v.text("title", "How searches work", look.title)
                 draw_searching(s, mut v, look)
             }
+            v.col("columns", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("title", "Columns", look.title)
+                draw_columns(s, mut v, look)
+            }
             v.col("names", ui.Box { gap: 12.0 }) { mut v =>
                 v.text("title", "How folders are shown", look.title)
                 draw_names(s, mut v, look)
@@ -659,7 +710,7 @@ pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
             }
             v.col("history", ui.Box { gap: 12.0 }) { mut v =>
                 v.text("title", "History", look.title)
-                switch(mut v, look, "remember", "Remember recent searches", "Only on this computer. Turning this off also clears the list", s.prefs.now.remember, Act.Remember)
+                switch(mut v, look, "remember", "Remember recent searches and how often you open files", "Only on this computer. Turning this off also clears both", s.prefs.now.remember, Act.Remember)
             }
             v.col("drawing", ui.Box { gap: 12.0 }) { mut v =>
                 v.text("title", "Drawing", look.title)

@@ -1,0 +1,82 @@
+/// Pages that take the place of the results for a moment: new names for many files, and a form that puts a search together.
+namespace hunter.sheets
+
+const GAP: f32 = 8.0
+const LABEL_W: f32 = 170.0
+
+fn say(move act: hunter.batch.Act) -> hunter.window.Msg { hunter.window.Msg.Batch { act } }
+
+fn tell(move act: hunter.form.Act) -> hunter.window.Msg { hunter.window.Msg.Form { act } }
+
+fn label(mut v: ui.View<hunter.window.Msg>, text: str, style: ui.StyleId) {
+    v.col("label", ui.Box { w: .Fixed { pt: LABEL_W } }) { mut v => v.text("t", text, style) }
+}
+
+/// Old and new names side by side, before anything happens.
+pub fn draw_names(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
+    let look = hunter.page.look_of(s.theme, mut v)
+    let b = s.batch
+    v.row("top", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+        v.button_styled("back", "Back", look.button, say(hunter.batch.Act.Cancel))
+        v.text("title", "Rename ${b.items.len()} items", look.heading)
+        v.spacer("gap", .Fill, .Hug)
+        v.button_styled("go", "Rename", look.lit, say(hunter.batch.Act.Rename))
+    }
+    v.row("pattern", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        label(mut v, "New name", look.plain)
+        v.field("text", hunter.batch.PATTERN, b.pattern, ui.FieldSpec { style: look.box(b.pattern) }, { move text => say(hunter.batch.Act.Pattern { text }) })
+        v.on_key(.Enter, ui.Mods {}, say(hunter.batch.Act.Rename))
+        v.text("from", "Count from", look.quiet)
+        v.field("start", "1", b.start, ui.FieldSpec { w: .Fixed { pt: 70.0 }, style: look.box(b.start) }, { move text => say(hunter.batch.Act.Start { text }) })
+    }
+    v.row("swap", ui.Box { gap: GAP, align: .Center }) { mut v =>
+        label(mut v, "Replace in names", look.plain)
+        v.field("find", "This text", b.find, ui.FieldSpec { style: look.box(b.find) }, { move text => say(hunter.batch.Act.Find { text }) })
+        v.on_key(.Enter, ui.Mods {}, say(hunter.batch.Act.Rename))
+        v.field("put", "With this", b.put, ui.FieldSpec { style: look.box(b.put) }, { move text => say(hunter.batch.Act.Put { text }) })
+        v.on_key(.Enter, ui.Mods {}, say(hunter.batch.Act.Rename))
+        v.button_styled("regex", "Regular expression", if b.regex { look.lit } else { look.button }, say(hunter.batch.Act.Regex))
+    }
+    v.text("note", "{name} and {ext} are the old name and its ending, {n} counts, {nnn} counts as 001, {date} is the day it was modified, {folder} is the folder it's in.", look.quiet)
+    let cell = v.style(ui.Style { clip_children: true })
+    let names = b.names() ?? []
+    let shown = std.num.max(((v.height() - 250.0) / 28.0).to_i64(), 1).to_u64()
+    v.col("rows", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+        if names.is_empty() { v.text("bad", "Hunter can't read that regular expression", look.plain) }
+        for i in 0..std.num.min(names.len(), shown) {
+            let old = hunter.batch.name_in(b.items[i].path)
+            v.row("r$i", ui.Box { h: .Fixed { pt: 28.0 }, gap: 14.0, align: .Center }) { mut v =>
+                v.col("old", ui.Box { style: cell, w: .Fixed { pt: v.width() * 0.45 } }) { mut v => v.text_box("t", old, .Fixed { pt: 4000.0 }, .Hug, look.quiet) }
+                v.col("new", ui.Box { style: cell }) { mut v => v.text_box("t", names[i], .Fixed { pt: 4000.0 }, .Hug, if names[i] == old { look.quiet } else { look.plain }) }
+            }
+        }
+        if names.len() > shown { v.text("more", "and ${names.len() - shown} more", look.quiet) }
+    }
+}
+
+pub fn draw_form(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
+    let look = hunter.page.look_of(s.theme, mut v)
+    v.row("top", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+        v.button_styled("back", "Back", look.button, tell(hunter.form.Act.Cancel))
+        v.text("title", "Build a search", look.heading)
+        v.spacer("gap", .Fill, .Hug)
+        v.button_styled("clear", "Clear", look.button, tell(hunter.form.Act.Clear))
+        v.button_styled("go", "Search", look.lit, tell(hunter.form.Act.Search))
+    }
+    v.scroll("form", ui.Box { h: .Fill }) { mut v =>
+        v.col("boxes", ui.Box { gap: 10.0, pad: ui.Insets { left: 2.0, top: 8.0, right: 18.0, bottom: 12.0 } }) { mut v =>
+            for at in 0..hunter.form.BOXES.len {
+                v.row("b$at", ui.Box { gap: GAP, align: .Center }) { mut v =>
+                    label(mut v, hunter.form.BOXES[at], look.plain)
+                    v.field("text", hunter.form.HINTS[at], s.form.boxes[at], ui.FieldSpec { style: look.box(s.form.boxes[at]) }, { move text => tell(hunter.form.Act.Fill { at, text }) })
+                    v.on_key(.Enter, ui.Mods {}, tell(hunter.form.Act.Search))
+                }
+            }
+            let text = s.form.text()
+            v.row("made", ui.Box { gap: GAP }) { mut v =>
+                label(mut v, "What Hunter searches for", look.quiet)
+                v.text_box("t", if text.is_empty() { "Everything" } else { text }, .Fill, .Hug, look.quiet)
+            }
+        }
+    }
+}

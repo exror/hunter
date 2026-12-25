@@ -45,8 +45,9 @@ pub struct Panel {
     over: Option<u64> = .None
     /// A path waiting to go on the clipboard, which only a window itself can reach.
     copy: str = ""
-    /// A search that led somewhere, waiting to go in the history.
+    /// A search that led somewhere, waiting to go in the history, and what was opened from it.
     remember: str = ""
+    opened: str = ""
     /// The menu was asked for, at the mouse or else at the selected row; and for which item once that has been drawn.
     menu: Option<bool> = .None
     menu_for: str = ""
@@ -206,6 +207,7 @@ fn act(mut s: hunter.window.State, reveal: bool) needs { hunter.shell.Shell32 } 
     let ok = if reveal { hunter.shell.reveal(path) } else { hunter.shell.open(path) }
     if ok {
         s.panel.remember = s.panel.query.trim().clone()
+        if !reveal { s.panel.opened = path }
         hide(mut s.panel)
     } else { s.panel.notice = "Windows couldn't open that item" }
 }
@@ -224,19 +226,19 @@ pub fn open_menu(mut s: hunter.window.State) -> bool needs { std.sys.Clock, std.
     if selected_path(s) != path { return false }
     // Below the selected row, about where its name starts.
     let at: Option<(f32, f32)> = if pointed { .None } else { .Some((40.0, FRAME - 38.0 + (s.panel.selected + 1).to_f32() * (ROW + ROW_GAP))) }
-    match hunter.menu.show(TITLE, path, at, false) {
+    match hunter.menu.show(TITLE, [path.clone()], at, false) {
         .Nothing => {},
         .Reveal => act(mut s, true),
         .CopyPath => { s.panel.copy = path },
         .Done => {
             let row = s.panel.selected
-            hunter.live.refresh(mut s.ix, path, false, s.sources.rules)
+            let _ = hunter.live.refresh(mut s.ix, path, false, s.sources.rules)
             s.stale = true
             show_again(mut s, path)
             if selected_path(s) != path { s.panel.selected = hunter.window.step(row, s.panel.best.len(), 0) }
         },
         .Gone => {
-            hunter.live.refresh(mut s.ix, path, false, s.sources.rules)
+            let _ = hunter.live.refresh(mut s.ix, path, false, s.sources.rules)
             s.stale = true
             show_again(mut s, "")
             s.panel.notice = "That item isn't there any more"
@@ -255,7 +257,7 @@ fn ink(rgb: u32) -> Option<ui.Color> { .Some(ui.Color.from_rgb(rgb, 1.0)) }
 pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
     let t = s.theme
     let page = v.style(ui.Style { bg: ink(t.background), color: ink(t.text), pad: ui.Insets.all(14.0) })
-    let field = v.style(ui.Style { bg: ink(t.background), color: ink(t.text) })
+    let field = v.style(ui.Style { bg: ink(t.background), color: ink(if s.panel.query.is_empty() { t.muted } else { t.text }) })
     let line = v.style(ui.Style { bg: ink(t.border) })
     let name = v.style(ui.Style { color: ink(t.text), font: ui.Font { size_pt: 15.0 } })
     let hot = v.style(ui.Style { color: ink(t.accent), font: ui.Font { size_pt: 15.0 } })
@@ -263,7 +265,7 @@ pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
     let picked = v.style(ui.Style { bg: ink(t.selection), radius: 9.0, pad: ui.Insets.xy(12.0, 6.0), clip_children: true })
     let normal = v.style(ui.Style { bg: ink(t.background), hover_bg: ink(t.surface), radius: 9.0, pad: ui.Insets.xy(12.0, 6.0), clip_children: true })
 
-    hunter.window.tray_keys(mut v)
+    hunter.draw.tray_keys(mut v)
     v.key(.Hotkey { id: hunter.tray.QUICK }, ui.Mods {}, say(Msg.Toggle))
     v.key(.Hotkey { id: hunter.menu.POINTED }, ui.Mods {}, say(Msg.Menu { pointed: true }))
     v.key(.Hotkey { id: hunter.menu.SELECTED }, ui.Mods {}, say(Msg.Menu { pointed: false }))
@@ -284,8 +286,8 @@ pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
             for row in 0..p.best.len() {
                 let id = p.best[row]
                 v.col("r$row", ui.Box { style: if row == p.selected { picked } else { normal }, h: .Fixed { pt: ROW }, gap: 2.0 }) { mut v =>
-                    hunter.window.marked(mut v, s.ix.name(id), p.query, name, hot)
-                    v.text("folder", hunter.window.folder_text(s.places, s.ix.folder(id), row == p.selected, WIDTH - 52.0), small)
+                    hunter.draw.marked(mut v, s.ix.name(id), p.query, name, hot)
+                    v.text("folder", hunter.draw.folder_text(s.places, s.ix.folder(id), row == p.selected, WIDTH - 52.0), small)
                 }
                 v.on_input({ move ev => match ev.kind {
                     ui.InputKind.Down { button: .Left, clicks } => ui.Reply.Send(say(Msg.Pick { row, open: clicks == 2 })),

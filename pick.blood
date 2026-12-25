@@ -1,0 +1,104 @@
+/// Which rows of a list are selected. Kept as spans, so selecting a million rows costs nothing.
+namespace hunter.pick
+
+pub struct Picked {
+    /// From a row up to but not including another, in order and never touching.
+    spans: Vec<(u64, u64)> = []
+}
+
+pub fn one(row: u64) -> Picked { Picked { spans: [(row, row + 1)] } }
+
+/// Every row from one to another, whichever comes first.
+pub fn between(a: u64, b: u64) -> Picked { Picked { spans: [(std.num.min(a, b), std.num.max(a, b) + 1)] } }
+
+pub fn all(count: u64) -> Picked { if count == 0 { Picked {} } else { Picked { spans: [(0, count)] } } }
+
+/// Rows for which `wanted` is set.
+pub fn those(wanted: Vec<bool>) -> Picked {
+    let p = Picked {}
+    let at: u64 = 0
+    while at < wanted.len() {
+        let from = at
+        while at < wanted.len() && wanted[at] { at = at + 1 }
+        if at > from { p.spans.push((from, at)) } else { at = at + 1 }
+    }
+    p
+}
+
+/// Place of the first span that ends after `row`.
+fn Picked.place(p: Picked, row: u64) -> u64 {
+    let low: u64 = 0
+    let high = p.spans.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if p.spans[mid].1 <= row { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+pub fn Picked.has(p: Picked, row: u64) -> bool {
+    let at = p.place(row)
+    at < p.spans.len() && p.spans[at].0 <= row
+}
+
+pub fn Picked.count(p: Picked) -> u64 {
+    let out: u64 = 0
+    for span in p.spans { out = out + span.1 - span.0 }
+    out
+}
+
+pub fn Picked.rows(p: Picked) -> Vec<u64> {
+    let out = Vec<u64>.with_capacity(p.count())
+    for span in p.spans { for row in span.0..span.1 { out.push(row) } }
+    out
+}
+
+/// Add every row of another selection.
+pub fn Picked.add(mut p: Picked, more: Picked) {
+    let all = Vec<(u64, u64)>.new()
+    for span in p.spans { all.push(span) }
+    for span in more.spans { all.push(span) }
+    all.sort_by({ a, b => hunter.order.by_u64(a.0, b.0) })
+    p.spans = []
+    for span in all {
+        let last = p.spans.len()
+        if last > 0 && p.spans[last - 1].1 >= span.0 { p.spans[last - 1] = (p.spans[last - 1].0, std.num.max(p.spans[last - 1].1, span.1)) } else { p.spans.push(span) }
+    }
+}
+
+/// Select one more row, or let go of it.
+pub fn Picked.flip(mut p: Picked, row: u64) {
+    if !p.has(row) {
+        p.add(one(row))
+        return
+    }
+    let at = p.place(row)
+    let out = Vec<(u64, u64)>.new()
+    for i in 0..p.spans.len() {
+        let span = p.spans[i]
+        if i != at {
+            out.push(span)
+            continue
+        }
+        if span.0 < row { out.push((span.0, row)) }
+        if row + 1 < span.1 { out.push((row + 1, span.1)) }
+    }
+    p.spans = out
+}
+
+test "rows can be added and taken off anywhere" {
+    let p = between(7, 3)
+    assert p.count() == 5 && p.has(3) && p.has(7) && !p.has(8) && !p.has(2)
+    p.flip(5)
+    assert p.rows() == [3, 4, 6, 7] && !p.has(5)
+    p.flip(5)
+    assert p.spans == [(3, 8)]
+    p.add(one(8))
+    p.add(between(20, 22))
+    p.flip(0)
+    assert p.spans == [(0, 1), (3, 9), (20, 23)]
+    p.flip(0)
+    p.flip(22)
+    assert p.spans == [(3, 9), (20, 22)]
+    assert those([false, true, true, false, true]).spans == [(1, 3), (4, 5)] && all(0).count() == 0 && all(4).count() == 4
+}

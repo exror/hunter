@@ -42,7 +42,7 @@ pub shareable extern service Reader {
     fn close(handle: u64) -> i32 = "CloseHandle";
     fn last_error() -> u32 = "GetLastError";
     fn open_document(path: hunter.scan.LongText) -> u64 = "hunter_doc_open";
-    fn read_document(document: u64, mut into: [u8], room: u64) -> u64 = "hunter_doc_read";
+    fn read_document(document: u64, mut into: [u8]) -> u64 = "hunter_doc_read";
     fn close_document(document: u64) = "hunter_doc_close";
     fn type_of(name: hunter.shell.WideText, folder: u32, mut out: hunter.shell.WideText, room: u32) -> u32 = "hunter_file_type";
     fn details(path: hunter.scan.LongText, mut out: Details) -> u32 = "hunter_file_details";
@@ -193,7 +193,7 @@ fn look_in_document(name: hunter.scan.LongText, words: Vec<Word>, margin: u64) -
     let tail = Vec<u8>.new()
     loop {
         let buffer = Vec.zeroed_u8(ROOM)
-        let got = Reader.read_document(document, mut buffer.view_of_mut(), ROOM)
+        let got = Reader.read_document(document, mut buffer.view_of_mut())
         if got == 0 { break }
         any = true
         buffer.truncate(got)
@@ -259,11 +259,13 @@ fn has(text: str, needle: str) -> bool { if needle.is_empty() { !text.is_empty()
 
 fn within(value: u32, low: i64, high: i64) -> bool { value != 0 && value.to_i64() >= low && value.to_i64() <= high }
 
+pub fn no_details() -> Details { Details { width: 0, height: 0, depth: 0, track: 0, artist: [0; 256], album: [0; 256], title: [0; 256], comment: [0; 256], genre: [0; 256] } }
+
 /// Answer every step that isn't about words. Those stay open.
 fn facts_of(ix: hunter.index.Index, id: u32, q: hunter.query.Query, name: hunter.scan.LongText) -> Vec<u8> needs { Reader } {
     let out = Vec<u8>.with_capacity(q.slow.len())
     let dir = ix.is_dir(id)
-    let details = Details { width: 0, height: 0, depth: 0, track: 0, artist: [0; 256], album: [0; 256], title: [0; 256], comment: [0; 256], genre: [0; 256] }
+    let details = no_details()
     let read = false
     for step in q.slow {
         if !read && !dir && !(step is .Inside { .. } | .Type { .. }) {
@@ -281,17 +283,14 @@ fn facts_of(ix: hunter.index.Index, id: u32, q: hunter.query.Query, name: hunter
     out
 }
 
-/// What Windows calls this type of file.
-pub fn type_name(ix: hunter.index.Index, id: u32) -> str needs { Reader } {
-    // The answer only depends on what comes after the last dot.
-    let name = ix.name(id)
-    let d: [u8] = name
-    let dot = d.len
-    while dot > 0 && d[dot - 1] != 46 { dot = dot - 1 }
-    let short = if dot == 0 { "x" } else { "x.${name[dot..name.len()]}" }
-    let .Some(wide) = hunter.shell.wide(short) else { return "" }
+fn type_name(ix: hunter.index.Index, id: u32) -> str needs { Reader } { type_called(hunter.columns.type_key(ix, id)) }
+
+/// What Windows calls a type of file, by its `columns.type_key`.
+pub fn type_called(key: str) -> str needs { Reader } {
+    let folder = key == "\\"
+    let .Some(wide) = hunter.shell.wide(if folder || key.is_empty() { "x" } else { "x.$key" }) else { return "" }
     let .Some(out) = hunter.shell.wide("") else { return "" }
-    let len = Reader.type_of(wide, if ix.is_dir(id) { 1 } else { 0 }, mut out, 512)
+    let len = Reader.type_of(wide, if folder { 1 } else { 0 }, mut out, 512)
     std.utf16.utf16_to_utf8_lossy(out.units[0..std.num.min(len.to_u64(), 511)])
 }
 

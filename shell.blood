@@ -57,6 +57,7 @@ pub fn draw_in_software() needs { Drawing } {
 }
 
 pub extern service Country {
+    fn own_thread() = "hunter_main_thread";
     fn detail(country: u64, what: u32, mut out: WideText, room: i32) -> i32 = "GetLocaleInfoEx";
     fn known_folder(name: WideText, mut out: WideText, room: u32) -> u32 = "hunter_known_folder";
 }
@@ -96,8 +97,10 @@ const FOLDERS: [str; 34] = [
 ]
 
 /// Where Windows' own folders are. They can be anywhere: Documents is often moved to another drive or into the cloud.
+/// This is the first thing Hunter asks Windows' shell for, so it also readies the main thread for everything else.
 pub fn known_folders() -> Vec<(str, str)> needs { Country } {
     let out = Vec<(str, str)>.new()
+    Country.own_thread()
     for name in FOLDERS {
         let .Some(wanted) = wide(name) else { continue }
         let .Some(path) = wide("") else { continue }

@@ -37,6 +37,12 @@ pub struct Settings {
     usual_names: bool = true
     /// Keep a list of recent searches.
     remember: bool = true
+    /// Places in `columns.TITLES`, in the order they are shown.
+    columns: Vec<u64> = [0, 1, 2]
+    /// Show results as pictures instead of a list.
+    pictures: bool = false
+    /// Show what the selected file looks like next to the results.
+    preview: bool = false
     /// Which of `WAYS` are on.
     ways: Vec<u64> = []
     /// The user's own search words, each standing for a longer search.
@@ -59,6 +65,11 @@ fn print(s: Settings) -> str {
     out.push("full paths = ${yes(s.full_paths)}\n")
     out.push("usual names = ${yes(s.usual_names)}\n")
     out.push("remember searches = ${yes(s.remember)}\n")
+    let shown = Vec<str>.new()
+    for one in s.columns { shown.push(hunter.columns.TITLES[one].clone()) }
+    out.push("columns = ${if shown.is_empty() { "none" } else { std.text.join(shown, ", ") }}\n")
+    out.push("pictures = ${yes(s.pictures)}\n")
+    out.push("preview = ${yes(s.preview)}\n")
     for way in s.ways { out.push("search with = ${WAYS[way]}\n") }
     for one in s.words { out.push("search word = ${one.name}: ${one.search}\n") }
     out.push("shortcut = ${SHORTCUTS[s.shortcut]}\n")
@@ -89,6 +100,14 @@ fn parse(text: str) -> Settings {
         else if key == "usual names" { s.usual_names = value == "yes" }
         else if key == "remember searches" { s.remember = value == "yes" }
         else if key == "draw with graphics card" { s.graphics_card = value == "yes" }
+        else if key == "pictures" { s.pictures = value == "yes" }
+        else if key == "preview" { s.preview = value == "yes" }
+        else if key == "columns" {
+            s.columns = []
+            for part in value.split(",") {
+                for i in 0..hunter.columns.TITLES.len { if part.trim() == hunter.columns.TITLES[i] && !s.columns.contains(i) { s.columns.push(i) } }
+            }
+        }
         else if key == "search with" {
             for i in 0..WAYS.len { if value == WAYS[i] && !s.ways.contains(i) { s.ways.push(i) } }
         }
@@ -205,6 +224,9 @@ pub fn Settings.add_name(mut s: Settings, folder_text: str, label_text: str) fai
     s.names.push(Name { folder, label: label.clone() })
 }
 
+/// Show a column after the others, or take it away.
+pub fn Settings.flip_column(mut s: Settings, column: u64) { if s.columns.contains(column) { s.columns.retain({ one => one != column }) } else { s.columns.push(column) } }
+
 pub fn Settings.flip_way(mut s: Settings, way: u64) { if s.ways.contains(way) { s.ways.retain({ one => one != way }) } else { s.ways.push(way) } }
 
 /// How searches are read under these settings. The country's calendar and Windows' folders come from `here`.
@@ -285,9 +307,9 @@ test "settings survive being written and read, and junk lines are skipped" {
     let s = Settings {
         theme: "My = theme", skipped: ["E:\\"], folders: ["\\\\nas\\my music", "D:\\Work"], full_paths: true, usual_names: false, remember: false, shortcut: 2, graphics_card: true
         names: [Name { folder: "C:\\my stuff", label: "my stuff > all" }], left_out: ["node_modules", "D:\\Old = new"]
-        ways: [1, 5], words: [hunter.query.Macro { name: "photos", search: "ext:jpg size:>=1mb" }]
+        columns: [4, 0], pictures: true, preview: true, ways: [1, 5], words: [hunter.query.Macro { name: "photos", search: "ext:jpg size:>=1mb" }]
     }
-    assert parse(print(s)) == s
+    assert parse(print(s)) == s && parse(print(Settings { columns: [] })).columns.is_empty()
     assert parse("junk\n = \nshortcut = Ctrl+Q\nname = C:\\x\nfolder =\n") == Settings {}
 }
 

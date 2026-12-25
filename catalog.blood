@@ -157,7 +157,7 @@ fn bench_nested() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoErr
     }
     for (by, label) in [(hunter.order.By.Folder, "folder"), (hunter.order.By.Name, "name")] {
         let start = std.perf.now_ns()
-        let count = hunter.order.all(ix, by, false).len()
+        let count = hunter.order.all(ix, by, false, Map<str, str>.new()).len()
         std.sys.Stdio.write_out("  sort $count by $label: ${(std.perf.now_ns() - start) / 1000} us\n")?
     }
 }
@@ -238,7 +238,7 @@ pub fn bench() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
         }
         let all = find(ix, hunter.query.parse("*.txt")?)
         let start = std.perf.now_ns()
-        let order = hunter.order.all(ix, .Name, false)
+        let order = hunter.order.all(ix, .Name, false, Map<str, str>.new())
         let sorted = std.perf.now_ns()
         let kept = hunter.order.arrange(order, all).len()
         let done = std.perf.now_ns()

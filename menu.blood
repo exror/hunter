@@ -5,11 +5,44 @@ namespace hunter.menu
 pub const POINTED: u32 = 10
 pub const SELECTED: u32 = 11
 pub const RENAME: u32 = 12
+/// The mouse moved with its button down, so dragging may begin.
+pub const DRAG: u32 = 13
 
 pub extern service Menus {
     fn attach_to(window: u64) = "hunter_menu_attach";
-    fn popup(window: u64, path: hunter.shell.WideText, x: i32, y: i32, can_rename: u32) -> u32 = "hunter_menu_show";
-    fn give_name(window: u64, path: hunter.shell.WideText, name: hunter.shell.WideText) -> u32 = "hunter_rename";
+    fn popup(window: u64, paths: [u16], x: i32, y: i32, can_rename: u32) -> u32 = "hunter_menu_show";
+    fn carry_out(window: u64, paths: [u16], what: u32) -> u32 = "hunter_menu_do";
+    fn drag_out(window: u64, paths: [u16]) -> u32 = "hunter_menu_drag";
+    fn give_names(window: u64, paths: [u16], names: [u16]) -> u32 = "hunter_rename";
+}
+
+/// Something to do with files without showing the menu. The same order as in native/menu.c.
+@derive(Copy, Eq)
+pub enum Deed { Copy, Cut, Properties, Recycle, Delete }
+
+/// Texts as Windows' own lists have them: a NUL after each.
+fn list(texts: Vec<str>) -> Vec<u16> {
+    let out = Vec<u16>.new()
+    for text in texts {
+        for unit in std.utf16.utf8_to_utf16(text) { out.push(unit) }
+        out.push(0)
+    }
+    out
+}
+
+fn choice_of(code: u32) -> Choice {
+    if code == 1 { .Done } else if code == 2 { .Reveal } else if code == 3 { .CopyPath } else if code == 4 { .Gone } else { .Nothing }
+}
+
+pub fn carry_out(title: str, paths: Vec<str>, what: Deed) -> Choice needs { Menus, hunter.shell.Desktop } {
+    let .Some(window) = hunter.shell.own_window(title) else { return .Nothing }
+    choice_of(Menus.carry_out(window, list(paths).view_of(), match what { .Copy => 1, .Cut => 2, .Properties => 3, .Recycle => 4, .Delete => 5 }))
+}
+
+/// Drag files to another program and wait until they are dropped.
+pub fn drag(title: str, paths: Vec<str>) -> Choice needs { Menus, hunter.shell.Desktop } {
+    let .Some(window) = hunter.shell.own_window(title) else { return .Nothing }
+    choice_of(Menus.drag_out(window, list(paths).view_of()))
 }
 
 /// Start hearing about right clicks in this process's window with the given title.
@@ -28,22 +61,19 @@ pub enum Choice {
     Gone
 }
 
-/// Show the menu for a file or folder at the mouse, or at a point in the window, and wait for a choice.
-pub fn show(title: str, path: str, at: Option<(f32, f32)>, can_rename: bool) -> Choice needs { Menus, hunter.shell.Desktop } {
+/// Show the menu for files and folders at the mouse, or at a point in the window, and wait for a choice.
+pub fn show(title: str, paths: Vec<str>, at: Option<(f32, f32)>, can_rename: bool) -> Choice needs { Menus, hunter.shell.Desktop } {
     let .Some(window) = hunter.shell.own_window(title) else { return .Nothing }
-    let .Some(name) = hunter.shell.wide(path) else { return .Nothing }
     let x: i32 = match at { .Some(p) => p.0.to_i64().to_i32(), .None => -1 }
     let y: i32 = match at { .Some(p) => p.1.to_i64().to_i32(), .None => -1 }
-    let chosen = Menus.popup(window, name, x, y, if can_rename { 1 } else { 0 })
-    if chosen == 1 { .Done } else if chosen == 2 { .Reveal } else if chosen == 3 { .CopyPath } else if chosen == 4 { .Gone } else { .Nothing }
+    choice_of(Menus.popup(window, list(paths).view_of(), x, y, if can_rename { 1 } else { 0 }))
 }
 
-/// Rename an item in its folder. False when it kept its name; Windows has then told the user why.
-pub fn rename(title: str, path: str, name: str) -> bool needs { Menus, hunter.shell.Desktop } {
+/// Rename items, each in its own folder, as one step that Windows can undo. False when nothing was renamed;
+/// Windows has then told the user why.
+pub fn rename(title: str, paths: Vec<str>, names: Vec<str>) -> bool needs { Menus, hunter.shell.Desktop } {
     let .Some(window) = hunter.shell.own_window(title) else { return false }
-    let .Some(from) = hunter.shell.wide(path) else { return false }
-    let .Some(to) = hunter.shell.wide(name) else { return false }
-    Menus.give_name(window, from, to) != 0
+    Menus.give_names(window, list(paths).view_of(), list(names).view_of()) != 0
 }
 
 /// What is wrong with a new name, or nothing.
@@ -73,6 +103,10 @@ pub fn stem(name: str, dir: bool) -> u64 {
 test "the extension stays unselected, and dots in front or in folder names don't count" {
     assert stem("photo.old.jpg", false) == 9 && stem(".gitignore", false) == 10 && stem("README", false) == 6
     assert stem("site.com", true) == 8
+}
+
+test "lists for Windows have a NUL after each path" {
+    assert list(["ab", "c"]) == [97, 98, 0, 99, 0] && list([]).is_empty()
 }
 
 test "names Windows can't use are refused" {

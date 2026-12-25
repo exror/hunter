@@ -45,6 +45,14 @@ pub fn Places.short(p: Places, path: str) -> str {
     path.clone()
 }
 
+/// At most `max` bytes of some text, without cutting a character in two.
+pub fn start_of(text: str, max: u64) -> str {
+    let d: [u8] = text
+    let at = std.num.min(max, d.len)
+    while at > 0 && at < d.len && d[at] >= 128 && d[at] < 192 { at = at - 1 }
+    text[0..at].clone()
+}
+
 /// Drop middle folders until about `max` characters remain, keeping the first part and as many last folders as fit.
 /// The first part of a network path is its server.
 pub fn fit(path: str, max: u64) -> str {

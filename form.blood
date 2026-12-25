@@ -1,0 +1,72 @@
+/// A form that puts a search together for people who don't want to learn how to write one.
+namespace hunter.form
+
+/// Every box on the form, in the order it is shown.
+pub const BOXES: [str; 9] = ["All of these words", "Any of these words", "This exact text", "None of these words", "Text inside the file", "In this folder", "Larger than", "Smaller than", "Changed since"]
+pub const HINTS: [str; 9] = ["march report", "jpg png", "final version 2", "draft old", "quarterly plan", "D:\\Work", "10 mb", "1 gb", "last week, yesterday or 2026-12-01"]
+
+pub struct Form { boxes: Vec<str> = ["", "", "", "", "", "", "", "", ""] }
+
+pub enum Act { Fill { at: u64, text: str }, Clear, Search, Cancel }
+
+/// Text that is searched for as it is, even with spaces or operators in it.
+fn exact(text: str) -> str {
+    // A quote mark can't be inside quotes, so it is written out.
+    let safe = text.replace("\"", "\"quot:\"")
+    let d: [u8] = text
+    for b in d {
+        // Space ! " < > | and a colon, which could turn a word into a function.
+        if b == 32 || b == 33 || b == 34 || b == 58 || b == 60 || b == 62 || b == 124 { return "\"$safe\"" }
+    }
+    safe
+}
+
+fn words(text: str) -> Vec<str> {
+    let out = Vec<str>.new()
+    for word in text.split(" ") { if !word.trim().is_empty() { out.push(exact(word.trim())) } }
+    out
+}
+
+/// "Last week" as `lastweek`, "10 MB" as `10mb`.
+fn joined(text: str) -> str { std.text.ascii_lower_str(text.replace(" ", "")) }
+
+/// The search the form stands for.
+pub fn Form.text(f: Form) -> str {
+    let out = words(f.boxes[0])
+    let any = words(f.boxes[1])
+    if !any.is_empty() { out.push(if any.len() == 1 { any[0].clone() } else { "<${std.text.join(any, "|")}>" }) }
+    let whole = f.boxes[2].trim()
+    if !whole.is_empty() { out.push("\"${whole.replace("\"", "\"quot:\"")}\"") }
+    for word in words(f.boxes[3]) { out.push("!$word") }
+    let inside = f.boxes[4].trim()
+    if !inside.is_empty() { out.push("content:${exact(inside)}") }
+    let folder = f.boxes[5].trim().replace("\"", "").replace("/", "\\")
+    if !folder.is_empty() { out.push(if folder.ends_with("\\") { "\"$folder\"" } else { "\"$folder\\\"" }) }
+    if !f.boxes[6].trim().is_empty() { out.push("size:>${joined(f.boxes[6])}") }
+    if !f.boxes[7].trim().is_empty() { out.push("size:<${joined(f.boxes[7])}") }
+    if !f.boxes[8].trim().is_empty() { out.push("dm:>=${joined(f.boxes[8])}") }
+    std.text.join(out, " ")
+}
+
+fn filled(at: u64, text: str) -> str {
+    let f = Form {}
+    f.boxes[at] = text.clone()
+    f.text()
+}
+
+test "every box becomes a search that can be read" {
+    assert filled(0, " march  report ") == "march report" && filled(1, "jpg png") == "<jpg|png>" && filled(1, "jpg") == "jpg"
+    assert filled(2, "final version") == "\"final version\"" && filled(3, "draft a|b") == "!draft !\"a|b\""
+    assert filled(4, "my plan") == "content:\"my plan\"" && filled(5, "D:/Work") == "\"D:\\Work\\\"" && filled(6, "10 MB") == "size:>10mb" && filled(8, "Last Week") == "dm:>=lastweek"
+    let f = Form {}
+    for i in 0..BOXES.len { f.boxes[i] = if i == 8 { "yesterday" } else { HINTS[i].clone() } }
+    provide { std.sys.Clock.Fixed } {
+        let q = hunter.query.read(f.text(), hunter.query.Habits {})?
+        assert !q.ops.is_empty() && q.slow.len() == 1
+    }
+    // A word that looks like a function stays a word, and a quote mark is found as one.
+    let quoted = hunter.query.parse(filled(0, "size:x"))?
+    assert hunter.check.alone(quoted, "c:\\a size:x", false, hunter.index.Facts {})
+    let mark = hunter.query.parse(filled(2, "a\"b"))?
+    assert hunter.check.alone(mark, "c:\\a\"b", false, hunter.index.Facts {}) && !hunter.check.alone(mark, "c:\\ab", false, hunter.index.Facts {})
+}

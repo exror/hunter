@@ -2,7 +2,7 @@ namespace hunter.order
 
 /// `Found` keeps index order and costs nothing.
 @derive(Copy, Eq)
-pub enum By { Found, Name, Folder, Size, Modified }
+pub enum By { Found, Name, Folder, Size, Modified, Created, Accessed, Extension, Type, Attributes, Runs, LastRun, Changed }
 
 fn by_id(a: u32, b: u32) -> std.Ordering {
     if a < b { .Less } else if a > b { .Greater } else { .Equal }
@@ -33,31 +33,100 @@ fn folder_ranks(ix: hunter.index.Index, hits: Vec<u32>) -> Map<u32, u64> {
     ranks
 }
 
-/// Sort hits in place. Equal entries keep index order in both directions.
-pub fn sort(ix: hunter.index.Index, mut hits: Vec<u32>, by: By, down: bool) {
-    if by == .Found { return }
-    let ranks = if by == .Folder { folder_ranks(ix, hits) } else { Map<u32, u64>.new() }
-    hits.sort_by({ a, b =>
-        let first = match by {
-            .Found => std.Ordering.Equal,
-            .Name => std.bytes.cmp(ix.folded_name(a), ix.folded_name(b)),
-            .Folder => by_u64(ranks.lookup(ix.parent(a)) ?? 0, ranks.lookup(ix.parent(b)) ?? 0),
-            .Size => by_u64(ix.size(a), ix.size(b)),
-            .Modified => by_i64(ix.modified(a), ix.modified(b)),
-        }
-        match first {
-            .Equal => by_id(a, b),
-            .Less => if down { std.Ordering.Greater } else { std.Ordering.Less },
-            .Greater => if down { std.Ordering.Less } else { std.Ordering.Greater },
-        }
-    })
+/// Position of every hit's extension or type among the others. `types` gives the type's name by `columns.type_key`.
+fn kind_ranks(ix: hunter.index.Index, hits: Vec<u32>, by: By, types: Map<str, str>) -> Vec<u64> {
+    let keys = Vec<(str, u32)>.with_capacity(hits.len())
+    let known = Map<str, u64>.new()
+    let texts = Vec<str>.new()
+    let place = Vec<u64>.with_capacity(hits.len())
+    for id in hits {
+        let key = if by == .Type { hunter.columns.type_key(ix, id) } else { hunter.columns.extension(ix, id) }
+        place.push(match known.lookup(key) {
+            .Some(at) => at,
+            .None => {
+                let at = texts.len()
+                texts.push(if by == .Type { hunter.fold.text(types.lookup(key) ?? "") } else { key.clone() })
+                known.insert(key, at)
+                at
+            },
+        })
+    }
+    for i in 0..texts.len() { keys.push((texts[i].clone(), i.to_u32())) }
+    keys.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+    let ranks = Vec<u64>.with_capacity(texts.len())
+    for _ in texts { ranks.push(0) }
+    let rank: u64 = 0
+    for i in 0..keys.len() {
+        // Several extensions can have the same type.
+        if i > 0 && keys[i].0 != keys[i - 1].0 { rank = i }
+        ranks[keys[i].1.to_u64()] = rank
+    }
+    for i in 0..place.len() { place[i] = ranks[place[i]] }
+    place
 }
 
+/// Every type key in the index, whose names a sort by type needs.
+pub fn type_keys(ix: hunter.index.Index) -> Vec<str> {
+    let seen = Set<str>.new()
+    let out = Vec<str>.new()
+    for i in 0..ix.len() {
+        if !ix.live[i] { continue }
+        let key = hunter.columns.type_key(ix, i.to_u32())
+        if seen.insert(key.clone()) { out.push(key) }
+    }
+    out
+}
+
+/// Sort hits in place. Equal entries keep index order in both directions.
+pub fn sort(ix: hunter.index.Index, mut hits: Vec<u32>, by: By, down: bool, types: Map<str, str>) {
+    if by == .Found { return }
+    if by == .Name {
+        hits.sort_by({ a, b => settle(std.bytes.cmp(ix.folded_name(a), ix.folded_name(b)), down, a, b) })
+        return
+    }
+    let rows = Vec<(i64, u32)>.with_capacity(hits.len())
+    if by == .Folder {
+        let ranks = folder_ranks(ix, hits)
+        for id in hits { rows.push(((ranks.lookup(ix.parent(id)) ?? 0).to_i64(), id)) }
+    } else if by == .Extension || by == .Type {
+        let ranks = kind_ranks(ix, hits, by, types)
+        for i in 0..hits.len() { rows.push((ranks[i].to_i64(), hits[i])) }
+    } else { for id in hits { rows.push((number(ix, id, by), id)) } }
+    rows.sort_by({ a, b => settle(by_i64(a.0, b.0), down, a.1, b.1) })
+    for i in 0..rows.len() { hits[i] = rows[i].1 }
+}
+
+fn settle(first: std.Ordering, down: bool, a: u32, b: u32) -> std.Ordering {
+    match first {
+        .Equal => by_id(a, b),
+        .Less => if down { std.Ordering.Greater } else { std.Ordering.Less },
+        .Greater => if down { std.Ordering.Less } else { std.Ordering.Greater },
+    }
+}
+
+/// What an entry is sorted by, for everything that is a number.
+fn number(ix: hunter.index.Index, id: u32, by: By) -> i64 {
+    let i = id.to_u64()
+    match by {
+        .Size => ix.sizes[i].to_i64(),
+        .Modified => ix.times[i],
+        .Created => ix.created[i],
+        .Accessed => ix.accessed[i],
+        .Attributes => ix.attributes[i].to_i64(),
+        .Runs => opened(ix, id).count.to_i64(),
+        .LastRun => opened(ix, id).last,
+        .Changed => ix.changed.lookup(id) ?? 0,
+        _ => 0,
+    }
+}
+
+fn opened(ix: hunter.index.Index, id: u32) -> hunter.index.Run { ix.runs.lookup(id) ?? hunter.index.Run { count: 0, last: 0 } }
+
 /// Every id in the index, sorted. Computed once per header click and reused by `arrange`.
-pub fn all(ix: hunter.index.Index, by: By, down: bool) -> Vec<u32> {
+pub fn all(ix: hunter.index.Index, by: By, down: bool, types: Map<str, str>) -> Vec<u32> {
     let ids = Vec<u32>.with_capacity(ix.len())
     for i in 0..ix.len() { ids.push(i.to_u32()) }
-    sort(ix, mut ids, by, down)
+    sort(ix, mut ids, by, down, types)
     ids
 }
 
@@ -128,16 +197,37 @@ test "each order sorts both ways and ties keep index order" {
     ix.set_facts(two, hunter.index.Facts { size: 30, modified: 100 })
     ix.set_facts(three, hunter.index.Facts { size: 10, modified: 200 })
     let hits: Vec<u32> = [one, two, three]
-    sort(ix, mut hits, .Name, false)
+    let types = Map<str, str>.new()
+    sort(ix, mut hits, .Name, false, types)
     assert hits == [two, one, three]
-    assert arrange(all(ix, .Name, false), [one, three]) == [one, three]
-    assert arrange(all(ix, .Name, true), [one, two, three]) == [three, one, two]
-    sort(ix, mut hits, .Folder, false)
+    assert arrange(all(ix, .Name, false, types), [one, three]) == [one, three]
+    assert arrange(all(ix, .Name, true, types), [one, two, three]) == [three, one, two]
+    sort(ix, mut hits, .Folder, false, types)
     assert hits == [two, three, one]
-    sort(ix, mut hits, .Size, true)
+    sort(ix, mut hits, .Size, true, types)
     assert hits == [two, one, three]
-    sort(ix, mut hits, .Modified, false)
+    sort(ix, mut hits, .Modified, false, types)
     assert hits == [two, three, one]
+    ix.runs.insert(one, hunter.index.Run { count: 2, last: 5 })
+    sort(ix, mut hits, .Runs, true, types)
+    assert hits == [one, two, three]
+}
+
+test "types sort by name, whatever the extension" {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:", hunter.index.NO_PARENT, true)
+    let zip = ix.add("a.zip", root, false)
+    let jpg = ix.add("b.JPG", root, false)
+    let none = ix.add("c", root, false)
+    let jpeg = ix.add("d.jpeg", root, false)
+    let types = Map<str, str>.new()
+    for (key, name) in [("zip", "Archive"), ("jpg", "Picture"), ("jpeg", "Picture"), ("", "File"), ("\\", "Folder")] { types.insert(key.clone(), name.clone()) }
+    let hits: Vec<u32> = [root, zip, jpg, none, jpeg]
+    sort(ix, mut hits, .Type, false, types)
+    assert hits == [zip, none, root, jpg, jpeg]
+    sort(ix, mut hits, .Extension, false, types)
+    assert hits == [root, none, jpeg, jpg, zip]
+    assert type_keys(ix).len() == 5
 }
 
 test "sizes and times read naturally" {

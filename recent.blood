@@ -1,0 +1,171 @@
+/// What was opened from Hunter, how often and when, kept in a small text file on this computer;
+/// and what changed on disk while Hunter ran, kept only in memory. Both by path, because every new scan gives files new numbers.
+namespace hunter.recent
+
+const MOST_RUNS: u64 = 5000
+const MOST_CHANGES: u64 = 50000
+
+struct Opened { path: str, run: hunter.index.Run }
+
+pub struct Recent {
+    /// Empty when there is nowhere to keep them; they then last until Hunter closes.
+    path: str = ""
+    runs: Vec<Opened> = []
+    changes: Vec<(str, i64)> = []
+    /// Place in `changes` by lowercase path.
+    places: Map<str, u64> = Map<str, u64>.new()
+}
+
+pub fn path() -> str needs { std.sys.Env } {
+    let .Some(base) = std.sys.Env.var("LOCALAPPDATA") else { return "" }
+    "$base\\bloodtools\\Hunter\\runs.txt"
+}
+
+pub fn load(path: str) -> Recent needs { std.sys.Fs } {
+    let r = Recent { path: path.clone() }
+    r.reload()
+    r
+}
+
+/// Another Hunter window may have written the file since.
+fn Recent.reload(mut r: Recent) needs { std.sys.Fs } {
+    if r.path.is_empty() { return }
+    let text: Option<str> = try std.sys.Fs.read_text(r.path)
+    if text is .Some(t) { r.runs = parse(t) }
+}
+
+/// One "count time path" per line, the latest first.
+fn parse(text: str) -> Vec<Opened> {
+    let out = Vec<Opened>.new()
+    for line in text.split("\n") {
+        let one = std.text.find(line, " ") ?? continue
+        let rest = line[one + 1..line.len()]
+        let two = std.text.find(rest, " ") ?? continue
+        let count = std.num.parse_i64(line[0..one]) ?? continue
+        let last = std.num.parse_i64(rest[0..two]) ?? continue
+        let path = rest[two + 1..rest.len()].trim()
+        if count > 0 && !path.is_empty() { out.push(Opened { path: path.clone(), run: hunter.index.Run { count: count.to_u64(), last } }) }
+    }
+    out
+}
+
+fn print(runs: Vec<Opened>) -> str {
+    let out = ""
+    for one in runs { out.push("${one.run.count} ${one.run.last} ${one.path}\n") }
+    out
+}
+
+/// Note that something was opened. False when it couldn't be written down.
+pub fn Recent.opened(mut r: Recent, mut ix: hunter.index.Index, path: str, now: i64) -> bool needs { std.sys.Fs } {
+    r.reload()
+    let low = hunter.fold.text(path)
+    let run = hunter.index.Run { count: 1, last: now }
+    for one in r.runs { if hunter.fold.text(one.path) == low { run.count = one.run.count + 1 } }
+    r.runs.retain({ one => hunter.fold.text(one.path) != low })
+    let runs: Vec<Opened> = [Opened { path: path.clone(), run }]
+    for one in r.runs { if runs.len() < MOST_RUNS { runs.push(one.clone()) } }
+    r.runs = runs
+    for (_, id) in find(ix, [low]) { ix.runs.insert(id, run) }
+    r.store()
+}
+
+pub fn Recent.forget_runs(mut r: Recent, mut ix: hunter.index.Index) -> bool needs { std.sys.Fs } {
+    r.runs = []
+    ix.runs = Map<u32, hunter.index.Run>.new()
+    r.store()
+}
+
+fn Recent.store(r: Recent) -> bool needs { std.sys.Fs } {
+    let d: [u8] = r.path
+    let cut = d.len
+    while cut > 0 && d[cut - 1] != 92 { cut = cut - 1 }
+    if cut <= 1 { return false }
+    let _ = try std.sys.Fs.make_dir_all(r.path[0..cut - 1].clone())
+    let text = print(r.runs)
+    let bytes: [u8] = text
+    (try std.sys.Fs.write_atomic(r.path, bytes)) is .Ok(_)
+}
+
+/// Note that something changed on disk.
+pub fn Recent.changed(mut r: Recent, path: str, when: i64) {
+    let low = hunter.fold.text(path)
+    if r.places.lookup(low) is .Some(at) {
+        r.changes[at] = (low, when)
+        return
+    }
+    if r.changes.len() >= MOST_CHANGES {
+        // Too many to follow: the older half goes.
+        r.changes.sort_by({ a, b => hunter.order.by_i64(b.1, a.1) })
+        r.changes.truncate(MOST_CHANGES / 2)
+        r.places = Map<str, u64>.new()
+        for i in 0..r.changes.len() { r.places.insert(r.changes[i].0.clone(), i) }
+    }
+    r.places.insert(low.clone(), r.changes.len())
+    r.changes.push((low, when))
+}
+
+/// Look everything up again in a new index.
+pub fn Recent.apply(r: Recent, mut ix: hunter.index.Index) {
+    let paths = Vec<str>.with_capacity(r.runs.len() + r.changes.len())
+    for one in r.runs { paths.push(hunter.fold.text(one.path)) }
+    for one in r.changes { paths.push(one.0.clone()) }
+    for (place, id) in find(ix, paths) {
+        if place < r.runs.len() { ix.runs.insert(id, r.runs[place].run) } else { ix.changed.insert(id, r.changes[place - r.runs.len()].1) }
+    }
+}
+
+const SLOTS: u64 = 65536
+
+/// Find entries by lowercase path in one pass. Gives the place of the path in the list, and the entry.
+pub fn find(ix: hunter.index.Index, paths: Vec<str>) -> Vec<(u64, u32)> {
+    let out = Vec<(u64, u32)>.new()
+    if paths.is_empty() { return out }
+    // Names are cheap to rule out by their hash; only those left are worth building a path for.
+    let likely = Vec<bool>.with_capacity(SLOTS)
+    for _ in 0..SLOTS { likely.push(false) }
+    let places = Map<str, Vec<u64>>.new()
+    for i in 0..paths.len() {
+        likely[std.hash.fnv1a(name_of(paths[i])) % SLOTS] = true
+        let same = places.lookup(paths[i]) ?? []
+        same.push(i)
+        places.insert(paths[i].clone(), same)
+    }
+    for i in 0..ix.len() {
+        let id = i.to_u32()
+        if !ix.live[i] || !likely[std.hash.fnv1a(ix.folded_name(id)) % SLOTS] { continue }
+        if places.lookup(hunter.fold.text(ix.path(id))) is .Some(same) { for place in same { out.push((place, id)) } }
+    }
+    out
+}
+
+/// What the index calls an entry with this path: its last part, or all of a drive's.
+fn name_of(path: str) -> [u8] {
+    let d: [u8] = path
+    let at = d.len
+    if d.len > 0 && d[d.len - 1] == 92 { return d }
+    while at > 0 && d[at - 1] != 92 { at = at - 1 }
+    d[at..d.len]
+}
+
+test "runs survive being written and read, and find their files in a new index" {
+    let runs: Vec<Opened> = [Opened { path: "C:\\a b.txt", run: hunter.index.Run { count: 3, last: 99 } }]
+    let again = parse("junk\n${print(runs)}x 1 C:\\y\n0 5 C:\\z\n")
+    assert again.len() == 1 && again[0].path == "C:\\a b.txt" && again[0].run.count == 3 && again[0].run.last == 99
+
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:\\", hunter.index.NO_PARENT, true)
+    let sub = ix.add("sub", root, true)
+    let wrong = ix.add("A B.txt", sub, false)
+    let right = ix.add("A B.txt", root, false)
+    let r = Recent { runs }
+    r.changed("c:\\SUB", 5)
+    r.changed("c:\\sub", 7)
+    r.apply(mut ix)
+    assert ix.runs.lookup(right) is .Some(_) && ix.runs.lookup(wrong) is .None && ix.changed.lookup(sub) == .Some(7) && r.changes.len() == 1
+    provide { std.sys.MemFs } {
+        assert !r.opened(mut ix, "C:\\A b.TXT", 100) && r.runs.len() == 1
+        assert ix.runs.lookup(right) == .Some(hunter.index.Run { count: 4, last: 100 })
+        let _ = r.opened(mut ix, "C:\\sub", 200)
+        assert r.runs[0].path == "C:\\sub" && ix.runs.lookup(sub) is .Some(_)
+    }
+}

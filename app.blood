@@ -61,6 +61,24 @@ fn Clock.follow(mut c: Clock, mut s: hunter.window.State, mut r: ui.app.Runner<u
     changed
 }
 
+/// Get names of types and pictures for what the window shows. True when there is something new to draw.
+fn show_files(mut s: hunter.window.State, mut r: ui.app.Runner<u8, hunter.window.Msg>) -> bool needs { ui.WindowHost, hunter.inside.Reader, hunter.shell.Desktop, hunter.thumbs.Maker } {
+    let prefs = s.prefs.now
+    if !prefs.pictures && !prefs.preview && !prefs.columns.contains(hunter.columns.TYPE) { return false }
+    let .Some(window) = hunter.shell.own_window(TITLE) else { return false }
+    let size = ui.PixelSize { w: 0, h: 0 }
+    let new = false
+    let _ = r.with_window(WINDOW, { mut sh =>
+        size = sh.pixel_size()
+        new = s.thumbs.collect(mut sh)
+    })
+    s.scale = std.num.max(hunter.thumbs.Maker.dpi_of(window), 96).to_f32() / 96.0
+    let fit = hunter.draw.fit_of(s, size.w.to_f32() / s.scale, size.h.to_f32() / s.scale)
+    s.across = fit.across
+    s.first = hunter.draw.top_of(s, fit)
+    hunter.window.prepare(mut s, window, fit) || new
+}
+
 /// Put text on the clipboard. Returns what to tell the user.
 fn copy(mut r: ui.app.Runner<u8, hunter.window.Msg>, from: u8, text: str) -> str needs { ui.WindowHost } {
     let copied = false
@@ -71,8 +89,12 @@ fn copy(mut r: ui.app.Runner<u8, hunter.window.Msg>, from: u8, text: str) -> str
 /// Everything that is up to the user, in either window.
 fn on(mut s: hunter.window.State, move msg: hunter.window.Msg, mut cmds: ui.Cmds<hunter.window.Msg>, exe: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives, hunter.shell.Shell32, hunter.startup.Registry } {
     let query = ui.key("page").child("top").child("query")
-    // Clicking must not stop the user from typing on.
-    if msg is .Ready | .Pick { .. } | .Kind { .. } | .Shelf | .Save | .Recall { .. } | .Forget { cmds.focus(query) }
+    let rows = ui.key("page").child("middle").child("list").child("rows")
+    // Choosing results gives the list the keyboard; whatever is typed there goes on in the search box.
+    let in_list = msg is .Pick { .. } | .Move { .. } | .End { .. } | .All | .LetGo { .. } | .Drag | .Files { .. }
+    if msg is .Ready | .Kind { .. } | .Shelf | .Save | .Recall { .. } | .Forget | .TypeOn { .. } | .RubOut { cmds.focus(query) }
+    let quiet = msg is .Over { .. } | .Pictured
+    let sheet = s.sheet
     match move msg {
         .Panel { act } => hunter.panel.update(mut s, move act, mut cmds),
         .Page { act } => {
@@ -82,17 +104,26 @@ fn on(mut s: hunter.window.State, move msg: hunter.window.Msg, mut cmds: ui.Cmds
         other => {
             let editing = !s.renaming.is_empty()
             hunter.window.update(mut s, move other)
+            if quiet { return }
             if !editing && !s.renaming.is_empty() {
-                cmds.focus(ui.key("page").child("rows").child("r${s.selected - s.first}").child("name").child("rename"))
-            } else if editing && s.renaming.is_empty() {
-                cmds.focus(query)
+                let place = s.selected - s.first
+                let line = if s.prefs.now.pictures { rows.child("line${place / s.across * s.across}") } else { rows }
+                cmds.focus(line.child("r$place").child("name").child("rename"))
+            } else if s.sheet != sheet {
+                cmds.focus(match s.sheet {
+                    .None => rows,
+                    .Names => ui.key("page").child("pattern").child("text"),
+                    .Form => ui.key("page").child("form").child("boxes").child("b0").child("text"),
+                })
+            } else if (editing && s.renaming.is_empty()) || (in_list && !s.shelf) {
+                cmds.focus(rows)
             }
         },
     }
 }
 
 /// Run until the user quits. `claim` makes this the one Hunter that others ask; 0 for a window on its own.
-pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } {
+pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     s.sources.watch(mut w)
@@ -118,16 +149,16 @@ pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.
             if s.quick.on {
                 sh.window_with(PANEL, hunter.panel.TITLE, ui.app.WindowSpec {
                     kind: .FloatingPanel { size: ui.app.Size.new(hunter.panel.WIDTH, hunter.panel.height(s.panel.best.len())), origin: .Some(origin), focus: .Activating, close: .Hide, visible: s.panel.visible }
-                    theme: hunter.window.chrome(s.theme)
+                    theme: hunter.draw.chrome(s.theme)
                 })
                 sh.on_change({ info => hunter.window.Msg.Panel { act: hunter.panel.Msg.Focus { on: info.focused } } })
             }
             if s.shown {
-                sh.window_with(WINDOW, TITLE, ui.app.WindowSpec { theme: hunter.window.chrome(s.theme), ..ui.app.WindowSpec.standard(1080.0, 660.0) })
+                sh.window_with(WINDOW, TITLE, ui.app.WindowSpec { theme: hunter.draw.chrome(s.theme), ..ui.app.WindowSpec.standard(1080.0, 660.0) })
                 sh.on_close(hunter.window.Msg.Close)
             }
         },
-        { id, s, mut v => if id == PANEL { hunter.panel.draw(s, mut v) } else { hunter.window.draw(s, mut v) } },
+        { id, s, mut v => if id == PANEL { hunter.panel.draw(s, mut v) } else { hunter.draw.draw(s, mut v) } },
         { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, exe) }
     ) {
         // A window that can't be opened would leave nothing to click on.
@@ -144,7 +175,10 @@ pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.
             // Checked at least once a second, because this loop never sleeps longer.
             if hunter.quick.asked_to_stop(claim) || hunter.quick.asked_to_stop(clock.event) { return 0 }
         }
-        if !open.1 { settled = false } else if !settled {
+        if !open.1 {
+            if settled { s.thumbs.clear() }
+            settled = false
+        } else if !settled {
             settled = true
             hunter.shell.set_icon(TITLE)
             hunter.menu.attach(TITLE)
@@ -180,7 +214,11 @@ pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.
         }
         if !s.panel.remember.is_empty() {
             let text = std.mem.replace(mut s.panel.remember, "")
-            if s.prefs.now.remember { s.searches.remember(text) }
+            let opened = std.mem.replace(mut s.panel.opened, "")
+            if s.prefs.now.remember {
+                s.searches.remember(text)
+                if !opened.is_empty() { let _ = s.recent.opened(mut s.ix, opened, std.sys.Clock.wall().ns) }
+            }
         }
         if !s.panel.copy.is_empty() {
             let path = std.mem.replace(mut s.panel.copy, "")
@@ -200,7 +238,7 @@ pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.
         }
         // Before the first scan there is nothing to update; the changes are kept and replayed onto it.
         // Applying changes never moves an entry, so whatever is on screen stays valid until it is searched again.
-        if s.live.pump(mut w, mut s.ix, mut s.sources, !s.ix.is_waiting()) {
+        if s.live.pump(mut w, mut s.ix, mut s.sources, mut s.recent, !s.ix.is_waiting()) {
             s.stale = true
             s.panel.stale = true
         }
@@ -212,8 +250,7 @@ pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.
         }
         if s.shown && s.stale && if s.job.active() { s.job.is_new() } else { now - s.applied_ns > if s.by == .Found { CHANGES_NS } else { SORTED_NS } } {
             s.applied_ns = now
-            let kept = hunter.window.selected_path(s)
-            hunter.window.show_again(mut s, kept)
+            hunter.window.catch_up(mut s)
             r.invalidate_all()
         }
         if s.panel.job.running() {
@@ -232,6 +269,7 @@ pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.
             r.invalidate_all()
             r.wake_now()
         }
+        if s.shown && open.1 && show_files(mut s, mut r) { r.invalidate_all() }
         if s.panel.visible && !raised { let _ = hunter.shell.raise(hunter.panel.TITLE) }
         raised = s.panel.visible
     }

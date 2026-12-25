@@ -1,0 +1,161 @@
+/// Pictures of files, as Explorer draws them, for the picture view and the preview. Other threads make them; see native/thumbs.c.
+namespace hunter.thumbs
+
+/// A finished picture reaches the window as a hotkey. The same number as in native/thumbs.c.
+pub const READY: u32 = 20
+/// Pictures kept in memory. The largest are about 700 KB.
+const MOST: u64 = 240
+const HEAD: u64 = 16384
+const MOST_LINES: u64 = 60
+const LINE: u64 = 160
+
+/// The same layout as in native/thumbs.c.
+@repr(C)
+pub struct Made { ticket: u64, width: u32, height: u32, has_more: u32, unused: u32 }
+
+@repr(C)
+pub struct More { details: hunter.inside.Details, length: u32, head: [u8; 16384] }
+
+pub extern service Maker {
+    fn want(window: u64, ticket: u64, path: hunter.shell.WideText, size: u32, more: u32) = "hunter_thumb_want";
+    fn forget() = "hunter_thumb_forget";
+    fn next(mut out: Made) -> u32 = "hunter_thumb_next";
+    fn take(ticket: u64, mut pixels: [u8], mut more: More) = "hunter_thumb_take";
+    fn dpi_of(window: u64) -> u32 = "GetDpiForWindow";
+}
+
+/// What is known about how a file looks. No picture when Windows couldn't make one.
+pub struct Look {
+    image: ui.ImageId
+    width: f32
+    height: f32
+    /// For the preview: the start of a text file, and whatever tags and measures it has.
+    lines: Vec<str> = []
+    facts: Vec<(str, str)> = []
+}
+
+/// Something to draw: the file, which version of it, and how large in pixels.
+pub struct Wish { path: str, version: i64, size: u32, more: bool }
+
+pub fn Wish.key(w: Wish) -> str { "${w.size} ${w.more} ${w.version} ${w.path}" }
+
+pub struct Thumbs {
+    looks: Map<str, Look> = Map<str, Look>.new()
+    /// Keys of `looks`, the oldest first.
+    kept: Vec<str> = []
+    /// Who a finished picture is for, by its ticket.
+    asked: Map<u64, str> = Map<u64, str>.new()
+    /// Keys asked for last.
+    waiting: Vec<str> = []
+    next: u64 = 1
+}
+
+/// Ask for whatever isn't there yet. The rest of an earlier request is dropped: the user has moved on.
+pub fn Thumbs.want(mut t: Thumbs, window: u64, wishes: Vec<Wish>) needs { Maker } {
+    let missing = false
+    for w in wishes {
+        let key = w.key()
+        if t.looks.lookup(key) is .None && !t.waiting.contains(key) { missing = true }
+    }
+    if !missing { return }
+    Maker.forget()
+    t.waiting = []
+    for w in wishes {
+        let key = w.key()
+        if t.looks.lookup(key) is .Some(_) || t.waiting.contains(key) { continue }
+        t.waiting.push(key.clone())
+        let .Some(path) = hunter.shell.wide(w.path) else { continue }
+        t.asked.insert(t.next, key)
+        Maker.want(window, t.next, path, w.size, if w.more { 1 } else { 0 })
+        t.next = t.next + 1
+    }
+}
+
+/// Hand finished pictures to the window's renderer. True when there were any.
+pub fn Thumbs.collect(mut t: Thumbs, mut sh: ui.Window) -> bool needs { Maker, ui.WindowHost } {
+    let any = false
+    let made = Made { ticket: 0, width: 0, height: 0, has_more: 0, unused: 0 }
+    while Maker.next(mut made) != 0 {
+        let pixels = Vec.zeroed_u8(made.width.to_u64() * made.height.to_u64() * 4)
+        let more = blank()
+        Maker.take(made.ticket, mut pixels.view_of_mut(), mut more)
+        let .Some(key) = t.asked.lookup(made.ticket) else { continue }
+        let _ = t.asked.remove(made.ticket)
+        if t.looks.lookup(key) is .Some(_) { continue }
+        let look = Look { image: ui.ImageId.none(), width: made.width.to_f32(), height: made.height.to_f32() }
+        if !pixels.is_empty() { look.image = sh.upload_image(pixels.view_of(), made.width.to_u64(), made.height.to_u64()) }
+        if made.has_more != 0 {
+            look.lines = lines_of(more.head[0..std.num.min(more.length.to_u64(), HEAD)])
+            look.facts = facts_of(more.details)
+        }
+        t.looks.insert(key.clone(), look)
+        t.kept.push(key)
+        any = true
+    }
+    while t.kept.len() > MOST {
+        let old = try t.kept.remove(0)
+        if old is .Ok(key) {
+            if t.looks.lookup(key) is .Some(look) { sh.release_image(look.image) }
+            let _ = t.looks.remove(key)
+        }
+    }
+    any
+}
+
+/// The window is closing, and its renderer takes the pictures with it.
+pub fn Thumbs.clear(mut t: Thumbs) needs { Maker } {
+    Maker.forget()
+    t = Thumbs { next: t.next }
+}
+
+fn blank() -> More {
+    More { details: hunter.inside.no_details(), length: 0, head: [0; 16384] }
+}
+
+/// The first lines of a text file. Nothing for anything else.
+fn lines_of(head: [u8]) -> Vec<str> {
+    let out = Vec<str>.new()
+    if head.is_empty() { return out }
+    let coding = hunter.inside.coding_of(head)
+    let text = if coding == .Bytes {
+        if std.bytes.find(head, 0, head.len, "\0") < head.len { return out }
+        std.text.from_utf8_lossy(head)
+    } else { hunter.inside.from_utf16(head, coding == .Big) }
+    let odd: u64 = 0
+    for c in text.chars() { if c == 0xfffd || (c < 32 && c != 9 && c != 10 && c != 13) { odd = odd + 1 } }
+    // Bytes that aren't text turn into many characters nobody types.
+    if odd * 20 > text.len() { return out }
+    for line in text.split("\n") {
+        if out.len() == MOST_LINES { break }
+        let clean = line.replace("\r", "").replace("\t", "    ").replace("\u{feff}", "")
+        out.push(if clean.len() > LINE { "${hunter.places.start_of(clean, LINE)}..." } else { clean })
+    }
+    while !out.is_empty() && out[out.len() - 1].trim().is_empty() { let _ = try out.pop() }
+    out
+}
+
+fn facts_of(d: hunter.inside.Details) -> Vec<(str, str)> {
+    let out = Vec<(str, str)>.new()
+    if d.width != 0 && d.height != 0 { out.push(("Dimensions", "${d.width} x ${d.height}")) }
+    let names = ["Artist", "Album", "Title", "Genre", "Comment"]
+    for at in 0..names.len() {
+        let text = hunter.inside.text_in(match at { 0 => d.artist, 1 => d.album, 2 => d.title, 3 => d.genre, _ => d.comment })
+        if !text.is_empty() { out.push((names[at].clone(), text)) }
+    }
+    if d.track != 0 { out.push(("Track", "${d.track}")) }
+    out
+}
+
+test "only text shows lines, whatever its encoding" {
+    assert lines_of("one\r\n\ttwo\n\n") == ["one", "    two"]
+    assert lines_of("\u{e9}t\u{e9}") == ["\u{e9}t\u{e9}"]
+    let zeros: [u8; 4] = [80, 75, 0, 1]
+    assert lines_of(zeros).is_empty() && lines_of("").is_empty()
+    let wide: [u8; 6] = [0xff, 0xfe, 72, 0, 105, 0]
+    assert lines_of(wide) == ["Hi"]
+    let noise: [u8; 6] = [0x89, 0x50, 0xfd, 0xfe, 0x02, 0x03]
+    assert lines_of(noise).is_empty()
+    let long = ""
+    for _ in 0..100u64 { long.push("\u{e9}\u{e9}") }
+    assert lines_of(long)[0].ends_with("...")
+}
