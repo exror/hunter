@@ -180,10 +180,12 @@ struct Launch {
     /// Stay by the clock.
     stay: bool = false
     console: bool = true
+    /// What to show first.
+    start: hunter.options.Start = hunter.options.Start {}
 }
 
 /// Open Hunter's windows. Exit codes: 0 done, 2 bad folder or theme, 4 couldn't watch for changes.
-fn show(how: Launch) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.journal.Volumes, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } {
+fn show(how: Launch) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, hunter.serve.Net, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.journal.Volumes, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } {
     let .Some(prefs) = settings_for(how.folder) else {
         complain(BAD_ROOT)
         return 2
@@ -201,7 +203,8 @@ fn show(how: Launch) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.s
     let greet = false
     let claim: u64 = 0
     if !quick.apart {
-        match hunter.quick.claim(exe, how.by_user) {
+        // A copy that is running already gets the search handed over.
+        match hunter.quick.claim(exe, how.by_user, if how.start.is_plain() { "" } else { how.start.pack() }) {
             .Won { event } => { claim = event },
             .Shown => return 0,
             .Refused => {
@@ -228,13 +231,76 @@ fn show(how: Launch) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.s
     let ix = sources.open()
     let s = hunter.window.State { ix, sources, usual: hunter.places.of_user(), prefs, theme, fixed_theme: !how.theme.is_empty(), query: how.query.clone(), searches: hunter.searches.load(hunter.searches.path()), recent: hunter.recent.load(hunter.recent.path()), shown: how.window, quick, greet, notice }
     s.page.base = theme
+    s.serves = claim != 0 || !how.start.instance.is_empty()
+    s.instance = how.start.instance.clone()
+    s.begin = how.start.clone()
     s.here = hunter.query.Habits { now: hunter.shell.calendar(), folders: hunter.shell.known_folders() }
     let _ = s.follow_settings()
     s.recent.apply(mut s.ix)
     hunter.app.run(move s, exe, claim)
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// Carry out options such as `-s`. Exit codes: 0 done, 1 it didn't work, 2 options that make no sense.
+fn follow_options(start: hunter.options.Start) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, hunter.serve.Net, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.journal.Volumes, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } {
+    if !start.why.is_empty() {
+        complain("hunter: ${start.why}. hunter -help lists them all\n")
+        return 2
+    }
+    let exe = std.sys.Process.self_path() ?? ""
+    match start.deed {
+        .Help => {
+            let _ = try std.sys.Stdio.write_out("$USAGE$OPTIONS")
+            0
+        },
+        .Quit => {
+            hunter.quick.stop_running()
+            0
+        },
+        .Rescan => {
+            if hunter.tray.ask_to_open(exe, start.pack()) == .Same { return 0 }
+            complain("hunter: Hunter isn't running, so there was nothing to tell\n")
+            1
+        },
+        .List => {
+            let .Some(root) = clean_root(start.path) else {
+                complain(BAD_ROOT)
+                return 2
+            }
+            if !hunter.efu.is_list(start.file) {
+                complain("hunter: a file list's name ends in .efu\n")
+                return 2
+            }
+            export_matches(start.file, root, "", habits_here())
+        },
+        .Install { what, on } => {
+            if what == 0 { return set_startup(if on { "on" } else { "off" }) }
+            if hunter.startup.set_up(what, on, exe) { return 0 }
+            complain("hunter: Windows didn't let Hunter change that\n")
+            1
+        },
+        .Background => show(Launch { stay: true, console: false, start: start.clone() }),
+        .Apart => show(Launch { folder: start.path.clone(), window: true, console: false, start: start.clone() }),
+        .Open => show(Launch { window: true, by_user: true, console: false, start: start.clone() }),
+    }
+}
+
+const OPTIONS: str = "\noptions, named as in Everything:\n  -s TEXT                      search for this; the running copy shows it\n  -path, -parent FOLDER        search below a folder, or only right in it\n  -filename, -name-part NAME   search for a whole name, or for it without its extension\n  -filter NAME                 audio, compressed, document, executable, folder, picture, video or a word of your own\n  -case -wholeword -matchpath -regex -diacritics   how the search is read; -nocase and so on turn it off\n  -sort NAME -sort-ascending -sort-descending      name, path, size, extension, type, date-modified, ...\n  -select PATH                 select this result\n  -thumbnails, -details        show pictures or a list\n  -newwindow                   open a window of its own\n  -folders FOLDERS, -filelist FILE                 the same, for other folders or a file list\n  -instance NAME               the same, also answering other programs under this name\n  -startup                     stay by the clock\n  -rescan-all, -quit           scan everything again, or end\n  -create-file-list FILE FOLDER                    write a file list\n  -install-folder-context-menu -install-efu-association -install-url-protocol\n  -install-run-on-system-startup                   each also with -uninstall\n"
+
+/// Open a window, or carry out options.
+fn begin(command: str, by_user: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, hunter.serve.Net, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.journal.Volumes, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } {
+    if hunter.options.is_option(command) {
+        let args = Vec<str>.new()
+        while std.sys.Env.arg(args.len()) is .Some(arg) { args.push(arg.clone()) }
+        return follow_options(hunter.options.read(args))
+    }
+    if command == "--window" {
+        return show(Launch { folder: std.sys.Env.arg(1) ?? "", query: std.sys.Env.arg(2) ?? "", theme: std.sys.Env.arg(3) ?? "", window: true, by_user, console: by_user })
+    }
+    // Started by Windows at sign-in: nobody needs the console window.
+    show(Launch { folder: std.sys.Env.arg(1) ?? "", theme: std.sys.Env.arg(2) ?? "", stay: true, console: command != "--sign-in" })
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     // Double-clicked: open the window, and let go of the console Windows made for it.
     let by_user = std.sys.Env.arg(0) is .None
     if by_user { let _ = provide { hunter.startup.Console } { hunter.startup.Console.detach() } }
@@ -279,14 +345,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Proc
         let drive = std.sys.Env.arg(1) ?? "C"
         return provide { hunter.volume.Win32 } { hunter.volume.report(drive) }
     }
-    if command == "--window" || command == "--background" || command == "--sign-in" {
-        let how = if command == "--window" {
-            Launch { folder: std.sys.Env.arg(1) ?? "", query: std.sys.Env.arg(2) ?? "", theme: std.sys.Env.arg(3) ?? "", window: true, by_user, console: by_user }
-        } else {
-            // Started by Windows at sign-in: nobody needs the console window.
-            Launch { folder: std.sys.Env.arg(1) ?? "", theme: std.sys.Env.arg(2) ?? "", stay: true, console: command != "--sign-in" }
-        }
-        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.journal.Volumes, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } { show(how) }
+    if hunter.options.is_option(command) || command == "--window" || command == "--background" || command == "--sign-in" {
+        return provide { ui.WindowHost, std.tasks.PoolTasks, hunter.serve.Net, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.journal.Volumes, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.startup.Console, hunter.tray.Tray, hunter.shell.Drawing, hunter.shell.Country, std.os.Libc } { begin(command, by_user) }
     }
     if command == "--update-index" {
         let root = std.sys.Env.arg(1) ?? ""

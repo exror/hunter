@@ -84,6 +84,22 @@ pub enum Act {
     /// Turn quick search on or off.
     Quick
     SignIn
+    /// Answer browsers or FTP programs, and on which ports.
+    ShareWeb
+    ShareFtp
+    WebPort { text: str }
+    FtpPort { text: str }
+    KeepPorts
+    /// Let other computers connect, with this name and password.
+    ShareNetwork
+    ShareUser { text: str }
+    SharePassword { text: str }
+    KeepPassword
+    ShareFiles
+    /// Answer programs made for Everything.
+    Programs
+    /// Add Hunter to the menu of folders, or let it open file lists.
+    SetUp { what: u64 }
 }
 
 pub struct Page {
@@ -104,6 +120,12 @@ pub struct Page {
     name_label: str = ""
     word_name: str = ""
     word_search: str = ""
+    web_port: str = ""
+    ftp_port: str = ""
+    share_user: str = ""
+    share_password: str = ""
+    menu: bool = false
+    lists: bool = false
     starts: bool = false
     /// The Browse button was pressed; the main loop shows the dialog.
     browse: Box = Box.None
@@ -157,7 +179,7 @@ fn leave_out(mut s: hunter.window.State, text: str) -> Change needs { std.sys.Fs
 }
 
 /// Carry out a choice on the page.
-pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> Change needs { std.sys.Fs, hunter.startup.Registry } {
+pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> Change needs { std.sys.Fs, std.sys.Random, hunter.startup.Registry } {
     s.notice = ""
     match move what {
         Act.Toggle => {
@@ -167,6 +189,12 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> Change needs
                 s.page.starts = hunter.startup.is_on()
                 s.page.files = std.text.join(s.prefs.now.left_files, "; ")
                 s.page.only = std.text.join(s.prefs.now.only_files, "; ")
+                s.page.web_port = "${s.prefs.now.web_port}"
+                s.page.ftp_port = "${s.prefs.now.ftp_port}"
+                s.page.share_user = s.prefs.now.share_user.clone()
+                s.page.share_password = ""
+                s.page.menu = hunter.startup.is_set_up(hunter.startup.FOLDER_MENU, exe)
+                s.page.lists = hunter.startup.is_set_up(hunter.startup.FILE_LISTS, exe)
                 // Edits that weren't saved are still there after a look at the results.
                 if s.theme == s.page.base { settle(mut s) }
             } else if s.theme != s.page.base {
@@ -399,6 +427,62 @@ pub fn act(mut s: hunter.window.State, move what: Act, exe: str) -> Change needs
                 s.notice = if hunter.startup.disable() { "Hunter now ends when you close this window" } else { "Quick search is off, but Windows may start it again when you sign in" }
             }
             s.page.starts = hunter.startup.is_on()
+        },
+        Act.ShareWeb => {
+            s.prefs.now.share_web = !s.prefs.now.share_web
+            keep(mut s)
+        },
+        Act.ShareFtp => {
+            s.prefs.now.share_ftp = !s.prefs.now.share_ftp
+            keep(mut s)
+        },
+        Act.WebPort { text } => { s.page.web_port = text },
+        Act.FtpPort { text } => { s.page.ftp_port = text },
+        Act.KeepPorts => {
+            let web = hunter.settings.port_of(s.page.web_port)
+            let ftp = hunter.settings.port_of(s.page.ftp_port)
+            if web is .None || ftp is .None || web == ftp {
+                s.notice = "Use two different numbers from 1 to 65535"
+                return .Nothing
+            }
+            s.prefs.now.web_port = web ?? 0
+            s.prefs.now.ftp_port = ftp ?? 0
+            keep(mut s)
+        },
+        Act.ShareNetwork => {
+            if !s.prefs.now.share_network && s.prefs.now.share_secret.is_empty() {
+                s.notice = "Set a name and password first. Without them, anyone on your network could read your files"
+                return .Nothing
+            }
+            s.prefs.now.share_network = !s.prefs.now.share_network
+            keep(mut s)
+        },
+        Act.ShareUser { text } => { s.page.share_user = text },
+        Act.SharePassword { text } => { s.page.share_password = text },
+        Act.KeepPassword => {
+            try { s.prefs.now.lock(s.page.share_user, s.page.share_password)? } catch {
+                hunter.settings.Refused { why } => {
+                    s.notice = why
+                    return .Nothing
+                },
+            }
+            s.page.share_password = ""
+            keep(mut s)
+            if s.notice.is_empty() { s.notice = "Browsers and FTP programs now need that name and password" }
+        },
+        Act.ShareFiles => {
+            s.prefs.now.share_files = !s.prefs.now.share_files
+            keep(mut s)
+        },
+        Act.Programs => {
+            s.prefs.now.programs = !s.prefs.now.programs
+            keep(mut s)
+        },
+        Act.SetUp { what } => {
+            let on = !hunter.startup.is_set_up(what, exe)
+            if !hunter.startup.set_up(what, on, exe) { s.notice = "Windows didn't let Hunter change that" }
+            s.page.menu = hunter.startup.is_set_up(hunter.startup.FOLDER_MENU, exe)
+            s.page.lists = hunter.startup.is_set_up(hunter.startup.FILE_LISTS, exe)
         },
         Act.SignIn => {
             let ok = if s.page.starts { hunter.startup.disable() } else { hunter.startup.enable(exe) }
@@ -729,6 +813,39 @@ fn draw_quick(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: L
     switch(mut v, look, "sign-in", "Start when I sign in", "", s.page.starts, Act.SignIn)
 }
 
+fn draw_sharing(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>, look: Look) {
+    let p = s.prefs.now
+    if !s.serves {
+        v.text("apart", "This window was opened on its own, so it answers nobody. Open Hunter normally to change this.", look.quiet)
+        return
+    }
+    let web = s.serving.web.news("Open http://localhost:${p.web_port} in a browser")
+    switch(mut v, look, "web", "Search from a browser", if web.is_empty() { "A small page for searching and opening files. Programs made for Everything's HTTP server work with it too" } else { web }, p.share_web, Act.ShareWeb)
+    let ftp = s.serving.ftp.news("Connect to ftp://localhost:${p.ftp_port}")
+    switch(mut v, look, "ftp", "Search from FTP programs", if ftp.is_empty() { "Read-only. Everything on another computer can connect to it as an ETP server" } else { ftp }, p.share_ftp, Act.ShareFtp)
+    if p.share_web || p.share_ftp {
+        v.row("ports", ui.Box { gap: GAP, align: .Center }) { mut v =>
+            v.text("web-label", "Browser port", look.plain)
+            v.field("web", "8080", s.page.web_port, ui.FieldSpec { w: .Fixed { pt: 80.0 }, style: look.box(s.page.web_port) }, { move text => say(Act.WebPort { text }) })
+            v.on_key(.Enter, ui.Mods {}, say(Act.KeepPorts))
+            v.text("ftp-label", "FTP port", look.plain)
+            v.field("ftp", "2121", s.page.ftp_port, ui.FieldSpec { w: .Fixed { pt: 80.0 }, style: look.box(s.page.ftp_port) }, { move text => say(Act.FtpPort { text }) })
+            v.on_key(.Enter, ui.Mods {}, say(Act.KeepPorts))
+            v.button_styled("keep", "Use these", look.button, say(Act.KeepPorts))
+        }
+        v.row("lock", ui.Box { gap: GAP, align: .Center }) { mut v =>
+            v.field("user", "Name", s.page.share_user, ui.FieldSpec { w: .Fixed { pt: 180.0 }, style: look.box(s.page.share_user) }, { move text => say(Act.ShareUser { text }) })
+            v.on_key(.Enter, ui.Mods {}, say(Act.KeepPassword))
+            v.field("password", if p.share_secret.is_empty() { "Password" } else { "New password" }, s.page.share_password, ui.FieldSpec { w: .Fixed { pt: 220.0 }, style: look.box(s.page.share_password) }, { move text => say(Act.SharePassword { text }) })
+            v.on_key(.Enter, ui.Mods {}, say(Act.KeepPassword))
+            v.button_styled("keep", "Set name and password", look.button, say(Act.KeepPassword))
+        }
+        switch(mut v, look, "network", "Let other computers connect", if p.share_network { "Nothing is encrypted, so only use this on a network you trust. Windows may ask whether to let Hunter through its firewall" } else { "They need the name and password, and can then see and read every file Hunter searches" }, p.share_network, Act.ShareNetwork)
+        switch(mut v, look, "files", "Allow downloading files", "Off lets others only see names, sizes and dates", p.share_files, Act.ShareFiles)
+    }
+    switch(mut v, look, "programs", "Answer programs made for Everything", if p.programs && !s.serving.programs { "Everything is running, so it goes on answering. Hunter takes over once it closes" } else { "Launchers and tools that use Everything find Hunter instead. Everything itself won't start while this is on" }, p.programs, Act.Programs)
+}
+
 pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
     let look = look_of(s.theme, mut v)
     v.row("top", ui.Box { gap: 14.0, align: .Center }) { mut v =>
@@ -767,6 +884,15 @@ pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
                 v.text("title", "Quick search", look.title)
                 draw_quick(s, mut v, look)
             }
+            v.col("windows", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("title", "In Windows", look.title)
+                switch(mut v, look, "menu", "Search with Hunter in the menu of folders", "On Windows 11 it's under Show more options", s.page.menu, Act.SetUp { what: hunter.startup.FOLDER_MENU })
+                switch(mut v, look, "lists", "Open file lists with Hunter", "Files that end in .efu, which Hunter and Everything can both write", s.page.lists, Act.SetUp { what: hunter.startup.FILE_LISTS })
+            }
+            v.col("sharing", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("title", "Other programs and computers", look.title)
+                draw_sharing(s, mut v, look)
+            }
             v.col("history", ui.Box { gap: 12.0 }) { mut v =>
                 v.text("title", "History", look.title)
                 switch(mut v, look, "remember", "Remember recent searches and how often you open files", "Only on this computer. Turning this off also clears both", s.prefs.now.remember, Act.Remember)
@@ -782,7 +908,7 @@ pub fn draw(s: hunter.window.State, mut v: ui.View<hunter.window.Msg>) {
 fn state() -> hunter.window.State { hunter.window.State { ix: hunter.index.Index.new(), prefs: hunter.settings.Store { folder: "/data", drives: ["C:\\", "D:\\"] } } }
 
 test "a preset can be edited, saved under a new name, and found again" {
-    provide { std.sys.MemFs, hunter.startup.Registry } {
+    provide { std.sys.MemFs, std.sys.Random.Live, hunter.startup.Registry } {
         let s = state()
         let _ = act(mut s, Act.Theme { name: "Dracula" }, "")
         let dracula = s.theme
@@ -811,7 +937,7 @@ test "a preset can be edited, saved under a new name, and found again" {
 }
 
 test "undo goes back to the theme as saved" {
-    provide { std.sys.MemFs, hunter.startup.Registry } {
+    provide { std.sys.MemFs, std.sys.Random.Live, hunter.startup.Registry } {
         let s = state()
         let _ = act(mut s, Act.Theme { name: "Nord" }, "")
         let nord = s.theme
@@ -823,7 +949,7 @@ test "undo goes back to the theme as saved" {
 }
 
 test "changing folders says so, and a refused one explains itself" {
-    provide { std.sys.MemFs, hunter.startup.Registry } {
+    provide { std.sys.MemFs, std.sys.Random.Live, hunter.startup.Registry } {
         let s = state()
         let _ = act(mut s, Act.Folder { text: "\\\\nas" }, "")
         assert act(mut s, Act.AddFolder, "") == .Nothing && s.notice.contains("share")

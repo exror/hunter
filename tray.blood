@@ -10,7 +10,8 @@ pub const QUIT: u32 = 4
 pub extern service Tray {
     fn start() = "hunter_host_start";
     fn target(window: u64) = "hunter_host_target";
-    fn ask(exe: hunter.shell.WideText) -> u32 = "hunter_host_ask";
+    fn ask(exe: hunter.shell.WideText, search: hunter.shell.WideText) -> u32 = "hunter_host_ask";
+    fn search(mut out: hunter.shell.WideText, room: u32) -> u32 = "hunter_host_search";
     fn show_icon(hotkey_works: u32, keys: hunter.shell.WideText) = "hunter_tray_show";
     fn hide() = "hunter_tray_hide";
 }
@@ -19,11 +20,21 @@ pub extern service Tray {
 @derive(Copy, Eq)
 pub enum Who { Nobody, Same, Other }
 
-/// Ask the running copy to show its window, if it is this same program.
-pub fn ask_to_open(exe: str) -> Who needs { Tray } {
+/// Ask the running copy to show its window, if it is this same program. `start` says what to show, from `options.pack`.
+pub fn ask_to_open(exe: str, start: str) -> Who needs { Tray } {
     let .Some(name) = hunter.shell.wide(exe) else { return .Nobody }
-    let answer = Tray.ask(name)
+    let .Some(what) = hunter.shell.wide(start) else { return .Nobody }
+    let answer = Tray.ask(name, what)
     if answer == 1 { .Same } else if answer == 2 { .Other } else { .Nobody }
+}
+
+/// What another copy was asked to show, once.
+pub fn asked_for() -> Option<str> needs { Tray } {
+    let .Some(out) = hunter.shell.wide("") else { return .None }
+    if Tray.search(mut out, out.units.len.to_u32()) == 0 { return .None }
+    let len: u64 = 0
+    while len < out.units.len && out.units[len] != 0 { len = len + 1 }
+    .Some(std.utf16.utf16_to_utf8_lossy(out.units[0..len]))
 }
 
 /// Send choices from the icon and requests from other copies to this window. 0 keeps them until there is one.

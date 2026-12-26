@@ -126,6 +126,14 @@ pub struct State {
     sources: hunter.store.Sources = hunter.store.Sources {}
     live: hunter.live.Tracker = hunter.live.Tracker {}
     recent: hunter.recent.Recent = hunter.recent.Recent {}
+    /// Goes up whenever the index changes, so searches from outside know when to look again.
+    changes: u64 = 1
+    serving: hunter.serve.Server = hunter.serve.Server {}
+    /// Whether this copy answers browsers and other programs, and under which name if it isn't the usual one.
+    serves: bool = false
+    instance: str = ""
+    /// What the command line asked to see first.
+    begin: hunter.options.Start = hunter.options.Start {}
     /// The index changed since the last search, and when such changes were last taken in.
     stale: bool = false
     applied_ns: u64 = 0
@@ -362,6 +370,7 @@ fn refolder(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.ta
         s.ix = s.sources.choose(roots, s.ix)
         s.recent.apply(mut s.ix)
     }
+    s.changes = s.changes + 1
     show_all_again(mut s, k)
 }
 
@@ -429,8 +438,16 @@ fn follow_names(mut s: State, ids: Vec<u32>, names: Vec<str>) needs { std.sys.Cl
     show_again(mut s, Kept { path: s.ix.path(now[0]), ids: now })
 }
 
+/// Select the result with this path, if it is there.
+pub fn choose(mut s: State, path: str) {
+    let ids = Vec<u32>.new()
+    if hunter.asked.find(s.ix, path) is .Some(id) { ids.push(id) }
+    for row in 0..s.hits.len() { if ids.contains(s.hits[row]) { go(mut s, row, false) } }
+    s.first = s.selected
+}
+
 /// Carry out something from the settings page.
-pub fn turn(mut s: State, move act: hunter.page.Act, exe: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives, hunter.startup.Registry } {
+pub fn turn(mut s: State, move act: hunter.page.Act, exe: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks, hunter.scan.Drives, hunter.startup.Registry } {
     let before = s.prefs.roots()
     let change = hunter.page.act(mut s, move act, exe)
     if change == .Nothing { return }
@@ -476,6 +493,7 @@ pub fn tick(mut s: State) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs
         .Some(ix) => { s.ix = ix },
         .None => {},
     }
+    s.changes = s.changes + 1
     s.recent.apply(mut s.ix)
     s.live.replay(s.sources.arrived, s.sources.oldest_scan())
     show_all_again(mut s, k)

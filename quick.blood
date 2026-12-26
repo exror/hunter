@@ -58,6 +58,9 @@ fn stop(event_name: str) needs { Events } {
     let _ = Events.close(event)
 }
 
+/// Ask whichever copy is running to end.
+pub fn stop_running() needs { Events } { stop(APP) }
+
 pub enum Claim {
     /// This is the one Hunter now, until the process ends.
     Won { event: u64 }
@@ -68,8 +71,8 @@ pub enum Claim {
 }
 
 /// Become the one running Hunter. When the user opened it, a copy of the same program shows its window instead,
-/// and any other copy, such as the version before this one, makes way.
-pub fn claim(exe: str, by_user: bool) -> Claim needs { Events, hunter.tray.Tray, std.tasks.Tasks } {
+/// and any other copy, such as the version before this one, makes way. `start` says what that window should show.
+pub fn claim(exe: str, by_user: bool, start: str) -> Claim needs { Events, hunter.tray.Tray, std.tasks.Tasks } {
     for round in 0..PATIENCE {
         let event = own(APP)
         if event != 0 {
@@ -78,7 +81,7 @@ pub fn claim(exe: str, by_user: bool) -> Claim needs { Events, hunter.tray.Tray,
             return .Won { event }
         }
         if by_user {
-            let who = hunter.tray.ask_to_open(exe)
+            let who = hunter.tray.ask_to_open(exe, start)
             if who == .Same { return .Shown }
             if who == .Other || round >= STARTING { stop(APP) }
         } else if round >= PATIENCE / 2 { return .Refused }

@@ -8,6 +8,8 @@ const TITLE: str = "Hunter"
 /// searching again; sorting the whole index takes longer still.
 const CHANGES_NS: u64 = 1000000000
 const SORTED_NS: u64 = 5000000000
+/// The same while another window is in front.
+const BEHIND_NS: u64 = 5000000000
 
 /// The shortcut for quick search and the icon by the clock, as they are right now.
 struct Clock {
@@ -86,8 +88,15 @@ fn copy(mut r: ui.app.Runner<u8, hunter.window.Msg>, from: u8, text: str) -> str
     if copied { "Path copied" } else { "Couldn't copy the path" }
 }
 
+/// Whether it is time to bring the window's results up to date. A minimized window waits until it is back.
+fn is_due(s: hunter.window.State, now: u64) -> bool needs { hunter.shell.Desktop } {
+    let since = now - s.applied_ns
+    if since <= CHANGES_NS || (s.by != .Found && since <= SORTED_NS) { return false }
+    match hunter.shell.sight_of(TITLE) { .InFront => true, .Behind => since > BEHIND_NS, .Minimized => false }
+}
+
 /// Everything that is up to the user, in either window.
-fn on(mut s: hunter.window.State, move msg: hunter.window.Msg, mut cmds: ui.Cmds<hunter.window.Msg>, exe: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Drives, hunter.shell.Shell32, hunter.startup.Registry } {
+fn on(mut s: hunter.window.State, move msg: hunter.window.Msg, mut cmds: ui.Cmds<hunter.window.Msg>, exe: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks, hunter.scan.Drives, hunter.shell.Shell32, hunter.startup.Registry } {
     let query = ui.key("page").child("top").child("query")
     let rows = ui.key("page").child("middle").child("list").child("rows")
     // Choosing results gives the list the keyboard; whatever is typed there goes on in the search box.
@@ -123,11 +132,13 @@ fn on(mut s: hunter.window.State, move msg: hunter.window.Msg, mut cmds: ui.Cmds
 }
 
 /// Run until the user quits. `claim` makes this the one Hunter that others ask; 0 for a window on its own.
-pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.journal.Volumes, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } {
+pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, hunter.serve.Net, hunter.scan.Drives, hunter.page.Picker, hunter.menu.Menus, ui.WindowHost, std.tasks.Tasks, hunter.shell.Shell32, hunter.shell.Desktop, hunter.scan.Files, hunter.journal.Volumes, hunter.inside.Reader, hunter.thumbs.Maker, hunter.quick.Events, hunter.startup.Registry, hunter.tray.Tray, std.os.Libc } {
     let w = watch.Watch.open(hunter.live.config()) ?? return 4
     defer watch.Watch.close(move w)
     s.sources.watch(mut w)
     if s.shown { hunter.window.refresh(mut s) }
+    let begin = std.mem.replace(mut s.begin, hunter.options.Start {})
+    hunter.options.follow(mut s, begin)
     let (screen_w, screen_h) = hunter.shell.screen()
     let origin = ui.app.Point.new((screen_w - hunter.panel.WIDTH) / 2.0, screen_h * 0.2)
     let clock = Clock {}
@@ -165,12 +176,12 @@ pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.
         if r.open_error_count() > 0 { return 2 }
         s.sources.watch(mut w)
         let open = (r.is_open(PANEL), r.is_open(WINDOW))
+        if s.serves && open != aimed {
+            let title = if open.0 { hunter.panel.TITLE } else { TITLE }
+            hunter.tray.target(if open.0 || open.1 { hunter.shell.own_window(title) ?? 0 } else { 0 })
+            aimed = open
+        }
         if claim != 0 {
-            if open != aimed {
-                let title = if open.0 { hunter.panel.TITLE } else { TITLE }
-                hunter.tray.target(if open.0 || open.1 { hunter.shell.own_window(title) ?? 0 } else { 0 })
-                aimed = open
-            }
             if clock.follow(mut s, mut r) { r.invalidate_all() }
             // Checked at least once a second, because this loop never sleeps longer.
             if hunter.quick.asked_to_stop(claim) || hunter.quick.asked_to_stop(clock.event) { return 0 }
@@ -185,6 +196,18 @@ pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.
             hunter.shell.show_own(TITLE)
             let _ = r.send(mut s, WINDOW, hunter.window.Msg.Ready, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds, exe) })
         }
+        if s.serves {
+            if hunter.serve.follow(mut s) { r.invalidate_all() }
+            if hunter.serve.attend(mut s) { r.wake_now() }
+            if hunter.serve.attend_programs(mut s) is .Some(line) {
+                let start = hunter.options.read(hunter.options.split(line))
+                if start.deed == .Quit { return 0 }
+                if open.1 { hunter.shell.show_own(TITLE) } else { hunter.window.reopen(mut s) }
+                hunter.options.follow(mut s, start)
+                r.invalidate_all()
+                r.wake_now()
+            }
+        }
         if s.page.browse != .None {
             let into = s.page.browse
             s.page.browse = .None
@@ -195,7 +218,13 @@ pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.
         match move errand {
             .None => {},
             .Quit => return 0,
-            .Show => { if open.1 { hunter.shell.show_own(TITLE) } else { hunter.window.reopen(mut s) } },
+            .Show => {
+                if open.1 { hunter.shell.show_own(TITLE) } else { hunter.window.reopen(mut s) }
+                if hunter.tray.asked_for() is .Some(text) {
+                    hunter.options.follow(mut s, hunter.options.unpack(text))
+                    r.invalidate_all()
+                }
+            },
             .SignIn => {
                 let _ = if hunter.startup.is_on() { hunter.startup.disable() } else { hunter.startup.enable(exe) }
                 hunter.startup.remember_choice()
@@ -236,6 +265,7 @@ pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.
             ticked = now
             // Whatever changed while Hunter was closed, or went by too fast to be reported.
             if !s.job.active() && !s.panel.job.active() && s.sources.catch_up(mut s.ix, mut s.recent) {
+                s.changes = s.changes + 1
                 s.stale = true
                 s.panel.stale = true
             }
@@ -245,6 +275,7 @@ pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.
         // Before the first scan there is nothing to update; the changes are kept and replayed onto it.
         // Applying changes never moves an entry, so whatever is on screen stays valid until it is searched again.
         if s.live.pump(mut w, mut s.ix, mut s.sources, mut s.recent, !s.ix.is_waiting()) {
+            s.changes = s.changes + 1
             s.stale = true
             s.panel.stale = true
         }
@@ -254,7 +285,7 @@ pub fn run(move s: hunter.window.State, exe: str, claim: u64) -> u8 needs { std.
             hunter.panel.show_again(mut s, kept)
             r.invalidate_all()
         }
-        if s.shown && s.stale && if s.job.active() { s.job.is_new() } else { now - s.applied_ns > if s.by == .Found { CHANGES_NS } else { SORTED_NS } } {
+        if s.shown && s.stale && if s.job.active() { s.job.is_new() } else { is_due(s, now) } {
             s.applied_ns = now
             hunter.window.catch_up(mut s)
             r.invalidate_all()

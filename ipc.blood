@@ -1,0 +1,198 @@
+/// The messages that programs made for Everything send and expect, from voidtools' published everything_ipc.h.
+/// Checked against Everything 1.4.1, which this answers like. native/tray.c does the sending and receiving.
+namespace hunter.ipc
+
+const NAME: u32 = 0x1
+const PATH: u32 = 0x2
+const FULL: u32 = 0x4
+const EXTENSION: u32 = 0x8
+const SIZE: u32 = 0x10
+const CREATED: u32 = 0x20
+const MODIFIED: u32 = 0x40
+const ACCESSED: u32 = 0x80
+const ATTRIBUTES: u32 = 0x100
+const LIST: u32 = 0x200
+const RUNS: u32 = 0x400
+const LAST_RUN: u32 = 0x800
+const CHANGED: u32 = 0x1000
+const MARKED_NAME: u32 = 0x2000
+const MARKED_PATH: u32 = 0x4000
+const MARKED_FULL: u32 = 0x8000
+const ALL: u32 = 0xffff
+
+/// A search from another program, and where to send the answer.
+pub struct Query {
+    window: u32
+    message: u32
+    wish: hunter.asked.Wish
+    /// Text is UTF-16, and not in the old one-byte form.
+    wide: bool
+    /// Asked for with facts, in the second kind of message.
+    facts: bool
+    fields: u32 = 0
+    sort: u32 = 1
+}
+
+pub enum Letter {
+    Search { query: Query }
+    /// A command line, for the running copy to follow.
+    Command { line: str }
+    /// A file was opened by that program.
+    Opened { path: str }
+    Other
+}
+
+fn number(d: [u8], at: u64) -> u32 { d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) | (d[at + 3].to_u32() << 24) }
+
+/// Text up to a zero or the end.
+fn text_at(d: [u8], from: u64, wide: bool) -> str {
+    if wide {
+        let units = Vec<u16>.new()
+        let at = from
+        while at + 1 < d.len {
+            let unit = d[at].to_u16() | (d[at + 1].to_u16() << 8)
+            if unit == 0 { break }
+            units.push(unit)
+            at = at + 2
+        }
+        return std.utf16.utf16_to_utf8_lossy(units)
+    }
+    let out = ""
+    for b in d[from..d.len] {
+        if b == 0 { break }
+        // The one-byte form is Western European here.
+        let units: [u16; 1] = [b.to_u16()]
+        out.push(std.utf16.utf16_to_utf8_lossy(units))
+    }
+    out
+}
+
+const SORTS: [hunter.order.By; 13] = [.Name, .Folder, .Size, .Extension, .Extension, .Created, .Modified, .Attributes, .Name, .Runs, .Changed, .Accessed, .LastRun]
+
+pub fn read(kind: u32, d: [u8]) -> Letter {
+    if kind == 0 { return if d.len > 4 { .Command { line: std.text.from_utf8_lossy(d[4..end_of(d)]) } } else { .Other } }
+    if kind == 23 || kind == 24 { return .Opened { path: text_at(d, 0, kind == 24) } }
+    let facts = kind == 17 || kind == 18
+    if !facts && kind != 1 && kind != 2 { return .Other }
+    let head: u64 = if facts { 28 } else { 20 }
+    if d.len < head { return .Other }
+    let wide = kind == 2 || kind == 18
+    let flags = number(d, 8)
+    let sort: u32 = if facts { number(d, 24) } else { 1 }
+    // Everything answers an unknown order by name.
+    if sort < 1 || sort > 26 { sort = 1 }
+    let wish = hunter.asked.Wish {
+        text: text_at(d, head, wide), case: (flags & 1) != 0, word: (flags & 2) != 0, path: (flags & 4) != 0, regex: (flags & 8) != 0, accents: (flags & 16) != 0
+        by: SORTS[((sort - 1) / 2).to_u64()], down: sort % 2 == 0, from: number(d, 12).to_u64(), most: number(d, 16).to_u64()
+    }
+    .Search { query: Query { window: number(d, 0), message: number(d, 4), wish, wide, facts, fields: if facts { number(d, 20) & ALL } else { 0 }, sort } }
+}
+
+fn end_of(d: [u8]) -> u64 {
+    let at: u64 = 4
+    while at < d.len && d[at] != 0 { at = at + 1 }
+    at
+}
+
+fn push_text(mut out: Vec<u8>, text: str, wide: bool, counted: bool) {
+    let units = std.utf16.utf8_to_utf16(text)
+    if counted { out.push_u32_le(units.len().to_u32()) }
+    for unit in units { if wide { out.push_u16_le(unit) } else { out.push(if unit < 256 { unit.to_u8() } else { 63 }) } }
+    if wide { out.push_u16_le(0) } else { out.push(0) }
+}
+
+fn put(mut out: Vec<u8>, at: u64, value: u32) { for i in 0u64..4 { out[at + i] = ((value >> (i.to_u32() * 8)) & 255).to_u8() } }
+
+fn push_time(mut out: Vec<u8>, ns: i64) { out.push_u64_le(if ns == 0 { 0xffff_ffff_ffff_ffff } else { hunter.asked.ticks(ns) }) }
+
+/// 1 for a folder, 3 for a drive.
+fn flags(ix: hunter.index.Index, id: u32) -> u32 { if !ix.is_dir(id) { 0 } else if ix.parent(id) == hunter.index.NO_PARENT { 3 } else { 1 } }
+
+/// The message to send back.
+pub fn write(ix: hunter.index.Index, q: Query, a: hunter.asked.Answer) -> Vec<u8> {
+    let out = Vec<u8>.with_capacity(64 + a.ids.len() * 160)
+    if !q.facts {
+        let here: u64 = 0
+        for id in a.ids { if ix.is_dir(id) { here = here + 1 } }
+        for n in [a.folders, a.total - a.folders, a.total, here, a.ids.len() - here, a.ids.len(), q.wish.from] { out.push_u32_le(n.to_u32()) }
+        for id in a.ids {
+            out.push_u32_le(flags(ix, id))
+            out.push_u32_le(0)
+            out.push_u32_le(0)
+        }
+        for i in 0..a.ids.len() {
+            put(mut out, 28 + i * 12 + 4, out.len().to_u32())
+            push_text(mut out, hunter.asked.bare(ix.name(a.ids[i])), q.wide, false)
+            put(mut out, 28 + i * 12 + 8, out.len().to_u32())
+            push_text(mut out, hunter.asked.bare(ix.folder(a.ids[i])), q.wide, false)
+        }
+        return out
+    }
+    for n in [a.total.to_u32(), a.ids.len().to_u32(), q.wish.from.to_u32(), q.fields, q.sort] { out.push_u32_le(n) }
+    for id in a.ids {
+        out.push_u32_le(flags(ix, id))
+        out.push_u32_le(0)
+    }
+    for i in 0..a.ids.len() {
+        let id = a.ids[i]
+        let place = id.to_u64()
+        let run = ix.runs.lookup(id) ?? hunter.index.Run { count: 0, last: 0 }
+        put(mut out, 20 + i * 8 + 4, out.len().to_u32())
+        let bit = NAME
+        // In the order of their numbers, which isn't quite the order the header lists them in.
+        while bit <= MARKED_FULL {
+            let field = q.fields & bit
+            bit = bit * 2
+            if field == 0 { continue }
+            if field == NAME || field == MARKED_NAME { push_text(mut out, hunter.asked.bare(ix.name(id)), q.wide, true) }
+            else if field == PATH || field == MARKED_PATH { push_text(mut out, hunter.asked.bare(ix.folder(id)), q.wide, true) }
+            else if field == FULL || field == MARKED_FULL { push_text(mut out, hunter.asked.bare(ix.path(id)), q.wide, true) }
+            else if field == EXTENSION { push_text(mut out, hunter.columns.extension(ix, id), q.wide, true) }
+            else if field == LIST { push_text(mut out, "", q.wide, true) }
+            else if field == SIZE { out.push_u64_le(ix.size(id)) }
+            else if field == CREATED { push_time(mut out, ix.created[place]) }
+            else if field == MODIFIED { push_time(mut out, ix.modified(id)) }
+            else if field == ACCESSED { push_time(mut out, ix.accessed[place]) }
+            else if field == ATTRIBUTES { out.push_u32_le(ix.attributes[place] | if ix.is_dir(id) { 0x10u32 } else { 0u32 }) }
+            else if field == RUNS { out.push_u32_le(run.count.to_u32()) }
+            else if field == LAST_RUN { push_time(mut out, run.last) }
+            else if field == CHANGED { push_time(mut out, ix.changed.lookup(id) ?? 0) }
+        }
+    }
+    out
+}
+
+fn message(numbers: Vec<u32>, text: str, wide: bool) -> Vec<u8> {
+    let out = Vec<u8>.new()
+    for n in numbers { out.push_u32_le(n) }
+    push_text(mut out, text, wide, false)
+    out
+}
+
+test "both kinds of search are read, and broken ones ignored" {
+    let .Search { query: q } = read(18, message([7, 9, 9, 3, 50, 0x13, 14], "a \u{e9}", true)) else { fail std.NotFound {} }
+    assert q.window == 7 && q.message == 9 && q.wish.text == "a \u{e9}" && q.wish.case && q.wish.regex && !q.wish.path && q.wish.from == 3 && q.wish.most == 50
+    assert q.fields == 0x13 && q.wish.by == .Modified && q.wish.down && q.wide && q.facts
+    let .Search { query: old } = read(1, message([7, 9, 4, 0, 1], "\u{e9}x", false)) else { fail std.NotFound {} }
+    assert old.wish.text == "\u{e9}x" && old.wish.path && !old.wide && !old.facts && old.wish.by == .Name
+    assert read(18, message([7, 9, 0, 0, 1], "", true)) is .Other && read(5, message([7], "x", true)) is .Other && read(0, [1u8]) is .Other
+    assert read(0, message([1], "-s abc", false)) is .Command { line } && line == "-s abc"
+}
+
+test "answers have every offset where the other program looks" {
+    let ix = hunter.asked.sample()
+    let a = hunter.asked.Answer { total: 9, folders: 2, ids: [0, 3] }
+    let q = Query { window: 0, message: 0, wish: hunter.asked.Wish { from: 4 }, wide: true, facts: false }
+    let list = write(ix, q, a)
+    let heads = Vec<u32>.new()
+    for i in 0u64..7 { heads.push(number(list, i * 4)) }
+    assert heads == [2, 7, 9, 1, 1, 2, 4] && number(list, 28) == 3 && number(list, 40) == 0
+    assert text_at(list, number(list, 32).to_u64(), true) == "C:" && text_at(list, number(list, 36).to_u64(), true) == ""
+    assert text_at(list, number(list, 44).to_u64(), true) == "A.txt" && text_at(list, number(list, 48).to_u64(), true) == "C:\\Docs"
+    q.facts = true
+    q.fields = FULL | SIZE | RUNS
+    let rich = write(ix, q, a)
+    let at = number(rich, 32).to_u64()
+    assert number(rich, 0) == 9 && number(rich, 12) == q.fields && number(rich, at) == 13 && text_at(rich, at + 4, true) == "C:\\Docs\\A.txt"
+    assert number(rich, at + 32) == 9 && number(rich, at + 36) == 0 && number(rich, at + 40) == 0 && rich.len() == at + 44
+}

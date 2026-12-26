@@ -100,14 +100,19 @@ fn Checker.enter(mut c: Checker, ix: hunter.index.Index, q: hunter.query.Query, 
 /// Letters beyond ASCII count as part of a word. An underscore doesn't: file names use it as a space.
 fn in_word(b: u8) -> bool { b >= 128 || (b >= 48 && b <= 57) || (b >= 97 && b <= 122) || (b >= 65 && b <= 90) }
 
+/// Whether `word` stands on its own somewhere. An end of it that isn't a letter, such as in `.md` or `C:\`, needs no gap after it.
 fn has_word(name: [u8], word: [u8], spot: hunter.query.Spot) -> bool {
+    if word.len == 0 { return true }
+    let (first, last) = (word[0], word[word.len - 1])
+    let front = in_word(first) || first == 95
+    let back = in_word(last) || last == 95
     let from: u64 = 0
     while from + word.len <= name.len {
         let at = std.bytes.find(name, from, name.len, word)
         if at >= name.len { return false }
         let end = at + word.len
         let placed = match spot { .Anywhere => true, .Start => at == 0, .End => end == name.len, .Whole => at == 0 && end == name.len }
-        if placed && (at == 0 || !in_word(name[at - 1])) && (end == name.len || !in_word(name[end])) { return true }
+        if placed && (!front || at == 0 || !in_word(name[at - 1])) && (!back || end == name.len || !in_word(name[end])) { return true }
         from = at + 1
     }
     false

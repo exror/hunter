@@ -1,0 +1,292 @@
+/// Options that begin with a dash, named as in Everything: `hunter -s "ext:pdf" -sort size -sort-descending`. They open the
+/// window, or tell the copy that is running already what to show.
+namespace hunter.options
+
+@derive(Copy, Eq)
+pub enum Deed {
+    Open
+    /// Open a window apart from the running copy.
+    Apart
+    /// Only stay by the clock.
+    Background
+    Quit
+    Rescan
+    Help
+    /// Write `path` down as the file list `file`.
+    List
+    /// Set something up in Windows, or take it back: 0 start at sign-in, 1 folder menu, 2 file lists, 3 es: links.
+    Install { what: u64, on: bool }
+}
+
+pub struct Start {
+    deed: Deed = Deed.Open
+    /// `None` leaves the search as it is.
+    query: Option<str> = .None
+    by: Option<hunter.order.By> = .None
+    down: Option<bool> = .None
+    pictures: Option<bool> = .None
+    /// Path of the result to select.
+    select: str = ""
+    /// A window of its own that also answers browsers and other programs, under this name.
+    instance: str = ""
+    file: str = ""
+    path: str = ""
+    /// What is wrong with the options. Empty when all is well.
+    why: str = ""
+}
+
+const SORTS: [(str, hunter.order.By); 13] = [
+    ("name", .Name), ("path", .Folder), ("size", .Size), ("extension", .Extension), ("ext", .Extension), ("type", .Type), ("date-modified", .Modified), ("dm", .Modified)
+    ("date-created", .Created), ("dc", .Created), ("date-accessed", .Accessed), ("attributes", .Attributes), ("run-count", .Runs)
+]
+const MORE_SORTS: [(str, hunter.order.By); 4] = [("date-run", .LastRun), ("date-recently-changed", .Changed), ("rc", .Changed), ("da", .Accessed)]
+const SETUPS: [(str, u64); 4] = [("run-on-system-startup", 0), ("folder-context-menu", 1), ("efu-association", 2), ("url-protocol", 3)]
+const FILTERS: [(str, str); 8] = [("everything", ""), ("audio", "audio:"), ("compressed", "zip:"), ("document", "doc:"), ("executable", "exe:"), ("folder", "folder:"), ("picture", "pic:"), ("video", "video:")]
+
+pub fn is_option(arg: str) -> bool { (arg.starts_with("-") && !arg.starts_with("--") && arg.len() > 1) || arg == "/?" || std.text.ascii_lower_str(arg).starts_with("es:") }
+
+/// A path as typed or as Explorer gives it: its command ends in `\.`, because `\"` would be read as a quote.
+fn folded(text: str) -> str {
+    let path = text.replace("/", "\\").replace("\"", "")
+    if path.ends_with("\\.") { path = path[0..path.len() - 2].clone() }
+    hunter.asked.bare(path)
+}
+
+fn parent_of(path: str) -> str {
+    let at = path.len() - hunter.batch.name_in(path).len()
+    hunter.asked.bare(path[0..at].clone())
+}
+
+pub fn read(args: Vec<str>) -> Start {
+    let s = Start {}
+    let words = Vec<str>.new()
+    let limits = Vec<str>.new()
+    let how = hunter.asked.Part {}
+    let asked = false
+    // A link can come from any web page, so it only ever sets the search, whatever else was slipped in with it.
+    for arg in args {
+        if !std.text.ascii_lower_str(arg).starts_with("es:") { continue }
+        let text = ""
+        std.enc.push_percent_decode_lossy(mut text, arg[3..arg.len()])
+        while text.starts_with("/") { text = text[1..text.len()].clone() }
+        return Start { query: .Some(text.trim().replace("\n", " ")) }
+    }
+    let at: u64 = 0
+    while at < args.len() {
+        let arg = args[at].clone()
+        at = at + 1
+        if !arg.starts_with("-") && arg != "/?" {
+            words.push(arg)
+            continue
+        }
+        let name = std.text.ascii_lower_str(arg[1..arg.len()].clone())
+        let needs: Vec<str> = ["s", "search", "p", "path", "parent", "parentpath", "filename", "name-part", "filter", "sort", "select", "filelist", "create-file-list", "create-filelist", "instance", "folders"]
+        let value = ""
+        if needs.contains(name) {
+            if at >= args.len() { return Start { why: "-$name needs something after it" } }
+            value = args[at].clone()
+            at = at + 1
+        }
+        match name {
+            "s" | "search" => { words.push(value) },
+            "p" | "path" => { limits.push("\"${folded(value)}\\\"") },
+            "parent" => { limits.push("parent:\"${folded(value)}\"") },
+            "parentpath" => { limits.push("parent:\"${parent_of(folded(value))}\"") },
+            "filename" => { limits.push("wfn:\"${folded(value)}\"") },
+            "name-part" => {
+                let whole = hunter.batch.name_in(folded(value))
+                limits.push("\"${whole[0..hunter.menu.stem(whole, false)]}\"")
+            },
+            "case" => { how.case = true },
+            "nocase" => { how.case = false },
+            "ww" | "wholeword" => { how.word = true },
+            "noww" | "nowholeword" => { how.word = false },
+            "matchpath" => { how.path = true },
+            "nomatchpath" => { how.path = false },
+            "diacritics" => { how.accents = true },
+            "nodiacritics" => { how.accents = false },
+            "regex" => { how.regex = true },
+            "noregex" => { how.regex = false },
+            "filter" => {
+                let known = false
+                for (one, term) in FILTERS { if one == std.text.ascii_lower_str(value) { known = true; if !term.is_empty() { limits.push(term.clone()) } } }
+                // One of the user's own words.
+                if !known { limits.push("${value.replace(":", "")}:") }
+            },
+            "sort" => {
+                let want = std.text.ascii_lower_str(value).replace(" ", "-").replace("_", "-")
+                if want.ends_with("-descending") { s.down = .Some(true) }
+                if want.ends_with("-ascending") { s.down = .Some(false) }
+                want = want.replace("-descending", "").replace("-ascending", "")
+                for (one, by) in SORTS { if one == want { s.by = .Some(by) } }
+                for (one, by) in MORE_SORTS { if one == want { s.by = .Some(by) } }
+                if s.by is .None { return Start { why: "Results can't be sorted by $value" } }
+            },
+            "sort-ascending" => { s.down = .Some(false) },
+            "sort-descending" => { s.down = .Some(true) },
+            "select" => { s.select = folded(value) },
+            "thumbnails" => { s.pictures = .Some(true) },
+            "details" => { s.pictures = .Some(false) },
+            "home" => { asked = true },
+            "newwindow" => { s.deed = .Apart },
+            "nonewwindow" => { s.deed = .Open },
+            "startup" => { s.deed = .Background },
+            "quit" | "exit" => { s.deed = .Quit },
+            "reindex" | "rescan-all" | "update" => { s.deed = .Rescan },
+            "h" | "help" | "?" => { s.deed = .Help },
+            "instance" => {
+                s.deed = .Apart
+                s.instance = value
+            },
+            "folders" => {
+                s.deed = .Apart
+                s.path = value
+            },
+            "filelist" => {
+                s.deed = .Apart
+                s.path = value
+            },
+            "create-file-list" | "create-filelist" => {
+                if at >= args.len() { return Start { why: "-$name needs a file and a folder" } }
+                s.deed = .List
+                s.file = value
+                s.path = args[at].clone()
+                at = at + 1
+            },
+            _ => {
+                let found = false
+                for (one, what) in SETUPS {
+                    if name == "install-$one" || name == "uninstall-$one" {
+                        s.deed = .Install { what, on: name.starts_with("install-") }
+                        found = true
+                    }
+                }
+                if !found { return Start { why: if arg == "/?" { "" } else { "$arg isn't an option" }, deed: .Help } }
+            },
+        }
+    }
+    let text = std.text.join(words, " ").trim().clone()
+    let plain = !how.case && !how.word && !how.path && !how.accents && !how.regex
+    how.text = text.clone()
+    if !text.is_empty() { limits.push(if plain { text } else { how.group() }) }
+    if asked || !limits.is_empty() { s.query = .Some(std.text.join(limits, " ")) }
+    s
+}
+
+/// Split a command line the way Windows does.
+pub fn split(line: str) -> Vec<str> {
+    let out = Vec<str>.new()
+    let d: [u8] = line
+    let word = ""
+    let inside = false
+    let some = false
+    let at: u64 = 0
+    while at < d.len {
+        let slashes: u64 = 0
+        while at < d.len && d[at] == 92 {
+            slashes = slashes + 1
+            at = at + 1
+        }
+        if at < d.len && d[at] == 34 {
+            for _ in 0..slashes / 2 { word.push("\\") }
+            if slashes % 2 == 1 { word.push("\"") } else { inside = !inside }
+            some = true
+            at = at + 1
+            continue
+        }
+        for _ in 0..slashes { word.push("\\") }
+        if slashes > 0 { some = true }
+        if at >= d.len { break }
+        if (d[at] == 32 || d[at] == 9) && !inside {
+            if some { out.push(std.mem.replace(mut word, "")) }
+            some = false
+        } else {
+            word.push_byte(d[at])
+            some = true
+        }
+        at = at + 1
+    }
+    if some { out.push(word) }
+    out
+}
+
+fn sign(on: Option<bool>) -> str { match on { .Some(yes) => if yes { "y" } else { "n" }, .None => "" } }
+
+fn signed(text: str) -> Option<bool> { if text == "y" { .Some(true) } else if text == "n" { .Some(false) } else { .None } }
+
+/// Whether this only opens the window, as it is.
+pub fn Start.is_plain(s: Start) -> bool { s.query is .None && s.by is .None && s.down is .None && s.pictures is .None && s.select.is_empty() }
+
+/// The parts that a running copy needs, as text to send to it.
+pub fn Start.pack(s: Start) -> str {
+    let sort = ""
+    if s.by is .Some(by) { for (one, known) in SORTS { if known == by && sort.is_empty() { sort = one.clone() } } }
+    if s.by is .Some(by) { for (one, known) in MORE_SORTS { if known == by && sort.is_empty() { sort = one.clone() } } }
+    let query = match s.query { .Some(text) => "=${text.replace("\n", " ")}", .None => "" }
+    "${if s.deed == .Rescan { "rescan" } else { "open" }}\n$query\n$sort\n${sign(s.down)}\n${sign(s.pictures)}\n${s.select}"
+}
+
+pub fn unpack(text: str) -> Start {
+    let parts = Vec<str>.new()
+    for part in text.split("\n") { parts.push(part.clone()) }
+    if parts.len() != 6 { return Start {} }
+    let s = Start { deed: if parts[0] == "rescan" { Deed.Rescan } else { Deed.Open }, down: signed(parts[3]), pictures: signed(parts[4]), select: parts[5].clone() }
+    if parts[1].starts_with("=") { s.query = .Some(parts[1][1..parts[1].len()].clone()) }
+    for (one, by) in SORTS { if one == parts[2] { s.by = .Some(by) } }
+    for (one, by) in MORE_SORTS { if one == parts[2] { s.by = .Some(by) } }
+    s
+}
+
+/// Show what was asked for in the window.
+pub fn follow(mut s: hunter.window.State, start: Start) needs { std.sys.Clock, std.tasks.Tasks } {
+    if start.deed == .Rescan {
+        s.sources.rescan_soon()
+        s.notice = "Scanning everything again"
+        return
+    }
+    if start.is_plain() { return }
+    if start.query is .Some(text) {
+        s.query = text.clone()
+        s.kind = 0
+    }
+    s.page.open = false
+    s.shelf = false
+    s.sheet = .None
+    // Only this once: the choice in Settings stays as it is on disk.
+    if start.pictures is .Some(on) { s.prefs.now.pictures = on }
+    if start.by is .Some(by) {
+        s.by = by
+        s.down = false
+    }
+    if start.down is .Some(down) {
+        s.down = down
+        if s.by == .Found { s.by = .Name }
+    }
+    s.order = if s.by == .Found { [] } else { hunter.order.all(s.ix, s.by, s.down, s.types) }
+    hunter.window.refresh(mut s)
+    if !start.select.is_empty() { hunter.window.choose(mut s, start.select) }
+}
+
+test "command lines are split the way Windows does it" {
+    assert split("  -s \"a b\"  c ") == ["-s", "a b", "c"]
+    assert split("-p \"C:\\\\\" \"\" x\\\"y") == ["-p", "C:\\", "", "x\"y"]
+    assert split("").is_empty()
+}
+
+fn query(line: str) -> str { read(split(line)).query ?? "none" }
+
+test "options come out as an ordinary search" {
+    assert query("es:x -quit") == "x" && read(split("es:x -quit")).deed == .Open && query("-p \"C:\\\\.\"") == "\"C:\\\""
+    assert query("-s \"a b\"") == "a b" && query("") == "none" && query("-home") == "" && query("es:ext%3Apng") == "ext:png"
+    assert query("-p C:\\Work\\ -s x") == "\"C:\\Work\\\" x" && query("-parent C:/Work") == "parent:\"C:\\Work\"" && query("-parentpath C:\\Work\\a.txt") == "parent:\"C:\\Work\""
+    assert query("-case -ww readme") == "case:ww:<readme>" && query("-regex -s ^a.*b$$") == "regex:\"^a.*b$$\"" && query("-filename a.txt") == "wfn:\"a.txt\"" && query("-filter Audio live") == "audio: live"
+    assert query("-name-part C:\\x\\notes.txt") == "\"notes\""
+    for bad in ["-s", "-sort sideways", "-frob", "-create-file-list a.efu"] { assert !read(split(bad)).why.is_empty() }
+    assert read(split("-install-folder-context-menu")).deed == .Install { what: 1, on: true } && read(split("-uninstall-url-protocol")).deed == .Install { what: 3, on: false }
+}
+
+test "what a running copy is told survives the trip" {
+    let s = unpack(read(split("-s \"a = b\" -sort date-modified-descending -select C:\\x.txt -thumbnails")).pack())
+    assert s.query == .Some("a = b") && s.by == .Some(.Modified) && s.down == .Some(true) && s.pictures == .Some(true) && s.select == "C:\\x.txt" && s.deed == .Open
+    assert unpack("junk").query is .None && unpack(read(split("-rescan-all")).pack()).deed == .Rescan && unpack(read([]).pack()).query is .None
+}

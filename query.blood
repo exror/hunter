@@ -912,6 +912,7 @@ test "kinds, lengths, endings and whole words" {
     assert hit("doc: | zip:", "c:\\a.zip")? && hit("!audio:", "c:\\a.zip")?
     assert hit("len:5", "c:\\a.txt")? && !hit("len:>5", "c:\\a.txt")? && hit("len:<6 a", "c:\\a.txt")? && hit("len:3..5", "c:\\\u{e9}.txt")? && hit("len:4-5", "c:\\a.txt")? && hit("len:", "c:\\a")?
     assert hit("ww:main", "c:\\my main.c")? && !hit("ww:main", "c:\\domain.c")? && hit("ww:main", "c:\\domain main.c")? && hit("ww:main", "c:\\ui_main.c")?
+    assert hit("ww:.md", "c:\\notes.md")? && hit("ww:test-", "c:\\test-app")? && !hit("ww:test_", "c:\\test_app")? && hit("ww:<\"c:\\work\\\" main>", "c:\\work\\main.c")? && !hit("ww:<\"c:\\wor\" main>", "c:\\work\\main.c")?
     for text in ["len:5kb", "len:>"] { assert refused(text) }
 }
 
@@ -925,6 +926,9 @@ test "regular expressions look at names, or at paths when asked" {
     assert hit("regex:^a.*z$ !b", "c:\\a to z")? && !hit("regex:music", "c:\\music\\song.mp3")? && hit("path:regex:music.*mp3$", "c:\\music\\song.mp3")?
     assert hit("case:regex:^S", "c:\\Song")? && !hit("case:regex:^S", "c:\\song")? && hit("\"regex:x\"", "c:\\regex:x")?
     for bad in ["regex:", "regex:(", "regex:[a"] { assert refused(bad) }
+    // With the switch in Settings on, every word is a pattern of its own, and functions go on working beside them.
+    let on = Habits { regex: true }
+    assert under(on, "ext:mp3 ^my", "c:\\My Song.mp3") && under(on, "song ^my", "c:\\my song.mp3") && under(on, "\"^my song\"", "c:\\my song.mp3") && !under(on, "\"song my\"", "c:\\my song.mp3")
 }
 
 test "quotes keep spaces and operators literal, and characters can be written out" {

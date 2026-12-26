@@ -29,6 +29,8 @@ Click the gear in the search window, or press **Ctrl+,**. Quick search follows t
 - **Columns:** choose what the list shows: folder, size, dates, type, attributes, and how often you opened a file from Hunter.
 - **How folders are shown:** show full paths, or give folders your own names, so `C:\my stuff\photos` reads `my stuff\photos`. Names only change what you see: opening, copying and searching use the real path.
 - **Quick search:** turn it off, so Hunter ends when you close the window, choose other keys than Ctrl+Space, and choose whether Hunter starts when you sign in.
+- **In Windows:** add "Search with Hunter" to the menu of folders, and open file lists with Hunter.
+- **Other programs and computers:** let browsers, FTP programs and tools made for Everything search with Hunter. See [below](#from-other-programs-and-computers).
 - **History:** stop remembering recent searches.
 - **Drawing:** use the graphics card. This is off by default, because some graphics drivers keep the processor busy while Hunter does nothing.
 
@@ -39,6 +41,16 @@ Hunter indexes a share once and searches that index, so searching stays fast and
 ### File lists
 
 A file list is a table of paths, sizes and dates, in the EFU format that Everything uses. Add one in Settings to search a drive that isn't connected, such as an old backup disk or a DVD. To make one, search for `D:\` and press **Ctrl+S**, or use `--export` below.
+
+### From other programs and computers
+
+All of this is off until you switch it on in Settings.
+
+- **From a browser:** open `http://localhost:8080` to search, look through folders and open files. Add `json=1` to an address to get the results as data. Addresses and data are those of Everything's HTTP server, so tools made for it work.
+- **From an FTP program:** connect to `localhost` on port 2121. It is read-only. Programs that can use an Everything ETP server can search there too.
+- **Programs made for Everything:** launchers and tools that ask Everything for results get them from Hunter. Everything itself can't start while this is on. If Everything is already running, it keeps answering until you close it. How often a file was opened can't be read or set this way.
+
+Only this computer can connect, unless you let others in. That needs a name and a password, and whoever has them can see and read every file Hunter searches; you can switch downloads off. **Nothing is encrypted**, so use this only on a network you trust, never over the internet. Hunter keeps no copy of the password itself, only a salted hash. These searches don't look inside files; use Hunter's own window for that.
 
 ### How Hunter keeps up
 
@@ -53,6 +65,18 @@ hunter "C:\Program Files" ext:exe   # print matching paths
 hunter --export big.csv "D:" "size:>1gb"   # save matches as a table; .txt saves only the paths
 hunter --export disk.efu "D:" "*"   # save a file list of a whole drive
 hunter --start-at-sign-in off       # don't start when you sign in ("on" to start)
+```
+
+Options that begin with one dash are named as in Everything, and tell the Hunter that is already running what to show:
+
+```powershell
+hunter -s "ext:pdf invoice" -sort date-modified-descending
+hunter -path "D:\Work" -s budget           # search below a folder
+hunter -select "D:\Work\budget.xlsx" -s budget
+hunter -filelist "old disk.efu"            # look through a file list in a window of its own
+hunter -create-file-list disk.efu "D:"
+hunter -rescan-all                         # read all drives again now
+hunter -help                               # all options
 ```
 
 `--background` and `--window` also take a folder to search instead of the ones in Settings, or several separated by `|`, as in `"D:\Work|E:"`. A window opened with `--window` runs on its own, with its own copy of the index. Leave off a drive's final backslash: Windows misreads `\"`. Network and removable drives are searched only when you add them. The first scan can take a minute or more on large drives; Hunter opens right away and shows each drive's files as soon as that drive is done. After that, it opens from saved indexes in `%LOCALAPPDATA%\bloodtools\Hunter`, which holds file names, sizes and dates, never file contents.
@@ -150,7 +174,8 @@ Pick and edit themes in Settings. Each theme you save is a small text file in `%
 ## What's missing
 
 - Folders that need administrator rights, such as `C:\Program Files\WindowsApps`, are skipped. Hunter tells you when that happens.
-- Direct NTFS indexing is only a timing command so far, and needs an elevated terminal.
+- The first scan reads folders one by one, instead of the drive's own file table as Everything does with administrator rights. That makes the first scan slower; afterwards both keep up from the drive's record of changes.
+- Hunter can answer Everything on another computer, but can't connect to one itself. Add that computer's shared folders in Settings instead.
 - `content:` skips files that are only online, because reading them would download them. Older Office files, PDF, RTF and mail are read with the text filters in Windows. Name some file types first: reading every file on a drive is slow.
 - Recent searches are the last 20 you opened a result from. They stay on this computer, in `%LOCALAPPDATA%\bloodtools\Hunter\searches.txt`; clear them under **Searches**, or turn them off in Settings.
 - Drive letters mapped to a network share work, but only in the account that mapped them. A `\\server\share` path is safer.

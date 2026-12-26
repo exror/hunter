@@ -1,0 +1,289 @@
+/// Browsing and searching from an FTP program, read-only. `EVERYTHING` commands, plain or after `SITE`, search the way
+/// Everything's own client does; it is called ETP then. This only turns a line into an answer; serve.blood does the talking.
+namespace hunter.ftp
+
+/// What should happen with an answer besides sending its text.
+@derive(Copy, Eq)
+pub enum Then { Nothing, Close, Passive, Passive6, Send }
+
+pub struct Reply {
+    text: str = ""
+    then: Then = Then.Nothing
+    /// What to send over a connection of its own: this, or part of a file.
+    data: str = ""
+    file: str = ""
+    from: u64 = 0
+    count: u64 = 0
+    /// Answer late, to slow down guessing.
+    slow: bool = false
+}
+
+/// Which facts a search gives besides names.
+struct Columns { path: bool = false, size: bool = false, modified: bool = false, created: bool = false, attributes: bool = false, list: bool = false, changed: bool = false }
+
+pub struct Session {
+    user: str = ""
+    /// The right name and password were given.
+    inside: bool = false
+    /// Where the client is, such as `/C:/Users`; `/` holds the drives.
+    folder: str = "/"
+    restart: u64 = 0
+    search: hunter.asked.Part = hunter.asked.Part {}
+    filter: hunter.asked.Part = hunter.asked.Part {}
+    by: hunter.order.By = hunter.order.By.Name
+    down: bool = false
+    from: u64 = 0
+    most: u64 = 4294967295
+    columns: Columns = Columns {}
+    /// Give nothing for an empty search, instead of everything.
+    hide_empty: bool = false
+}
+
+const DAY_NS: i64 = 86400000000000
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+fn say(text: str) -> Reply { Reply { text: "$text\r\n" } }
+
+pub fn hello() -> Reply { say("220 Hunter is ready. This connection is not encrypted.") }
+
+/// Another path from here, without `.` and `..`.
+fn resolve(folder: str, to: str) -> str {
+    let parts = Vec<str>.new()
+    let whole = if to.starts_with("/") { to.clone() } else { "$folder/$to" }
+    for part in whole.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { let _ = try parts.pop() } else { parts.push(part.clone()) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+/// The entry at such a path. `None` for `/` and for what isn't there.
+fn entry(ix: hunter.index.Index, path: str) -> Option<u32> { if path == "/" { .None } else { hunter.asked.find(ix, path[1..path.len()].clone().replace("/", "\\")) } }
+
+fn inside_of(ix: hunter.index.Index, path: str) -> Option<Vec<u32>> {
+    if path == "/" {
+        let out = Vec<u32>.new()
+        for root in ix.roots { if ix.is_live(root) { out.push(root) } }
+        return .Some(out)
+    }
+    let id = entry(ix, path) ?? return .None
+    if ix.is_dir(id) { .Some(hunter.asked.inside(ix, id)) } else { .Some([id]) }
+}
+
+/// "20261225140000", or nothing when unknown.
+fn stamp(ns: i64) -> str {
+    let text = hunter.order.time_text(ns)
+    if text.is_empty() { return "" }
+    let seconds = ns / 1000000000 % 60
+    "${text.replace("-", "").replace(" ", "").replace(":", "")}${if seconds < 10 { "0" } else { "" }}$seconds"
+}
+
+fn facts(ix: hunter.index.Index, id: u32, name: str) -> str {
+    let when = stamp(ix.modified(id))
+    let modify = if when.is_empty() { "" } else { "modify=$when;" }
+    if ix.is_dir(id) { "type=dir;$modify $name" } else { "type=file;size=${ix.size(id)};$modify $name" }
+}
+
+/// A line as `ls -l` writes it, which FTP programs read. The year takes the place of the time for older files.
+fn long_line(ix: hunter.index.Index, id: u32, name: str, now: i64) -> str {
+    let ns = ix.modified(id)
+    let text = hunter.order.time_text(if ns <= 0 { DAY_NS } else { ns })
+    let month = MONTHS[(std.num.parse_u64(text[5..7]) ?? 1) - 1]
+    let tail = if now - ns < 180 * DAY_NS && ns <= now { text[11..16].clone() } else { " ${text[0..4]}" }
+    let size = "${ix.size(id)}"
+    while size.len() < 13 { size = " $size" }
+    "${if ix.is_dir(id) { "d" } else { "-" }}r--r--r-- 1 ftp ftp $size $month ${text[8..10]} $tail $name"
+}
+
+fn is_yes(text: str) -> bool { !text.is_empty() && text != "0" }
+
+/// The word at the start of a text, in capitals, and what follows it.
+fn cut(text: str) -> (str, str) {
+    let at = std.text.find(text, " ") ?? text.len()
+    (std.text.ascii_upper_str(text[0..at].clone()), if at < text.len() { text[at + 1..text.len()].clone() } else { "" })
+}
+
+/// Set one of the switches of a search. False when there is none with this name.
+fn set(mut h: hunter.asked.Part, name: str, on: bool) -> bool {
+    if name == "CASE" { h.case = on } else if name == "WHOLE_WORD" { h.word = on } else if name == "PATH" { h.path = on }
+        else if name == "DIACRITICS" { h.accents = on } else if name == "REGEX" { h.regex = on } else { return false }
+    true
+}
+
+fn sort_named(name: str) -> Option<(hunter.order.By, bool)> {
+    let down = name.ends_with("_DESCENDING")
+    let word = name.replace("_DESCENDING", "").replace("_ASCENDING", "")
+    for (one, by) in [("NAME", hunter.order.By.Name), ("PATH", .Folder), ("SIZE", .Size), ("EXTENSION", .Extension), ("DATE_CREATED", .Created), ("DATE_MODIFIED", .Modified), ("DATE_ACCESSED", .Accessed), ("ATTRIBUTES", .Attributes), ("RUN_COUNT", .Runs), ("DATE_RUN", .LastRun), ("DATE_RECENTLY_CHANGED", .Changed), ("FILE_LIST_FILENAME", .Name)] {
+        if one == word { return .Some((by, down)) }
+    }
+    .None
+}
+
+fn everything(ix: hunter.index.Index, text: str, mut s: Session, from: hunter.http.Source, mut m: hunter.asked.Memory) -> Reply needs { std.sys.Clock, std.tasks.Tasks } {
+    let (name, value) = cut(text)
+    let on = is_yes(value)
+    if name == "QUERY" { return query(ix, s, from, mut m) }
+    if name == "SEARCH" { s.search.text = value.clone() }
+    else if name == "FILTER_SEARCH" { s.filter.text = value.clone() }
+    else if name == "OFFSET" { s.from = std.num.parse_u64(value) ?? 0 }
+    else if name == "COUNT" { s.most = std.num.parse_u64(value) ?? 4294967295 }
+    else if name == "SORT" {
+        let (sort, _) = cut(value)
+        let .Some((by, down)) = sort_named(sort) else { return say("500 Unknown sort type.") }
+        s.by = by
+        s.down = down
+    }
+    else if name == "PATH_COLUMN" { s.columns.path = on }
+    else if name == "SIZE_COLUMN" { s.columns.size = on }
+    else if name == "DATE_MODIFIED_COLUMN" { s.columns.modified = on }
+    else if name == "DATE_CREATED_COLUMN" { s.columns.created = on }
+    else if name == "ATTRIBUTES_COLUMN" { s.columns.attributes = on }
+    else if name == "FILE_LIST_FILENAME_COLUMN" { s.columns.list = on }
+    else if name == "DATE_RECENTLY_CHANGED_COLUMN" { s.columns.changed = on }
+    else if name == "HIDE_EMPTY_SEARCH_RESULTS" { s.hide_empty = on }
+    else if name.starts_with("FILTER_") { if !set(mut s.filter, name[7..name.len()], on) { return say("500 Unknown Everything command.") } }
+    else if !set(mut s.search, name, on) { return say("500 Unknown Everything command.") }
+    say("200 $name set to ($value).")
+}
+
+fn query(ix: hunter.index.Index, s: Session, from: hunter.http.Source, mut m: hunter.asked.Memory) -> Reply needs { std.sys.Clock, std.tasks.Tasks } {
+    let blank = s.search.text.trim().is_empty()
+    if blank && s.hide_empty { return say("200-Query results\r\n RESULT_COUNT 0\r\n200 End.") }
+    let h = s.search
+    let wish = if s.filter.text.trim().is_empty() {
+        hunter.asked.Wish { text: h.text.clone(), case: h.case, word: h.word, path: h.path, accents: h.accents, regex: h.regex }
+    } else { hunter.asked.Wish { text: if blank { s.filter.group() } else { "${s.filter.group()} ${h.group()}" } } }
+    wish.by = s.by
+    wish.down = s.down
+    wish.from = s.from
+    wish.most = s.most
+    let a = hunter.asked.run(ix, wish, from.words, from.here, from.changes, mut m)
+    let out = "200-Query results\r\n RESULT_COUNT ${a.total}\r\n"
+    let c = s.columns
+    for id in a.ids {
+        let i = id.to_u64()
+        let dir = ix.is_dir(id)
+        if c.path { out.push(" PATH ${hunter.asked.bare(ix.folder(id))}\r\n") }
+        if c.attributes { out.push(" ATTRIBUTES ${ix.attributes[i] | if dir { 0x10u32 } else { 0u32 }}\r\n") }
+        if c.size { out.push(" SIZE ${ix.size(id)}\r\n") }
+        if c.modified { out.push(" DATE_MODIFIED ${hunter.asked.ticks(ix.modified(id))}\r\n") }
+        if c.created { out.push(" DATE_CREATED ${hunter.asked.ticks(ix.created[i])}\r\n") }
+        if c.list { out.push(" FILE_LIST_FILENAME \r\n") }
+        if c.changed { out.push(" DATE_RECENTLY_CHANGED ${hunter.asked.ticks(ix.changed.lookup(id) ?? 0)}\r\n") }
+        out.push(" ${if dir { "FOLDER" } else { "FILE" }} ${hunter.asked.bare(ix.name(id))}\r\n")
+    }
+    out.push("200 End.")
+    say(out)
+}
+
+/// What to do with a line from an FTP program. `known` is the last name and password that were right.
+pub fn answer(ix: hunter.index.Index, line: str, mut s: Session, lock: hunter.asked.Lock, mut known: str, from: hunter.http.Source, mut m: hunter.asked.Memory) -> Reply needs { std.sys.Clock, std.tasks.Tasks, hunter.scan.Files } {
+    let (command, rest) = cut(line)
+    let restart = s.restart
+    s.restart = 0
+    match command {
+        "USER" => {
+            s.user = rest
+            s.inside = lock.secret.is_empty()
+            return say(if s.inside { "230 Logged on." } else { "331 Password required for ${s.user}." })
+        },
+        "PASS" => {
+            s.inside = lock.opens(s.user, rest, mut known)
+            if s.inside { return say("230 Logged on.") }
+            return Reply { text: "530 Login or password incorrect!\r\n", slow: true }
+        },
+        "QUIT" => return Reply { text: "221 Goodbye.\r\n", then: .Close },
+        "AUTH" => return say("502 This connection can't be encrypted."),
+        "FEAT" => return say("211-Features:\r\n MDTM\r\n REST STREAM\r\n SIZE\r\n MLST type*;size*;modify*;\r\n MLSD\r\n EPSV\r\n UTF8\r\n EVERYTHING\r\n211 End"),
+        "OPTS" => return say(if std.text.ascii_upper_str(rest).starts_with("UTF8") { "200 UTF8 mode enabled." } else { "501 Unknown option." }),
+        "SYST" => return say("215 UNIX emulated by Hunter."),
+        "NOOP" | "CLNT" | "ALLO" => return say("200 OK."),
+        _ => {},
+    }
+    if !s.inside { return say("530 Not logged on.") }
+    // Programs such as `ls -la` put switches before the name.
+    let target = if rest.starts_with("-") && (command == "LIST" || command == "NLST") { cut(rest).1 } else { rest.clone() }
+    let path = resolve(s.folder, target)
+    match command {
+        "SITE" => {
+            let (one, more) = cut(rest)
+            if one == "EVERYTHING" { everything(ix, more, mut s, from, mut m) } else { say("502 Unknown command.") }
+        },
+        "EVERYTHING" => everything(ix, rest, mut s, from, mut m),
+        "TYPE" => say("200 Type set."),
+        "MODE" => say(if std.text.ascii_upper_str(rest) == "S" { "200 Mode set." } else { "504 Only stream mode." }),
+        "STRU" => say(if std.text.ascii_upper_str(rest) == "F" { "200 Structure set." } else { "504 Only files." }),
+        "PWD" | "XPWD" => say("257 \"${s.folder.replace("\"", "\"\"")}\" is current directory."),
+        "CWD" | "XCWD" | "CDUP" | "XCUP" => {
+            let to = if command.ends_with("CWD") { path } else { resolve(s.folder, "..") }
+            if to != "/" {
+                let id = entry(ix, to) ?? return say("550 Directory not found.")
+                if !ix.is_dir(id) { return say("550 Directory not found.") }
+            }
+            s.folder = to
+            say("250 CWD successful. \"${s.folder.replace("\"", "\"\"")}\" is current directory.")
+        },
+        "PASV" => Reply { then: .Passive },
+        "EPSV" => if std.text.ascii_upper_str(rest) == "ALL" { say("200 OK.") } else { Reply { then: .Passive6 } },
+        "PORT" | "EPRT" => say("502 Use PASV or EPSV."),
+        "REST" => {
+            s.restart = std.num.parse_u64(rest) ?? 0
+            say("350 Restarting at ${s.restart}.")
+        },
+        "LIST" | "NLST" | "MLSD" => {
+            let ids = inside_of(ix, path) ?? return say("550 File or directory not found.")
+            let now = std.sys.Clock.wall().ns
+            let data = ""
+            for id in ids {
+                let name = hunter.asked.bare(ix.name(id))
+                data.push("${if command == "NLST" { name } else if command == "MLSD" { facts(ix, id, name) } else { long_line(ix, id, name, now) }}\r\n")
+            }
+            Reply { text: "150 Data connection accepted; transfer starting.\r\n", then: .Send, data }
+        },
+        "MLST" => {
+            let id = entry(ix, path) ?? return say("550 File or directory not found.")
+            say("250-Listing\r\n ${facts(ix, id, path)}\r\n250 End")
+        },
+        "SIZE" | "MDTM" | "RETR" => {
+            let id = entry(ix, path) ?? return say("550 File not found.")
+            if ix.is_dir(id) { return say("550 That is a directory.") }
+            if command == "MDTM" { return say("213 ${stamp(ix.modified(id))}") }
+            if command == "RETR" && !from.files { return say("550 Downloading files is switched off.") }
+            let .Some((file, size)) = hunter.http.sendable(ix, id) else { return say("550 That file is gone, or only online.") }
+            if command == "SIZE" { return say("213 $size") }
+            let first = std.num.min(restart, size)
+            Reply { text: "150 Data connection accepted; transfer starting.\r\n", then: .Send, file, from: first, count: size - first }
+        },
+        "ABOR" => say("226 Nothing to stop."),
+        "STOR" | "STOU" | "APPE" | "DELE" | "RMD" | "XRMD" | "MKD" | "XMKD" | "RNFR" | "RNTO" => say("550 Only for reading."),
+        _ => say("502 Unknown command."),
+    }
+}
+
+test "an FTP program can log on, look around and search, but not change anything" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks, hunter.scan.Files } {
+        let ix = hunter.asked.sample()
+        let s = Session {}
+        let m = hunter.asked.Memory {}
+        let known = ""
+        let from = hunter.http.Source { changes: 1 }
+        let lock = hunter.asked.Lock { user: "me", secret: hunter.asked.seal("pw") ?? "" }
+        let talk = Vec<str>.new()
+        for (line, want) in [
+            ("LIST", "530 "), ("EVERYTHING QUERY", "530 "), ("USER me", "331 "), ("PASS no", "530 "), ("PWD", "530 "), ("PASS pw", "230 "), ("PWD", "257 \"/\" ")
+            ("CWD c:/docs", "250 CWD successful. \"/c:/docs\""), ("CWD nope", "550 "), ("CWD A.txt", "550 "), ("LIST -la", "150 "), ("MDTM a.txt", "213 20241231235900"), ("MLST a.txt", "250-Listing\r\n type=file;size=9;modify=20241231235900; /c:/docs/a.txt")
+            ("CDUP", "250 CWD successful. \"/c:\""), ("CWD ../../..", "250 CWD successful. \"/\""), ("RETR /C:/none", "550 "), ("DELE /C:/Docs/A.txt", "550 Only"), ("PORT 1,2,3,4,5,6", "502 ")
+            ("EVERYTHING SEARCH txt", "200 SEARCH set to (txt)."), ("SITE EVERYTHING PATH_COLUMN 1", "200 "), ("SITE EVERYTHING SORT SIZE_DESCENDING", "200 "), ("EVERYTHING SORT SIDEWAYS", "500 "), ("EVERYTHING COUNT 1", "200 ")
+            ("EVERYTHING QUERY", "200-Query results\r\n RESULT_COUNT 4\r\n PATH C:\\Docs\r\n FILE A.txt\r\n200 End.\r\n")
+            ("EVERYTHING FILTER_SEARCH b|c", "200 "), ("EVERYTHING FILTER_CASE 1", "200 "), ("EVERYTHING QUERY", "200-Query results\r\n RESULT_COUNT 2\r\n PATH C:\\Docs\r\n FILE b.txt\r\n200 End.\r\n")
+            ("EVERYTHING SEARCH ^c", "200 "), ("EVERYTHING REGEX 1", "200 "), ("EVERYTHING QUERY", "200-Query results\r\n RESULT_COUNT 1\r\n PATH C:\\Docs\r\n FILE c.txt\r\n200 End.\r\n")
+        ] {
+            let got = answer(ix, line, mut s, lock, mut known, from, mut m)
+            if !got.text.starts_with(want) { talk.push("$line: ${got.text}") }
+        }
+        assert std.text.join(talk, "\n") == ""
+        let listing = answer(ix, "LIST /C:/Docs", mut s, lock, mut known, from, mut m)
+        assert listing.then == .Send && listing.data.starts_with("-r--r--r-- 1 ftp ftp             9 Dec 31 ") && listing.data.contains(" A.txt\r\n")
+        assert answer(ix, "LIST", mut s, lock, mut known, from, mut m).data.contains(" C:\r\n")
+    }
+}

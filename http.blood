@@ -1,0 +1,354 @@
+/// Searching from a web browser. The addresses and the JSON are those of Everything's HTTP server, so programs made for it
+/// work here too. This only turns a request into an answer; serve.blood does the talking.
+namespace hunter.http
+
+const ROWS: u64 = 32
+/// No answer holds more results than this.
+const MOST_ROWS: u64 = 1000000
+
+pub struct Request {
+    method: str = ""
+    /// Decoded, such as `/C:/Users`.
+    path: str = ""
+    asks: Vec<(str, str)> = []
+    host: str = ""
+    user: str = ""
+    password: str = ""
+    range: str = ""
+}
+
+pub struct Reply {
+    head: str = ""
+    body: str = ""
+    /// Part of a file that follows. Empty for none.
+    file: str = ""
+    from: u64 = 0
+    count: u64 = 0
+    /// Answer late, to slow down guessing.
+    slow: bool = false
+}
+
+/// `None` for something that isn't a request.
+pub fn read(text: str) -> Option<Request> {
+    let lines = Vec<str>.new()
+    for line in text.split("\n") { lines.push(line.trim().clone()) }
+    if lines.is_empty() { return .None }
+    let first = Vec<str>.new()
+    for part in lines[0].split(" ") { first.push(part.clone()) }
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") || !first[1].starts_with("/") { return .None }
+    let r = Request { method: first[0].clone() }
+    let cut = std.text.find(first[1], "?") ?? first[1].len()
+    std.enc.push_percent_decode_lossy(mut r.path, first[1][0..cut])
+    if cut < first[1].len() {
+        for raw in first[1][cut + 1..first[1].len()].clone().split("&") {
+            let pair = raw.clone()
+            let at = std.text.find(pair, "=") ?? pair.len()
+            let value = ""
+            if at < pair.len() { std.enc.push_percent_decode_form_lossy(mut value, pair[at + 1..pair.len()]) }
+            r.asks.push((std.text.ascii_lower_str(pair[0..at].clone()), value))
+        }
+    }
+    for line in lines {
+        let at = std.text.find(line, ":") ?? continue
+        let name = std.text.ascii_lower_str(line[0..at].clone())
+        let value = line[at + 1..line.len()].trim()
+        if name == "host" { r.host = std.text.ascii_lower_str(value) }
+        else if name == "range" { r.range = value.clone() }
+        else if name == "authorization" && std.text.ascii_lower_str(value).starts_with("basic ") {
+            let code: [u8] = value[6..value.len()].trim()
+            let plain = std.enc.base64_decode_vec(code, .Standard) ?? continue
+            let both = std.text.from_utf8_lossy(plain)
+            let colon = std.text.find(both, ":") ?? continue
+            r.user = both[0..colon].clone()
+            r.password = both[colon + 1..both.len()].clone()
+        }
+    }
+    .Some(r)
+}
+
+fn Request.ask(r: Request, long: str, short: str) -> Option<str> {
+    for (name, value) in r.asks { if name == long || name == short { return .Some(value.clone()) } }
+    .None
+}
+
+fn Request.is_on(r: Request, long: str, short: str) -> bool { match r.ask(long, short) { .Some(v) => v != "0" && !v.is_empty(), .None => false } }
+
+fn Request.number(r: Request, long: str, short: str, usual: u64) -> u64 { std.num.parse_u64(r.ask(long, short) ?? "") ?? usual }
+
+/// Whether the browser believes it is talking to this very computer. A web page elsewhere can make a name of its own point
+/// here and then read the answers; those requests still carry that name.
+pub fn Request.is_for_here(r: Request) -> bool {
+    let name = if r.host.starts_with("[") { r.host[0..(std.text.find(r.host, "]") ?? 0)].clone() } else { r.host[0..(std.text.find(r.host, ":") ?? r.host.len())].clone() }
+    name == "localhost" || name == "127.0.0.1" || name == "[::1"
+}
+
+/// Text that can go anywhere in a page.
+pub fn safe(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;") }
+
+/// The address of a file or folder here.
+pub fn address(path: str) -> str {
+    let out = "/"
+    let d: [u8] = path
+    for b in d {
+        let plain = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126 || b == 58
+        if b == 92 { out.push("/") } else if plain { out.push_byte(b) } else { out.push("%${std.enc.hex_str_in([b], .Upper)}") }
+    }
+    out
+}
+
+fn json_text(text: str) -> str { std.json.encode(text) }
+
+const GUARDS: str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nConnection: close\r\n"
+/// Pages have no scripts, and load nothing from anywhere.
+const PAGE_GUARDS: str = "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'\r\n"
+
+fn sent(status: str, kind: str, extra: str, move body: str) -> Reply {
+    Reply { head: "HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n$GUARDS$extra\r\n", body }
+}
+
+fn html(status: str, move body: str) -> Reply { sent(status, "text/html; charset=utf-8", PAGE_GUARDS, move body) }
+
+fn problem(status: str, text: str, t: hunter.theme.Theme) -> Reply { html(status, page("Hunter", t, "<p class=quiet>${safe(text)}</p><p><a href=\"/\">Search</a></p>")) }
+
+/// Ask for a name and password.
+pub fn locked(wrong: bool) -> Reply {
+    let r = sent("401 Unauthorized", "text/plain; charset=utf-8", "WWW-Authenticate: Basic realm=\"Hunter\", charset=\"UTF-8\"\r\n", "Name and password needed\n")
+    r.slow = wrong
+    r
+}
+
+pub fn misdirected() -> Reply { sent("421 Misdirected Request", "text/plain; charset=utf-8", "", "Open this as http://localhost\n") }
+
+pub fn unreadable() -> Reply { sent("400 Bad Request", "text/plain; charset=utf-8", "", "That request can't be read\n") }
+
+fn color(rgb: u32) -> str { "#${hunter.theme.hex(rgb).replace("#", "")}" }
+
+fn page(title: str, t: hunter.theme.Theme, body: str) -> str {
+    let out = "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>${safe(title)}</title><style>"
+    out.push("*{box-sizing:border-box}body{margin:0;padding:20px;font:15px/1.5 'Segoe UI',system-ui,sans-serif;background:${color(t.background)};color:${color(t.text)}}")
+    out.push("main{max-width:1100px;margin:auto}a{color:inherit;text-decoration:none}a:hover{color:${color(t.accent)}}.quiet,th{color:${color(t.muted)}}")
+    out.push("input{width:100%;padding:11px 14px;font:inherit;color:inherit;background:${color(t.surface)};border:1px solid ${color(t.border)};border-radius:8px;outline:0}input:focus{border-color:${color(t.accent)}}")
+    out.push("table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:5px 8px;text-align:left;font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}tr:hover td{background:${color(t.surface)}}")
+    out.push(".n{width:90px;text-align:right}.d{width:150px}nav{display:flex;gap:18px;margin-top:14px}@media(max-width:720px){.d,.f{display:none}}</style><main>")
+    out.push(body)
+    out.push("</main></html>")
+    out
+}
+
+fn search_box(text: str) -> str {
+    "<form action=\"/\"><input name=search value=\"${safe(text)}\" placeholder=\"Search files and folders\" autofocus autocomplete=off></form>"
+}
+
+/// The address of the same search, sorted or continued differently.
+fn again(r: Request, sort: str, up: bool, from: u64) -> str {
+    let out = "/?search="
+    let text: [u8] = r.ask("search", "s") ?? r.ask("q", "q") ?? ""
+    for b in text {
+        if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) { out.push_byte(b) } else { out.push("%${std.enc.hex_str_in([b], .Upper)}") }
+    }
+    for (long, short) in [("case", "i"), ("wholeword", "w"), ("path", "p"), ("regex", "r"), ("diacritics", "m")] { if r.is_on(long, short) { out.push("&amp;$long=1") } }
+    out.push("&amp;sort=$sort&amp;ascending=${if up { "1" } else { "0" }}&amp;offset=$from&amp;count=${r.number("count", "c", ROWS)}")
+    out
+}
+
+fn row(ix: hunter.index.Index, id: u32, with_folder: bool) -> str needs { std.sys.Clock } {
+    let path = ix.path(id)
+    let dir = ix.is_dir(id)
+    let folder = ix.folder(id)
+    let out = "<tr><td><a href=\"${address(path)}\">${safe(ix.name(id))}${if dir && !path.ends_with("\\") { "\\" } else { "" }}</a>"
+    if with_folder { out.push("<td class=f><a class=quiet href=\"${address(folder)}\">${safe(folder)}</a>") }
+    out.push("<td class=\"n quiet\">${if dir { "" } else { hunter.order.size_text(ix.size(id)) }}<td class=\"d quiet\">${hunter.order.local_text(ix.modified(id))}")
+    out
+}
+
+fn sort_of(name: str) -> hunter.order.By {
+    if name == "path" { .Folder } else if name == "size" { .Size } else if name == "date_modified" { .Modified } else { .Name }
+}
+
+fn json(ix: hunter.index.Index, r: Request, total: u64, ids: Vec<u32>) -> Reply {
+    let (path, size, time) = (r.is_on("path_column", "path_column"), r.is_on("size_column", "size_column"), r.is_on("date_modified_column", "date_modified_column"))
+    let out = "{\"totalResults\":$total,\"results\":["
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if i > 0 { out.push(",") }
+        out.push("\n{\"type\":\"${if ix.is_dir(id) { "folder" } else { "file" }}\",\"name\":${json_text(hunter.asked.bare(ix.name(id)))}")
+        if path { out.push(",\"path\":${json_text(hunter.asked.bare(ix.folder(id)))}") }
+        if size { out.push(",\"size\":\"${if ix.is_dir(id) { "" } else { "${ix.size(id)}" }}\"") }
+        if time { out.push(",\"date_modified\":\"${if ix.modified(id) == 0 { "" } else { "${hunter.asked.ticks(ix.modified(id))}" }}\"") }
+        out.push("}")
+    }
+    out.push("]}\n")
+    sent("200 OK", "application/json; charset=utf-8", "", out)
+}
+
+/// The files searched here, and how: everything an answer depends on besides the request.
+pub struct Source {
+    words: Vec<hunter.query.Macro> = []
+    here: hunter.query.Habits = hunter.query.Habits {}
+    changes: u64 = 0
+    theme: hunter.theme.Theme = hunter.theme.DARK
+    /// Whether files can be downloaded.
+    files: bool = true
+}
+
+/// Answer a request that was let in.
+pub fn answer(ix: hunter.index.Index, r: Request, from: Source, mut m: hunter.asked.Memory) -> Reply needs { std.sys.Clock, std.tasks.Tasks, hunter.scan.Files } {
+    if r.method != "GET" && r.method != "HEAD" { return sent("405 Method Not Allowed", "text/plain; charset=utf-8", "Allow: GET, HEAD\r\n", "Only for reading\n") }
+    let reply = if r.path == "/" { results(ix, r, from, mut m) } else { item(ix, r, from) }
+    if r.method == "HEAD" {
+        reply.body = ""
+        reply.file = ""
+    }
+    reply
+}
+
+fn results(ix: hunter.index.Index, r: Request, from: Source, mut m: hunter.asked.Memory) -> Reply needs { std.sys.Clock, std.tasks.Tasks } {
+    let text = r.ask("search", "s") ?? r.ask("q", "q") ?? ""
+    let wants_json = r.is_on("json", "j")
+    let t = from.theme
+    if text.is_empty() && !wants_json {
+        let out = "${search_box("")}<table><tr><th>Drives and folders"
+        for root in ix.roots { if ix.is_live(root) { out.push("<tr><td><a href=\"${address(ix.path(root))}\">${safe(ix.path(root))}</a>") } }
+        out.push("</table>")
+        return html("200 OK", page("Hunter", t, out))
+    }
+    let sort = r.ask("sort", "sort") ?? "name"
+    let up = r.ask("ascending", "ascending") != .Some("0")
+    let count = std.num.min(r.number("count", "c", if wants_json { MOST_ROWS } else { ROWS }), MOST_ROWS)
+    let wish = hunter.asked.Wish {
+        text: text.clone(), case: r.is_on("case", "i"), word: r.is_on("wholeword", "w"), path: r.is_on("path", "p"), accents: r.is_on("diacritics", "m"), regex: r.is_on("regex", "r")
+        by: sort_of(sort), down: !up, from: r.number("offset", "o", 0), most: count
+    }
+    let a = hunter.asked.run(ix, wish, from.words, from.here, from.changes, mut m)
+    if wants_json { return json(ix, r, a.total, a.ids) }
+    let out = search_box(text)
+    out.push("<p class=quiet>${if a.total == 1 { "1 result" } else { "${a.total} results" }}${if a.note.is_empty() { "" } else { ". ${safe(a.note)}" }}</p><table><tr>")
+    for (name, label, class) in [("name", "Name", ""), ("path", "Folder", "f"), ("size", "Size", "n"), ("date_modified", "Modified", "d")] {
+        let now = name == sort
+        out.push("<th class=\"$class\"><a href=\"${again(r, name, if now { !up } else { name != "size" && name != "date_modified" }, 0)}\">$label${if !now { "" } else if up { " &uarr;" } else { " &darr;" }}</a>")
+    }
+    for id in a.ids { out.push(row(ix, id, true)) }
+    out.push("</table><nav>")
+    if wish.from > 0 { out.push("<a href=\"${again(r, sort, up, wish.from - std.num.min(count, wish.from))}\">Previous</a>") }
+    if wish.from + a.ids.len() < a.total && count > 0 { out.push("<a href=\"${again(r, sort, up, wish.from + count)}\">Next</a>") }
+    out.push("</nav>")
+    html("200 OK", page("$text - Hunter", t, out))
+}
+
+/// Whether this comes from a file list. Such a list can name any file at all, and only says what was there once.
+pub fn is_listed(ix: hunter.index.Index, id: u32) -> bool {
+    let at = id
+    while ix.parent(at) != hunter.index.NO_PARENT { at = ix.parent(at) }
+    ix.is_list(at)
+}
+
+/// The path of a file that may be sent, with its size now. The index alone decides which files those are.
+pub fn sendable(ix: hunter.index.Index, id: u32) -> Option<(str, u64)> needs { hunter.scan.Files } {
+    if ix.is_dir(id) || is_listed(ix, id) { return .None }
+    let path = ix.path(id)
+    let .There { found } = hunter.scan.look(path) else { return .None }
+    if found.dir || (found.facts.attributes & hunter.inside.ATTR_ONLINE_ONLY) != 0 { return .None }
+    let long = hunter.scan.no_path()
+    if !hunter.scan.set_exact(mut long, path) { return .None }
+    .Some((path, found.facts.size))
+}
+
+/// Kinds a browser can show by itself. Pages and drawings that could hold scripts come as plain text.
+const KINDS: [(str, str); 24] = [
+    ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("png", "image/png"), ("gif", "image/gif"), ("webp", "image/webp"), ("bmp", "image/bmp"), ("ico", "image/x-icon"), ("avif", "image/avif")
+    ("mp4", "video/mp4"), ("m4v", "video/mp4"), ("webm", "video/webm"), ("mp3", "audio/mpeg"), ("m4a", "audio/mp4"), ("flac", "audio/flac"), ("wav", "audio/wav"), ("ogg", "audio/ogg")
+    ("pdf", "application/pdf"), ("txt", "text/plain; charset=utf-8"), ("md", "text/plain; charset=utf-8"), ("log", "text/plain; charset=utf-8")
+    ("html", "text/plain; charset=utf-8"), ("svg", "text/plain; charset=utf-8"), ("xml", "text/plain; charset=utf-8"), ("json", "text/plain; charset=utf-8")
+]
+
+fn kind_of(extension: str) -> str {
+    for (one, kind) in KINDS { if one == extension { return kind.clone() } }
+    "application/octet-stream"
+}
+
+/// First byte and count from a header such as `bytes=0-99`. `None` when it should be ignored; a count of 0 is unusable.
+fn span(range: str, size: u64) -> Option<(u64, u64)> {
+    if !range.starts_with("bytes=") || range.contains(",") { return .None }
+    let text = range[6..range.len()]
+    let dash = std.text.find(text, "-") ?? return .None
+    let last: Option<u64> = try std.num.parse_u64(text[dash + 1..text.len()])
+    if dash == 0 {
+        let count = std.num.min(last ?? return .None, size)
+        return .Some((size - count, count))
+    }
+    let first = std.num.parse_u64(text[0..dash]) ?? return .None
+    if first >= size { return .Some((0, 0)) }
+    if dash + 1 < text.len() && last is .None { return .None }
+    let end = std.num.min(last ?? size - 1, size - 1)
+    if end < first { return .None }
+    .Some((first, end - first + 1))
+}
+
+/// A folder's contents, or a file itself.
+fn item(ix: hunter.index.Index, r: Request, from: Source) -> Reply needs { std.sys.Clock, hunter.scan.Files } {
+    let t = from.theme
+    let path = r.path[1..r.path.len()].clone().replace("/", "\\")
+    let .Some(id) = hunter.asked.find(ix, path) else { return problem("404 Not Found", "Nothing here is called ${r.path}", t) }
+    if ix.is_dir(id) {
+        let ids = hunter.asked.inside(ix, id)
+        if r.is_on("json", "j") { return json(ix, r, ids.len(), ids) }
+        let out = "${search_box("")}<p>"
+        // Every folder on the way is a link.
+        let at = id
+        let way = "<b>${safe(ix.name(id))}</b>"
+        while ix.parent(at) != hunter.index.NO_PARENT {
+            at = ix.parent(at)
+            way = "<a class=quiet href=\"${address(ix.path(at))}\">${safe(hunter.asked.bare(ix.name(at)))}</a> <span class=quiet>\\</span> $way"
+        }
+        out.push("$way</p><table><tr><th>Name<th class=n>Size<th class=d>Modified")
+        for one in ids { out.push(row(ix, one, false)) }
+        out.push("</table>")
+        return html("200 OK", page("$path - Hunter", t, out))
+    }
+    if !from.files { return problem("403 Forbidden", "Downloading files is switched off in Hunter's settings", t) }
+    let .Some((file, size)) = sendable(ix, id) else { return problem("404 Not Found", "That file is gone, or only online", t) }
+    let kind = kind_of(hunter.columns.extension(ix, id))
+    let name = address(ix.name(id))
+    // The browser saves what it can't show under the file's own name.
+    let head = "Content-Type: $kind\r\nAccept-Ranges: bytes\r\nContent-Disposition: ${if kind == "application/octet-stream" { "attachment" } else { "inline" }}; filename*=UTF-8''${name[1..name.len()]}\r\n$GUARDS"
+    if span(r.range, size) is .Some((first, count)) {
+        if count == 0 { return sent("416 Range Not Satisfiable", "text/plain; charset=utf-8", "Content-Range: bytes */$size\r\n", "The file isn't that long\n") }
+        return Reply { head: "HTTP/1.1 206 Partial Content\r\nContent-Length: $count\r\nContent-Range: bytes $first-${first + count - 1}/$size\r\n$head\r\n", file, from: first, count }
+    }
+    Reply { head: "HTTP/1.1 200 OK\r\nContent-Length: $size\r\n$head\r\n", file, count: size }
+}
+
+fn asking(line: str) -> Request { read("GET $line HTTP/1.1\r\nHost: localhost:80\r\n\r\n") ?? Request {} }
+
+test "requests are taken apart, and odd ones refused" {
+    let r = read("GET /C%3A/a%20b?s=x+y%26&J=1 HTTP/1.1\r\nHost: LocalHost:8080\r\nAuthorization: Basic bWU6cDp3\r\nRange: bytes=1-2\r\n\r\n") ?? Request {}
+    assert r.path == "/C:/a b" && r.ask("search", "s") == .Some("x y&") && r.is_on("json", "j") && r.user == "me" && r.password == "p:w" && r.range == "bytes=1-2" && r.is_for_here()
+    for (host, good) in [("127.0.0.1:81", true), ("[::1]:81", true), ("evil.example", false), ("localhost.evil.example", false), ("", false)] { assert (Request { host: host.clone() }).is_for_here() == good }
+    for bad in ["", "GET", "GET / FTP/1.1", "GET http://x/ HTTP/1.1", "\r\n\r\n"] { assert read(bad) is .None }
+}
+
+test "parts of files are counted right" {
+    assert span("bytes=0-0", 10) == .Some((0, 1)) && span("bytes=5-", 10) == .Some((5, 5)) && span("bytes=-3", 10) == .Some((7, 3)) && span("bytes=2-99", 10) == .Some((2, 8))
+    assert span("bytes=10-", 10) == .Some((0, 0)) && span("bytes=-0", 10) == .Some((10, 0)) && span("bytes=0-", 0) == .Some((0, 0))
+    for bad in ["", "bytes=", "bytes=a-b", "bytes=5-2", "bytes=1-x", "bytes=0-1,3-4", "lines=1-2"] { assert span(bad, 10) is .None }
+}
+
+test "names can't break out of a page, an address or JSON" {
+    assert safe("<script>'\"&") == "&lt;script&gt;&#39;&quot;&amp;"
+    assert address("C:\\a b\\#1?.txt") == "/C:/a%20b/%231%3F.txt"
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, hunter.scan.Files } {
+        let ix = hunter.asked.sample()
+        let _ = ix.add("<b>&'txt.txt", 1, false)
+        let m = hunter.asked.Memory {}
+        let got = answer(ix, asking("/?s=%3Cb%3E%26"), Source { changes: 1 }, mut m)
+        assert got.head.starts_with("HTTP/1.1 200 OK") && !got.body.contains("<b>&'") && got.body.contains("&lt;b&gt;&amp;&#39;txt.txt")
+        let listing = answer(ix, asking("/C:/docs?json=1&size_column=1&path_column=1"), Source { changes: 1 }, mut m)
+        assert listing.body.contains("{\"totalResults\":4,") && listing.body.contains("{\"type\":\"file\",\"name\":\"A.txt\",\"path\":\"C:\\\\Docs\",\"size\":\"9\"}")
+        assert answer(ix, asking("/D:/x"), Source {}, mut m).head.contains(" 404 ")
+        // Only what is in the index, and not even that when downloads are off.
+        assert answer(ix, asking("/C:/Docs/../Docs/A.txt"), Source {}, mut m).head.contains(" 404 ") && answer(ix, asking("/C:/Docs/A.txt"), Source { files: false }, mut m).head.contains(" 403 ")
+        assert answer(ix, Request { method: "POST", path: "/" }, Source {}, mut m).head.contains(" 405 ")
+        let page_two = answer(ix, asking("/?search=txt&count=2&offset=2&sort=size&ascending=0"), Source { changes: 1 }, mut m)
+        assert page_two.body.contains("5 results") && page_two.body.contains("offset=0") && page_two.body.contains("offset=4") && page_two.body.contains("&darr;")
+    }
+}

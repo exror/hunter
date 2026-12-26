@@ -96,6 +96,34 @@ pub fn sort(ix: hunter.index.Index, mut hits: Vec<u32>, by: By, down: bool, type
     for i in 0..rows.len() { hits[i] = rows[i].1 }
 }
 
+const PART: u64 = 32768
+
+/// The first `most` of these in order. Sorting only what is needed keeps a page of a million results quick.
+pub fn best(ix: hunter.index.Index, hits: Vec<u32>, by: By, down: bool, most: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let types = Map<str, str>.new()
+    let out = Vec<u32>.new()
+    if hits.len() <= PART || most > hits.len() / 8 {
+        out.append_copy(hits)
+    } else {
+        let starts = Vec<u64>.new()
+        let at: u64 = 0
+        while at < hits.len() {
+            starts.push(at)
+            at = at + PART
+        }
+        let parts = std.tasks.par_map_dynamic(starts.view_of(), 1, { from =>
+            let part = hits[from..std.num.min(from + PART, hits.len())].to_vec()
+            sort(ix, mut part, by, down, types)
+            part.truncate(std.num.min(most, part.len()))
+            part
+        })
+        for part in parts { out.append_copy(part) }
+    }
+    sort(ix, mut out, by, down, types)
+    out.truncate(std.num.min(most, out.len()))
+    out
+}
+
 fn settle(first: std.Ordering, down: bool, a: u32, b: u32) -> std.Ordering {
     match first {
         .Equal => by_id(a, b),

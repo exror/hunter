@@ -39,6 +39,7 @@ pub extern service Desktop {
     fn send(window: u64, message: u32, w: u64, l: u64) -> i64 = "SendMessageW";
     fn set_foreground(window: u64) -> i32 = "SetForegroundWindow";
     fn set_attribute(window: u64, attribute: u32, mut value: u32, size: u32) -> i32 = "DwmSetWindowAttribute";
+    fn foreground() -> u64 = "GetForegroundWindow";
     fn is_minimized(window: u64) -> i32 = "IsIconic";
     fn show(window: u64, how: i32) -> i32 = "ShowWindow";
 }
@@ -147,6 +148,15 @@ pub fn show_own(title: str) needs { Desktop } {
     let .Some(window) = own_window(title) else { return }
     if Desktop.is_minimized(window) != 0 { let _ = Desktop.show(window, RESTORE) }
     let _ = Desktop.set_foreground(window)
+}
+
+/// Whether the user is likely looking at a window.
+@derive(Copy, Eq)
+pub enum Sight { InFront, Behind, Minimized }
+
+pub fn sight_of(title: str) -> Sight needs { Desktop } {
+    let .Some(window) = own_window(title) else { return .Behind }
+    if Desktop.is_minimized(window) != 0 { .Minimized } else if Desktop.foreground() == window { .InFront } else { .Behind }
 }
 
 const IMAGE_ICON: u32 = 1

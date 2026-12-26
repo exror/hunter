@@ -1,0 +1,255 @@
+/// Searches that don't come from Hunter's own windows: from a browser, an FTP program or a program made for Everything.
+namespace hunter.asked
+
+/// Page through results without sorting everything: this many rows are sorted at first, more only when asked for.
+const FIRST_ROWS: u64 = 2000
+
+/// What was asked for. Only the switches given here count, not those in Settings, so programs get what they expect.
+pub struct Wish {
+    text: str = ""
+    case: bool = false
+    word: bool = false
+    path: bool = false
+    accents: bool = false
+    regex: bool = false
+    by: hunter.order.By = hunter.order.By.Name
+    down: bool = false
+    from: u64 = 0
+    most: u64 = 4294967295
+}
+
+/// Part of a search, and how it is read, put together from switches.
+pub struct Part { text: str = "", case: bool = false, word: bool = false, path: bool = false, accents: bool = false, regex: bool = false }
+
+/// Written so that it means the same next to anything else.
+pub fn Part.group(p: Part) -> str {
+    let out = ""
+    for (on, name) in [(p.case, "case:"), (p.word, "ww:"), (p.path, "path:"), (p.accents, "diacritics:")] { if on { out.push(name) } }
+    // A name can't hold a quote, so neither can a pattern that finds one.
+    out.push(if p.regex { "regex:\"${p.text.replace("\"", "")}\"" } else { "<${p.text}>" })
+    out
+}
+
+pub struct Answer {
+    /// How many there are in all, and how many of those are folders.
+    total: u64 = 0
+    folders: u64 = 0
+    /// The ones asked for, in order.
+    ids: Vec<u32> = []
+    /// What is wrong with the search, or missing from the results. Empty when all is well.
+    note: str = ""
+}
+
+/// The last search. Programs ask for the same one again to get its next page.
+pub struct Memory {
+    key: str = ""
+    /// What the index held then. See `window.State.changes`.
+    changes: u64 = 0
+    hits: Vec<u32> = []
+    folders: u64 = 0
+    /// The first of `hits`, in this order.
+    sorted: Vec<u32> = []
+    by: hunter.order.By = hunter.order.By.Found
+    down: bool = false
+    note: str = ""
+}
+
+/// `words` and `here` are the user's own search words, and the calendar and folders of this computer.
+pub fn run(ix: hunter.index.Index, wish: Wish, words: Vec<hunter.query.Macro>, here: hunter.query.Habits, changes: u64, mut m: Memory) -> Answer needs { std.sys.Clock, std.tasks.Tasks } {
+    let key = "${wish.case}${wish.word}${wish.path}${wish.accents}${wish.regex}${wish.text}"
+    if key != m.key || changes != m.changes || changes == 0 {
+        m = Memory { key, changes }
+        let habits = hunter.query.Habits { case: wish.case, word: wish.word, path: wish.path, accents: wish.accents, macros: words.clone(), folders: here.folders.clone(), now: here.now }
+        // Programs made for Everything expect all of the text to be one pattern, unlike in Hunter's own window.
+        let pattern = wish.regex && !wish.text.is_empty()
+        try {
+            let q = hunter.query.read(if pattern { Part { text: wish.text.clone(), regex: true }.group() } else { closed(wish.text) }, habits)?
+            let found = hunter.catalog.search(ix, q)
+            m.hits = found.sure.clone()
+            // Reading files takes far longer than anyone waits for an answer, and would hold up the window.
+            if !found.maybe.is_empty() { m.note = "Searching inside files only works in Hunter's own window" }
+            if q.most > 0 { m.hits.truncate(std.num.min(q.most, m.hits.len())) }
+        } catch {
+            hunter.query.Unfinished { why, .. } => { m.note = if why.is_empty() { "That search isn't finished" } else { why } },
+        }
+        for id in m.hits { if ix.is_dir(id) { m.folders = m.folders + 1 } }
+    }
+    let total = m.hits.len()
+    let a = Answer { total, folders: m.folders, note: m.note.clone() }
+    let from = std.num.min(wish.from, total)
+    let end = std.num.min(from + std.num.min(wish.most, total), total)
+    if from == end { return a }
+    if m.sorted.len() < end || m.by != wish.by || m.down != wish.down {
+        m.sorted = first_rows(ix, wish, end, m)
+        m.by = wish.by
+        m.down = wish.down
+    }
+    a.ids = m.sorted[from..end].to_vec()
+    a
+}
+
+/// The search with quotes and groups closed that were left open. Nobody is still typing it, and Everything does the same.
+fn closed(text: str) -> str {
+    let d: [u8] = text
+    let deep: u64 = 0
+    let quoted = false
+    for i in 0..d.len {
+        if d[i] == 34 { quoted = !quoted }
+        // After a colon these compare, as in `size:>1mb`.
+        if quoted || (i > 0 && (d[i - 1] == 58 || d[i - 1] == 60 || d[i - 1] == 62) && d[i] != 34) { continue }
+        if d[i] == 60 { deep = deep + 1 }
+        if d[i] == 62 && deep > 0 { deep = deep - 1 }
+    }
+    "$text${if quoted { "\"" } else { "" }}${std.text.repeat(">", deep)}"
+}
+
+/// The first `count` results in the order asked for, or more.
+fn first_rows(ix: hunter.index.Index, wish: Wish, count: u64, m: Memory) -> Vec<u32> needs { std.tasks.Tasks } {
+    let most = std.num.min(std.num.max(count, FIRST_ROWS), m.hits.len())
+    if wish.by == .Name {
+        // Like Everything, folders before files.
+        let folders = Vec<u32>.with_capacity(m.folders)
+        let files = Vec<u32>.with_capacity(m.hits.len() - m.folders)
+        for id in m.hits { if ix.is_dir(id) { folders.push(id) } else { files.push(id) } }
+        let (one, two) = if wish.down { (files, folders) } else { (folders, files) }
+        let rows = hunter.order.best(ix, one, wish.by, wish.down, most)
+        if rows.len() < most { rows.append_copy(hunter.order.best(ix, two, wish.by, wish.down, most - rows.len())) }
+        rows
+    } else { hunter.order.best(ix, m.hits, wish.by, wish.down, most) }
+}
+
+/// The entry with this path. `None` when it isn't in the index.
+pub fn find(ix: hunter.index.Index, path: str) -> Option<u32> {
+    let low = hunter.fold.text(path)
+    // A drive is called C: or C:\, depending on how it was added.
+    let other = if low.ends_with("\\") { low[0..low.len() - 1].clone() } else { "$low\\" }
+    for (_, id) in hunter.recent.find(ix, [low, other]) { return .Some(id) }
+    .None
+}
+
+/// Everything directly in a folder: folders first, both by name.
+pub fn inside(ix: hunter.index.Index, folder: u32) -> Vec<u32> {
+    let folders = Vec<u32>.new()
+    let files = Vec<u32>.new()
+    for i in 0..ix.len() {
+        if !ix.live[i] || ix.parents[i] != folder { continue }
+        if ix.dirs[i] { folders.push(i.to_u32()) } else { files.push(i.to_u32()) }
+    }
+    let none = Map<str, str>.new()
+    hunter.order.sort(ix, mut folders, .Name, false, none)
+    hunter.order.sort(ix, mut files, .Name, false, none)
+    folders.append_copy(files)
+    folders
+}
+
+/// A path without the backslash that ends a drive's.
+pub fn bare(path: str) -> str { if path.ends_with("\\") { path[0..path.len() - 1].clone() } else { path.clone() } }
+
+/// A time as Windows counts it: 100 ns steps since 1601. 0 when unknown.
+pub fn ticks(ns: i64) -> u64 { if ns == 0 { 0 } else { (ns / 100 + 116444736000000000).to_u64() } }
+
+/// What the user set in Settings, against which a name and password are checked.
+pub struct Lock {
+    user: str = ""
+    /// Salt and hash. Empty when anyone may come in, which only this computer can.
+    secret: str = ""
+}
+
+/// How often the password is hashed, so that guessing from a stolen settings file is slow.
+const ROUNDS: u64 = 20000
+
+fn stretch(password: str, salt: [u8]) -> str {
+    let key: [u8] = password
+    let block = Vec<u8>.new()
+    for b in salt { block.push(b) }
+    block.push_u32_be(1)
+    let last = std.crypto.hmac_sha256(key, block)
+    let out = last
+    // PBKDF2 with a single block.
+    for _ in 1..ROUNDS {
+        last = std.crypto.hmac_sha256(key, last)
+        for i in 0u64..32 { out[i] = out[i] ^ last[i] }
+    }
+    std.enc.hex_str(out)
+}
+
+/// What to keep in Settings instead of the password itself.
+pub fn seal(password: str) -> Option<str> needs { std.sys.Random } {
+    let salt: Option<Vec<u8>> = try std.sys.Random.bytes(16)
+    let .Some(s) = salt else { return .None }
+    .Some("${std.enc.hex_str(s)}:${stretch(password, s)}")
+}
+
+/// Whether this name and password open the lock. `known` remembers the last ones that did: hashing takes a few ms.
+pub fn Lock.opens(l: Lock, user: str, password: str, mut known: str) -> bool {
+    if l.secret.is_empty() { return true }
+    let given = "$user\n$password\n${l.user}\n${l.secret}"
+    if given == known { return true }
+    let cut = std.text.find(l.secret, ":") ?? return false
+    let salt = std.enc.hex_decode_vec(l.secret[0..cut]) ?? return false
+    let a: [u8] = stretch(password, salt)
+    let b: [u8] = l.secret[cut + 1..l.secret.len()]
+    if a.len != b.len { return false }
+    // Always look at every byte, so the time taken says nothing about how much was right.
+    let differs: u8 = 0
+    for i in 0..a.len { differs = differs | (a[i] ^ b[i]) }
+    if differs != 0 || user != l.user { return false }
+    known = given
+    true
+}
+
+fn sample() -> hunter.index.Index {
+    let ix = hunter.index.Index.new()
+    let root = ix.add("C:\\", hunter.index.NO_PARENT, true)
+    ix.roots.push(root)
+    let docs = ix.add("Docs", root, true)
+    for (name, size) in [("b.txt", 5u64), ("A.txt", 9u64), ("c.txt", 1u64)] {
+        let id = ix.add(name, docs, false)
+        ix.set_facts(id, hunter.index.Facts { size, modified: 1735689540000000000 })
+    }
+    let _ = ix.add("txt files", root, true)
+    ix
+}
+
+fn names(ix: hunter.index.Index, ids: Vec<u32>) -> str {
+    let out = Vec<str>.new()
+    for id in ids { out.push(ix.name(id)) }
+    std.text.join(out, ",")
+}
+
+test "outside searches are sorted, paged and remembered until the index changes" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let ix = sample()
+        let m = Memory {}
+        let here = hunter.query.Habits {}
+        let a = run(ix, Wish { text: "txt" }, [], here, 1, mut m)
+        assert a.total == 4 && a.folders == 1 && names(ix, a.ids) == "txt files,A.txt,b.txt,c.txt"
+        assert names(ix, run(ix, Wish { text: "txt", from: 1, most: 2 }, [], here, 1, mut m).ids) == "A.txt,b.txt"
+        assert names(ix, run(ix, Wish { text: "txt", by: .Size, down: true, most: 2 }, [], here, 1, mut m).ids) == "A.txt,b.txt"
+        assert run(ix, Wish { text: "txt", from: 9 }, [], here, 1, mut m).ids.is_empty()
+        let _ = ix.add("d.txt", 1, false)
+        assert run(ix, Wish { text: "txt" }, [], here, 1, mut m).total == 4
+        assert run(ix, Wish { text: "txt" }, [], here, 2, mut m).total == 5
+        assert run(ix, Wish { text: "<\"txt" }, [], here, 2, mut m).total == 5 && !run(ix, Wish { text: "size:big" }, [], here, 2, mut m).note.is_empty()
+        assert run(ix, Wish { text: "^txt files$", regex: true }, [], here, 2, mut m).total == 1 && run(ix, Wish { text: "files ^txt", regex: true }, [], here, 2, mut m).total == 0
+        assert closed("a") == "a" && closed("<a <b> \"c") == "<a <b> \"c\">" && closed("size:<1mb") == "size:<1mb" && closed("a>") == "a>"
+        assert find(ix, "c:") == .Some(0) && find(ix, "C:\\docs\\a.TXT") == .Some(3) && find(ix, "C:\\nope") is .None
+        assert names(ix, inside(ix, 0)) == "Docs,txt files"
+    }
+}
+
+test "a lock opens only for its own name and password" {
+    provide { std.sys.Random.Live } {
+        let .Some(secret) = seal("p\u{e4}ss:w\u{f6}rd") else { fail std.NotFound {} }
+        assert !secret.contains("ss:w")
+        let l = Lock { user: "me", secret }
+        let known = ""
+        assert !l.opens("me", "wrong", mut known) && !l.opens("you", "p\u{e4}ss:w\u{f6}rd", mut known) && known.is_empty()
+        assert l.opens("me", "p\u{e4}ss:w\u{f6}rd", mut known) && !known.is_empty() && l.opens("me", "p\u{e4}ss:w\u{f6}rd", mut known)
+        assert !l.opens("me", "wrong", mut known)
+        assert !(Lock { user: "me", secret: "junk" }).opens("me", "", mut known)
+    }
+    // PBKDF2-HMAC-SHA256 as others compute it.
+    let salt: [u8] = "salt"
+    assert stretch("password", salt) == "2a6a4f0832d046838f4a22cbadc94dff08a5bcc328467ee3cade8db8c5d93b87"
+}

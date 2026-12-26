@@ -56,6 +56,20 @@ pub struct Settings {
     shortcut: u64 = 0
     /// Draw with the graphics card. Read when Hunter starts.
     graphics_card: bool = false
+    /// Answer browsers and FTP programs, and on which ports.
+    share_web: bool = false
+    web_port: u64 = 8080
+    share_ftp: bool = false
+    ftp_port: u64 = 2121
+    /// Other computers may connect. Only counts once there is a password.
+    share_network: bool = false
+    share_user: str = ""
+    /// Salt and hash of the password; see `asked.seal`.
+    share_secret: str = ""
+    share_files: bool = true
+    /// Answer programs made for Everything, as the instance with this name; empty for the main one.
+    programs: bool = false
+    programs_name: str = ""
 }
 
 fn yes(on: bool) -> str { if on { "yes" } else { "no" } }
@@ -83,6 +97,12 @@ fn print(s: Settings) -> str {
     for one in s.words { out.push("search word = ${one.name}: ${one.search}\n") }
     out.push("shortcut = ${SHORTCUTS[s.shortcut]}\n")
     out.push("draw with graphics card = ${yes(s.graphics_card)}\n")
+    out.push("answer browsers = ${yes(s.share_web)}\nbrowser port = ${s.web_port}\nanswer ftp programs = ${yes(s.share_ftp)}\nftp port = ${s.ftp_port}\n")
+    out.push("let other computers in = ${yes(s.share_network)}\ndownloads = ${yes(s.share_files)}\n")
+    if !s.share_user.is_empty() { out.push("name for others = ${s.share_user}\n") }
+    if !s.share_secret.is_empty() { out.push("password for others = ${s.share_secret}\n") }
+    out.push("answer programs made for everything = ${yes(s.programs)}\n")
+    if !s.programs_name.is_empty() { out.push("answer as instance = ${s.programs_name}\n") }
     out
 }
 
@@ -113,6 +133,16 @@ fn parse(text: str) -> Settings {
         else if key == "usual names" { s.usual_names = value == "yes" }
         else if key == "remember searches" { s.remember = value == "yes" }
         else if key == "draw with graphics card" { s.graphics_card = value == "yes" }
+        else if key == "answer browsers" { s.share_web = value == "yes" }
+        else if key == "browser port" { s.web_port = port_of(value) ?? s.web_port }
+        else if key == "answer ftp programs" { s.share_ftp = value == "yes" }
+        else if key == "ftp port" { s.ftp_port = port_of(value) ?? s.ftp_port }
+        else if key == "let other computers in" { s.share_network = value == "yes" }
+        else if key == "downloads" { s.share_files = value == "yes" }
+        else if key == "name for others" { s.share_user = value.clone() }
+        else if key == "password for others" { s.share_secret = value.clone() }
+        else if key == "answer programs made for everything" { s.programs = value == "yes" }
+        else if key == "answer as instance" { s.programs_name = value.clone() }
         else if key == "pictures" { s.pictures = value == "yes" }
         else if key == "preview" { s.preview = value == "yes" }
         else if key == "columns" {
@@ -134,6 +164,23 @@ fn parse(text: str) -> Settings {
         }
     }
     s
+}
+
+/// A port to listen on. `None` when it isn't one.
+pub fn port_of(text: str) -> Option<u64> {
+    let port = std.num.parse_u64(text.trim()) ?? return .None
+    if port >= 1 && port <= 65535 { .Some(port) } else { .None }
+}
+
+/// Set the name and password that others need.
+pub fn Settings.lock(mut s: Settings, user_text: str, password: str) needs { std.sys.Random } fails { Refused } {
+    let user = user_text.trim()
+    if user.is_empty() || user.contains(":") || user.contains("\n") { fail Refused { why: "Type a name without a colon" } }
+    // Anyone on the network can keep trying.
+    if std.utf16.utf8_to_utf16(password).len() < 8 { fail Refused { why: "Use a password of at least 8 characters" } }
+    let .Some(secret) = hunter.asked.seal(password) else { fail Refused { why: "Windows gave no random numbers, so nothing was changed" } }
+    s.share_user = user.clone()
+    s.share_secret = secret
 }
 
 /// Whether `folder` is `root` or lies somewhere below it.
@@ -339,9 +386,10 @@ test "settings survive being written and read, and junk lines are skipped" {
         theme: "My = theme", skipped: ["E:\\"], folders: ["\\\\nas\\my music", "D:\\Work"], full_paths: true, usual_names: false, remember: false, shortcut: 2, graphics_card: true
         names: [Name { folder: "C:\\my stuff", label: "my stuff > all" }], left_out: ["node_modules", "D:\\Old = new"]
         left_files: ["*.tmp", "Thumbs.db"], only_files: ["*.jpg"], skip_hidden: true, skip_system: true, columns: [4, 0], pictures: true, preview: true, ways: [1, 5], words: [hunter.query.Macro { name: "photos", search: "ext:jpg size:>=1mb" }]
+        share_web: true, web_port: 81, share_ftp: true, ftp_port: 21, share_network: true, share_user: "me = you", share_secret: "00:11", share_files: false, programs: true, programs_name: "1.5a"
     }
     assert parse(print(s)) == s && parse(print(Settings { columns: [] })).columns.is_empty()
-    assert parse("junk\n = \nshortcut = Ctrl+Q\nname = C:\\x\nfolder =\n") == Settings {}
+    assert parse("junk\n = \nshortcut = Ctrl+Q\nname = C:\\x\nfolder =\nbrowser port = 0\nftp port = 70000\n") == Settings {}
 }
 
 test "folders are tidied, and unusable ones say why" {

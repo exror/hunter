@@ -15,6 +15,7 @@ pub extern service Registry {
     fn set_value(root: u64, key: hunter.shell.WideText, name: hunter.shell.WideText, kind: u32, data: hunter.shell.WideText, bytes: u32) -> i32 = "RegSetKeyValueW";
     fn get_value(root: u64, key: hunter.shell.WideText, name: hunter.shell.WideText, flags: u32, kind: u64, mut data: hunter.shell.WideText, mut bytes: u32) -> i32 = "RegGetValueW";
     fn delete_value(root: u64, key: hunter.shell.WideText, name: hunter.shell.WideText) -> i32 = "RegDeleteKeyValueW";
+    fn delete_key(root: u64, key: hunter.shell.WideText) -> i32 = "RegDeleteTreeW";
 }
 
 pub extern service Console {
@@ -73,12 +74,58 @@ pub fn has_chosen() -> bool needs { Registry } { read(OWN_KEY, CHOICE) is .Some(
 
 pub fn remember_choice() needs { Registry } { let _ = put(OWN_KEY, CHOICE, "yes") }
 
-/// Stop starting at sign-in. Already off counts as success.
-pub fn disable() -> bool needs { Registry } {
-    let .Some(key) = hunter.shell.wide(RUN_KEY) else { return false }
-    let .Some(name) = hunter.shell.wide(NAME) else { return false }
+/// Stop starting at sign-in.
+pub fn disable() -> bool needs { Registry } { drop(RUN_KEY, NAME) }
+
+/// Take a value away. One that isn't there counts as success.
+fn drop(key_name: str, value_name: str) -> bool needs { Registry } {
+    let .Some(key) = hunter.shell.wide(key_name) else { return false }
+    let .Some(name) = hunter.shell.wide(value_name) else { return false }
     let code = Registry.delete_value(CURRENT_USER, key, name)
     code == 0 || code == NOT_FOUND
+}
+
+/// Ways into Hunter from Windows itself, all for this user only.
+pub const FOLDER_MENU: u64 = 1
+pub const FILE_LISTS: u64 = 2
+pub const LINKS: u64 = 3
+const CLASSES: str = "Software\\Classes"
+const MENUS: [str; 3] = ["Directory\\shell\\Hunter", "Directory\\Background\\shell\\Hunter", "Drive\\shell\\Hunter"]
+const LIST_KIND: str = "Hunter.FileList"
+
+fn drop_key(key_name: str) -> bool needs { Registry } {
+    let .Some(key) = hunter.shell.wide("$CLASSES\\$key_name") else { return false }
+    let code = Registry.delete_key(CURRENT_USER, key)
+    code == 0 || code == NOT_FOUND
+}
+
+fn set(key: str, name: str, text: str) -> bool needs { Registry } { put("$CLASSES\\$key", name, text) }
+
+/// Add one of these, or take it away. False when Windows refused.
+pub fn set_up(what: u64, on: bool, exe: str) -> bool needs { Registry } {
+    if what == FOLDER_MENU {
+        let ok = true
+        for menu in MENUS {
+            // The dot keeps a drive's final backslash from hiding the quote.
+            let good = if on { set(menu, "", "Search with Hunter") && set(menu, "Icon", exe) && set("$menu\\command", "", "\"$exe\" -path \"%V\\.\"") } else { drop_key(menu) }
+            ok = ok && good
+        }
+        return ok
+    }
+    if what == FILE_LISTS {
+        if on { return set(LIST_KIND, "", "File list") && set("$LIST_KIND\\shell\\open\\command", "", "\"$exe\" -filelist \"%1\"") && set(".efu", "", LIST_KIND) }
+        // Another program may have taken over since.
+        let ours = read("$CLASSES\\.efu", "") == .Some(LIST_KIND.clone())
+        return drop_key(LIST_KIND) && (!ours || drop("$CLASSES\\.efu", ""))
+    }
+    if on { return set("es", "", "URL:Everything search") && set("es", "URL Protocol", "") && set("es\\shell\\open\\command", "", "\"$exe\" \"%1\"") }
+    drop_key("es")
+}
+
+/// Whether the folder menu or the file lists lead to this copy.
+pub fn is_set_up(what: u64, exe: str) -> bool needs { Registry } {
+    let key = if what == FOLDER_MENU { "${MENUS[0]}\\command" } else { "$LIST_KIND\\shell\\open\\command" }
+    match read("$CLASSES\\$key", "") { .Some(line) => hunter.fold.text(line).starts_with(hunter.fold.text("\"$exe\"")), .None => false }
 }
 
 test "the startup command quotes its path" {

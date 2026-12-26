@@ -5,12 +5,15 @@
 #include <shellapi.h>
 #include <windowsx.h>
 #include <stdint.h>
+#include <stdlib.h>
 
-// The same numbers as in panel.blood.
-enum { QUICK = 1, OPEN = 2, SIGN_IN = 3, QUIT = 4 };
+// The same numbers as in tray.blood.
+enum { QUICK = 1, OPEN = 2, SIGN_IN = 3, QUIT = 4, WAKE = 5 };
 
 #define WM_TRAY (WM_APP + 1)
 #define WM_SHOW_YOURSELF (WM_APP + 2)
+// Marks a search sent from another copy of Hunter.
+#define SEARCH_FOR 0x48554e54
 #define RETRY_TIMER 1
 
 static const WCHAR CLASS_NAME[] = L"bloodtools.Hunter.Tray";
@@ -56,6 +59,23 @@ static void choose(WPARAM what) {
     else g_waiting = what;
 }
 
+// Another thread, or another program, has something for the main loop to do.
+void hunter_wake(void) {
+    HWND target = g_target;
+    if (target) PostMessageW(target, WM_HOTKEY, WAKE, 0);
+}
+
+// A search that another copy was started with, until the main loop takes it.
+static WCHAR g_search[2048];
+static BOOL g_has_search;
+
+uint32_t hunter_host_search(uint16_t *out, uint32_t room) {
+    if (!g_has_search) return 0;
+    lstrcpynW((WCHAR *)out, g_search, (int)room);
+    g_has_search = FALSE;
+    return 1;
+}
+
 static void show_menu(int x, int y) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -89,6 +109,15 @@ static LRESULT CALLBACK on_message(HWND window, UINT message, WPARAM w, LPARAM l
     if (message == WM_SHOW_YOURSELF) {
         choose(OPEN);
         return 0;
+    }
+    if (message == WM_COPYDATA) {
+        const COPYDATASTRUCT *data = (const COPYDATASTRUCT *)l;
+        if (data->dwData != SEARCH_FOR || data->cbData >= sizeof g_search) return FALSE;
+        memset(g_search, 0, sizeof g_search);
+        memcpy(g_search, data->lpData, data->cbData);
+        g_has_search = TRUE;
+        choose(OPEN);
+        return TRUE;
     }
     if (message == WM_TIMER && w == RETRY_TIMER) {
         put_icon();
@@ -124,8 +153,9 @@ void hunter_host_target(uint64_t window) {
     }
 }
 
-// Ask a running copy to show its window. 0: none answers. 1: it was this same program. 2: it is another copy, which wasn't asked.
-uint32_t hunter_host_ask(const uint16_t *exe) {
+// Ask a running copy to show its window, with a search when that isn't empty.
+// 0: none answers. 1: it was this same program. 2: it is another copy, which wasn't asked.
+uint32_t hunter_host_ask(const uint16_t *exe, const uint16_t *search) {
     uint32_t found = 0;
     for (HWND w = NULL; (w = FindWindowExW(NULL, w, CLASS_NAME, NULL));) {
         DWORD process = 0;
@@ -140,9 +170,115 @@ uint32_t hunter_host_ask(const uint16_t *exe) {
         if (!known || lstrcmpiW(path, (const WCHAR *)exe)) continue;
         // The user started this process, so only it may let the other one come to the front.
         AllowSetForegroundWindow(process);
-        if (PostMessageW(w, WM_SHOW_YOURSELF, 0, 0)) return 1;
+        if (search[0]) {
+            COPYDATASTRUCT data = { SEARCH_FOR, (DWORD)(lstrlenW((const WCHAR *)search) * sizeof(WCHAR)), (void *)(uintptr_t)search };
+            DWORD_PTR answer = 0;
+            if (SendMessageTimeoutW(w, WM_COPYDATA, 0, (LPARAM)&data, SMTO_ABORTIFHUNG, 5000, &answer) && answer) return 1;
+        } else if (PostMessageW(w, WM_SHOW_YOURSELF, 0, 0)) return 1;
     }
     return found;
+}
+
+// ---- For programs made for Everything --------------------------------------------------------------------------------
+// They look for a window of its class and send it searches. The numbers are from voidtools' published everything_ipc.h.
+
+typedef struct Letter { struct Letter *next; uint32_t kind, length; uint8_t bytes[]; } Letter;
+
+static HWND g_ipc;
+static Letter *g_letters;
+static BOOL g_loaded;
+
+static LRESULT CALLBACK on_ipc(HWND window, UINT message, WPARAM w, LPARAM l) {
+    if (message == WM_USER) {
+        switch (w) {
+            // The version Hunter behaves like.
+            case 0: return 1;
+            case 1: return 4;
+            case 2: return 1;
+            case 3: return 1026;
+            case 4: choose(QUIT); return 1;
+            // 64-bit.
+            case 5: return 2;
+            case 304: return starts_at_sign_in();
+            case 400: return 1;
+            case 401: return g_loaded;
+            // Every sort works and every fact is in the index.
+            case 410: case 411: return 1;
+        }
+        return 0;
+    }
+    if (message == WM_COMMAND && (LOWORD(w) == 40001 || LOWORD(w) == 40007 || LOWORD(w) == 40008)) {
+        choose(OPEN);
+        return 0;
+    }
+    if (message == WM_COPYDATA) {
+        const COPYDATASTRUCT *data = (const COPYDATASTRUCT *)l;
+        // 19 to 22 read and set run counts, which need an answer on the spot.
+        if (data->dwData > 24 || (data->dwData >= 19 && data->dwData <= 22) || data->cbData > 1 << 20) return FALSE;
+        Letter *letter = malloc(sizeof *letter + data->cbData);
+        if (!letter) return FALSE;
+        letter->next = NULL;
+        letter->kind = (uint32_t)data->dwData;
+        letter->length = data->cbData;
+        memcpy(letter->bytes, data->lpData, data->cbData);
+        Letter **end = &g_letters;
+        while (*end) end = &(*end)->next;
+        *end = letter;
+        hunter_wake();
+        return TRUE;
+    }
+    return DefWindowProcW(window, message, w, l);
+}
+
+void hunter_ipc_stop(void) {
+    if (g_ipc) DestroyWindow(g_ipc);
+    g_ipc = NULL;
+    while (g_letters) {
+        Letter *next = g_letters->next;
+        free(g_letters);
+        g_letters = next;
+    }
+}
+
+// Start answering, as the main Everything or, with a name, as one of its instances. 0 when that one is running already.
+uint32_t hunter_ipc_start(const uint16_t *instance) {
+    WCHAR class_name[300] = L"EVERYTHING_TASKBAR_NOTIFICATION";
+    if (instance[0]) wsprintfW(class_name, L"EVERYTHING_TASKBAR_NOTIFICATION_(%.200s)", (const WCHAR *)instance);
+    hunter_ipc_stop();
+    if (FindWindowW(class_name, NULL)) return 0;
+    WNDCLASSEXW c = { .cbSize = sizeof c, .lpfnWndProc = on_ipc, .hInstance = GetModuleHandleW(NULL), .lpszClassName = class_name };
+    if (!RegisterClassExW(&c) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 0;
+    g_ipc = CreateWindowExW(WS_EX_TOOLWINDOW, class_name, L"", WS_POPUP, 0, 0, 0, 0, NULL, NULL, c.hInstance, NULL);
+    if (!g_ipc) return 0;
+    // Programs that were waiting for Everything listen for this.
+    PostMessageW(HWND_BROADCAST, RegisterWindowMessageW(L"EVERYTHING_IPC_CREATED"), 0, 0);
+    return 1;
+}
+
+void hunter_ipc_loaded(uint32_t loaded) { g_loaded = loaded != 0; }
+
+// The size and kind of the oldest message, or FALSE when there is none.
+uint32_t hunter_ipc_next(uint32_t *kind, uint32_t *length) {
+    if (!g_letters) return 0;
+    *kind = g_letters->kind;
+    *length = g_letters->length;
+    return 1;
+}
+
+// Take that message out.
+void hunter_ipc_take(uint8_t *out, uint64_t room) {
+    Letter *letter = g_letters;
+    if (!letter) return;
+    memcpy(out, letter->bytes, room < letter->length ? room : letter->length);
+    g_letters = letter->next;
+    free(letter);
+}
+
+// Send results back to the window that asked. A program that hangs only costs a moment.
+void hunter_ipc_reply(uint32_t window, uint32_t message, const uint8_t *bytes, uint64_t length) {
+    COPYDATASTRUCT data = { message, (DWORD)length, (void *)(uintptr_t)bytes };
+    DWORD_PTR answer = 0;
+    SendMessageTimeoutW((HWND)(uintptr_t)window, WM_COPYDATA, (WPARAM)g_ipc, (LPARAM)&data, SMTO_ABORTIFHUNG, 10000, &answer);
 }
 
 // Show the icon, or update it.

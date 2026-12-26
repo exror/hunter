@@ -14,7 +14,7 @@ pub const MAX_WORDS: u64 = 64
 const INVALID_HANDLE: u64 = 0xffff_ffff_ffff_ffff
 const INVALID_ATTRIBUTES: u32 = 0xffff_ffff
 /// OFFLINE, RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS: the content is in the cloud, and reading would download it.
-const ATTR_ONLINE_ONLY: u32 = 0x0044_1000
+pub const ATTR_ONLINE_ONLY: u32 = 0x0044_1000
 const GENERIC_READ: u32 = 0x8000_0000
 const SHARE_ALL: u32 = 7
 const OPEN_EXISTING: u32 = 3

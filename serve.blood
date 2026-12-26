@@ -1,0 +1,190 @@
+/// Answers searches from outside: browsers, FTP programs and programs made for Everything. All of it is off until switched
+/// on in Settings. native/serve.c and native/tray.c move the bytes; the main loop calls `attend`, which finds the answers.
+namespace hunter.serve
+
+/// The same numbers as in native/serve.c.
+const HTTP: u32 = 0
+const FTP: u32 = 1
+const OPENED: u32 = 1
+const GONE: u32 = 2
+const CLOSE: u32 = 1
+const TRANSFER: u32 = 2
+const PASSIVE: u32 = 4
+const PASSIVE_6: u32 = 8
+const SLOW: u32 = 16
+
+/// WSAEADDRINUSE and WSAEACCES: another program has the port, or keeps it to itself.
+const TAKEN: u32 = 10048
+const REFUSED: u32 = 10013
+
+/// Requests answered before the windows get their turn.
+const AT_ONCE: u64 = 8
+
+@repr(C)
+pub struct Asked { ticket: u64 = 0, session: u64 = 0, kind: u32 = 0, what: u32 = 0, length: u32 = 0, unused: u32 = 0 }
+
+pub extern service Net {
+    fn start(kind: u32, port: u32, everyone: u32) -> u32 = "hunter_serve_start";
+    fn stop(kind: u32) = "hunter_serve_stop";
+    fn next(mut out: Asked) -> u32 = "hunter_serve_next";
+    fn text(ticket: u64, mut out: [u8]) = "hunter_serve_text";
+    fn answer(ticket: u64, reply: [u8], data: [u8], file: hunter.scan.LongText, from: u64, count: u64, flags: u32) = "hunter_serve_answer";
+    fn ipc_start(name: hunter.shell.WideText) -> u32 = "hunter_ipc_start";
+    fn ipc_stop() = "hunter_ipc_stop";
+    fn ipc_loaded(loaded: u32) = "hunter_ipc_loaded";
+    fn ipc_next(mut kind: u32, mut length: u32) -> u32 = "hunter_ipc_next";
+    fn ipc_take(mut out: [u8]) = "hunter_ipc_take";
+    fn ipc_reply(window: u32, message: u32, bytes: [u8]) = "hunter_ipc_reply";
+}
+
+/// One of the two ways in over the network, as it is set and as it turned out.
+struct Door {
+    on: bool = false
+    port: u64 = 0
+    everyone: bool = false
+    /// Windows' code when the port couldn't be opened.
+    failed: u32 = 0
+}
+
+pub struct Server {
+    web: Door = Door {}
+    ftp: Door = Door {}
+    /// Answering programs made for Everything, and under which name.
+    programs: bool = false
+    name: str = ""
+    sessions: Map<u64, hunter.ftp.Session> = Map<u64, hunter.ftp.Session>.new()
+    memory: hunter.asked.Memory = hunter.asked.Memory {}
+    /// The last name and password that were right.
+    known: str = ""
+}
+
+fn Door.follow(mut d: Door, kind: u32, on: bool, port: u64, everyone: bool) needs { Net } {
+    if d.on == on && d.port == port && d.everyone == everyone { return }
+    if d.on { Net.stop(kind) }
+    d = Door { on, port, everyone }
+    if on { d.failed = Net.start(kind, port.to_u32(), if everyone { 1 } else { 0 }) }
+}
+
+/// Open and close what Settings says. True when there is something new to show there.
+pub fn follow(mut s: hunter.window.State) -> bool needs { Net } {
+    let p = s.prefs.now
+    let before = (s.serving.web.failed, s.serving.ftp.failed, s.serving.programs)
+    // A named copy always answers under its name.
+    let programs = p.programs || !s.instance.is_empty()
+    let name = if s.instance.is_empty() { p.programs_name.clone() } else { s.instance.clone() }
+    // The network is never let in without a password.
+    let everyone = p.share_network && !p.share_secret.is_empty()
+    s.serving.web.follow(HTTP, p.share_web, p.web_port, everyone)
+    s.serving.ftp.follow(FTP, p.share_ftp, p.ftp_port, everyone)
+    if s.serving.programs && (!programs || s.serving.name != name) {
+        Net.ipc_stop()
+        s.serving.programs = false
+    }
+    if programs && !s.serving.programs && hunter.shell.wide(name) is .Some(text) {
+        // While Everything itself runs under that name, it keeps answering. This is tried again every second.
+        s.serving.programs = Net.ipc_start(text) != 0
+        s.serving.name = name
+    }
+    if s.serving.programs { Net.ipc_loaded(if s.ix.is_waiting() { 0 } else { 1 }) }
+    before != (s.serving.web.failed, s.serving.ftp.failed, s.serving.programs)
+}
+
+/// What to say about a port in Settings.
+pub fn Door.news(d: Door, move address: str) -> str {
+    if !d.on { "" } else if d.failed == 0 { address } else if d.failed == TAKEN || d.failed == REFUSED { "Another program is using port ${d.port}. Choose another one" } else { "Windows couldn't open port ${d.port} (error ${d.failed})" }
+}
+
+fn buffer(length: u32) -> Vec<u8> {
+    let out = Vec<u8>.with_capacity(length.to_u64())
+    for _ in 0..length.to_u64() { out.push(0) }
+    out
+}
+
+fn send(ticket: u64, reply: str, data: str, file: str, from: u64, count: u64, flags: u32) needs { Net } {
+    let path = hunter.scan.no_path()
+    if !file.is_empty() { let _ = hunter.scan.set_exact(mut path, file) }
+    Net.answer(ticket, reply, data, path, from, count, flags)
+}
+
+/// Answer what came in. True when there may be more, so the main loop comes back at once.
+pub fn attend(mut s: hunter.window.State) -> bool needs { Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, hunter.scan.Files } {
+    let lock = hunter.asked.Lock { user: s.prefs.now.share_user.clone(), secret: s.prefs.now.share_secret.clone() }
+    let from = hunter.http.Source { words: s.prefs.now.words.clone(), here: s.here.clone(), changes: s.changes, theme: s.theme, files: s.prefs.now.share_files }
+    for _ in 0..AT_ONCE {
+        let one = Asked {}
+        if Net.next(mut one) == 0 { return false }
+        let raw = buffer(one.length)
+        if one.length > 0 { Net.text(one.ticket, mut raw) }
+        let text = std.text.from_utf8_lossy(raw)
+        if one.kind == HTTP {
+            let r = web(s.ix, text, lock, mut s.serving, from)
+            send(one.ticket, "${r.head}${r.body}", "", r.file, r.from, r.count, if r.slow { SLOW } else { 0 })
+            continue
+        }
+        if one.what == GONE {
+            let _ = s.serving.sessions.remove(one.session)
+            send(one.ticket, "", "", "", 0, 0, 0)
+            continue
+        }
+        if one.what == OPENED {
+            s.serving.sessions.insert(one.session, hunter.ftp.Session {})
+            send(one.ticket, hunter.ftp.hello().text, "", "", 0, 0, 0)
+            continue
+        }
+        let session = s.serving.sessions.remove(one.session) ?? hunter.ftp.Session {}
+        let r = hunter.ftp.answer(s.ix, text, mut session, lock, mut s.serving.known, from, mut s.serving.memory)
+        s.serving.sessions.insert(one.session, session)
+        let flags = match r.then { .Nothing => 0u32, .Close => CLOSE, .Passive => PASSIVE, .Passive6 => PASSIVE_6, .Send => TRANSFER }
+        send(one.ticket, r.text, r.data, r.file, r.from, r.count, flags | if r.slow { SLOW } else { 0u32 })
+    }
+    true
+}
+
+/// Let a request in or turn it away, and answer it.
+fn web(ix: hunter.index.Index, text: str, lock: hunter.asked.Lock, mut server: Server, from: hunter.http.Source) -> hunter.http.Reply needs { std.sys.Clock, std.tasks.Tasks, hunter.scan.Files } {
+    let .Some(r) = hunter.http.read(text) else { return hunter.http.unreadable() }
+    if lock.secret.is_empty() && !r.is_for_here() { return hunter.http.misdirected() }
+    if !lock.opens(r.user, r.password, mut server.known) { return hunter.http.locked(!r.password.is_empty()) }
+    hunter.http.answer(ix, r, from, mut server.memory)
+}
+
+/// Answer programs made for Everything. Gives a command line one of them sent, for the main loop to follow.
+pub fn attend_programs(mut s: hunter.window.State) -> Option<str> needs { Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if !s.serving.programs { return .None }
+    let kind: u32 = 0
+    let length: u32 = 0
+    while Net.ipc_next(mut kind, mut length) != 0 {
+        let raw = buffer(length)
+        Net.ipc_take(mut raw)
+        match hunter.ipc.read(kind, raw) {
+            .Search { query } => {
+                let a = hunter.asked.run(s.ix, query.wish, s.prefs.now.words, s.here, s.changes, mut s.serving.memory)
+                Net.ipc_reply(query.window, query.message, hunter.ipc.write(s.ix, query, a))
+            },
+            .Command { line } => return .Some(line),
+            .Opened { path } => { if s.prefs.now.remember { let _ = s.recent.opened(mut s.ix, path, std.sys.Clock.wall().ns) } },
+            .Other => {},
+        }
+    }
+    .None
+}
+
+fn ask(host: str, more: str) -> str { "GET /?s=txt HTTP/1.1\r\nHost: $host\r\n$more\r\n" }
+
+test "without a password only this computer is let in" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.tasks.PoolTasks, hunter.scan.Files } {
+        let ix = hunter.asked.sample()
+        let server = Server {}
+        let from = hunter.http.Source { changes: 1 }
+        let open = hunter.asked.Lock {}
+        assert web(ix, ask("localhost:8080", ""), open, mut server, from).head.contains(" 200 ")
+        // A web page elsewhere that points its own name here.
+        assert web(ix, ask("evil.example:8080", ""), open, mut server, from).head.contains(" 421 ")
+        let shut = hunter.asked.Lock { user: "me", secret: hunter.asked.seal("pw") ?? "" }
+        let asked = web(ix, ask("mypc:8080", ""), shut, mut server, from)
+        assert asked.head.contains(" 401 ") && !asked.slow
+        let wrong = web(ix, ask("mypc:8080", "Authorization: Basic bWU6bm8=\r\n"), shut, mut server, from)
+        assert wrong.head.contains(" 401 ") && wrong.slow && !wrong.body.contains("txt")
+        assert web(ix, ask("mypc:8080", "Authorization: Basic bWU6cHc=\r\n"), shut, mut server, from).head.contains(" 200 ")
+    }
+}
